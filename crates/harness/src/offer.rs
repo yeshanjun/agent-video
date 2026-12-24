@@ -50,9 +50,10 @@ pub fn decide_url(args: &VideoArgs, info: &SourceInfo) -> Decision {
         })
         .collect();
     let mut notes = vec![info.headline.clone()];
-    if matches!(intent, Intent::Grid(grid) if !grid.is_bare()) {
+    if matches!(intent, Intent::Audio(_)) || matches!(intent, Intent::Grid(grid) if !grid.is_bare())
+    {
         notes.push(
-            "Your from/until/look cannot apply yet — the download comes first. Repeat them in \
+            "Your want/from/until/look cannot apply yet — the download comes first. Repeat them in \
              the call after it completes."
                 .to_string(),
         );

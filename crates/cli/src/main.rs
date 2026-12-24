@@ -201,6 +201,22 @@ enum Command {
         #[arg(long)]
         until: Option<String>,
     },
+    /// Write the original sound of a video, or of one window of it, as an AAC
+    /// file, and print where the clip sits on the video's clock.
+    Audio {
+        /// Local video file path.
+        #[arg(value_hint = ValueHint::FilePath)]
+        source: String,
+        /// Output file, AAC in ADTS framing (`.aac`).
+        #[arg(short, long, value_hint = ValueHint::FilePath)]
+        out: PathBuf,
+        /// Window start, seconds or `MM:SS`; omit to start at the beginning.
+        #[arg(long)]
+        from: Option<String>,
+        /// Window end, same formats; omit to run to the end.
+        #[arg(long)]
+        until: Option<String>,
+    },
     /// Probe a video and print what the `video` tool would answer for
     /// `want: "plan"`: metadata plus the calls worth making next.
     Probe {
@@ -588,6 +604,12 @@ fn run() -> anyhow::Result<()> {
             from,
             until,
         } => run_transcript(&source, from, until),
+        Command::Audio {
+            source,
+            out,
+            from,
+            until,
+        } => run_audio(&source, &out, from, until),
         Command::Probe { source } => run_probe(&source),
         Command::Mcp => harness::mcp::server::serve_stdio(),
         #[cfg(feature = "local-asr")]
@@ -734,6 +756,35 @@ fn run_probe(source: &str) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
+
+/// `audio`: the original sound over a window, in a file. A file has no response
+/// ceiling, so the window keeps its full length.
+fn run_audio(
+    source: &str,
+    out: &std::path::Path,
+    from: Option<String>,
+    until: Option<String>,
+) -> anyhow::Result<()> {
+    use harness::schema::TimeValue;
+
+    let probe = probe_local(source)?;
+    let (window, notices) = harness::time::resolve_window(
+        from.map(TimeValue::Text).as_ref(),
+        until.map(TimeValue::Text).as_ref(),
+        probe.duration,
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e.0))?;
+    let clip = harness::sound::record(std::path::Path::new(source), window)
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    std::fs::write(out, clip.adts())
+        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", out.display()))?;
+    for notice in &notices {
+        eprintln!("note: {notice}");
+    }
+    println!("{}", clip.describe(source));
+    Ok(())
+}
+
 /// `transcript`: the spoken text over a window, cached after the first run.
 fn run_transcript(source: &str, from: Option<String>, until: Option<String>) -> anyhow::Result<()> {
     use harness::schema::TimeValue;

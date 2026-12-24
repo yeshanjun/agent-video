@@ -54,6 +54,8 @@ error_codes! {
     DecoderMissing = 10 => "DECODER_MISSING",
     /// Demuxing or decoding failed mid-stream.
     DecodeFailed = 12 => "DECODE_FAILED",
+    /// The linked libavcodec cannot encode the output.
+    EncodeFailed = 13 => "ENCODE_FAILED",
 
     // Input problems
     InputNotFound = 20 => "INPUT_NOT_FOUND",

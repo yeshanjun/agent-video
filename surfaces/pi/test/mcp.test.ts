@@ -238,6 +238,19 @@ describe("boundary validation", () => {
 		]);
 	});
 
+	test("says_that_a_sound_clip_was_not_delivered", () => {
+		const { content } = parseCallResult({
+			content: [
+				{ type: "text", text: "original sound 00:00-00:10" },
+				{ type: "audio", data: "abc", mimeType: "audio/aac" },
+			],
+		});
+		expect(content[1]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("could not be delivered"),
+		});
+	});
+
 	test("diagnoses_non_boolean_is_error", () => {
 		expect(() => parseCallResult({ content: [], isError: "yes" })).toThrow(
 			'"isError" is not a boolean',

@@ -27,6 +27,7 @@ agent-video-core = { path = "../core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+base64 = "0.23"
 toml = "1"
 dirs = "7"
 sha2 = "0.11"

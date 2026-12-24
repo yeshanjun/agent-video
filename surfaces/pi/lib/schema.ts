@@ -6,7 +6,7 @@
 import { StringEnum } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
 
-export const TOOL_DESCRIPTION = "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first."
+export const TOOL_DESCRIPTION = "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first."
 
 export const PROMPT_SNIPPET = 'Watch a video (local path or URL) as timestamped frame grids'
 
@@ -18,7 +18,7 @@ export const PARAMETERS = Type.Object(
 		source: Type.String({ description: "Local video file path or URL. Call with only `source` first; the response tells you what to do next." }),
 		strategy: Type.Optional(StringEnum(["adaptive","keyframes","uniform"] as const, { description: "Which moments become frames: adaptive (default: keyframes plus fill in sparse stretches, right for most footage), keyframes (cheapest scan, frames land on cuts — triage for edited footage, blind to changes inside static shots), uniform (evenly spaced in time — use when keyframes mislead: screen recordings, slides, long static takes). Orthogonal to look, which sets frame size/density." })),
 		until: Type.Optional(Type.Union([Type.String(), Type.Number()], { description: "Window end, same formats. Omit to go to the end of the video." })),
-		want: Type.Optional(StringEnum(["grids","transcript","plan"] as const, { description: "Which view to return over the window: grids (default — frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), plan (probe metadata and follow-up calls, decoding nothing). For a long video, transcript first is the cheapest way to find what is worth looking at." })),
+		want: Type.Optional(StringEnum(["grids","transcript","audio","plan"] as const, { description: "Which view to return over the window: grids (default — frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC, at most 170 seconds per call, and a longer window answers with its first 170 seconds plus the call for the rest), plan (probe metadata and follow-up calls, decoding nothing). For a long video, transcript first is the cheapest way to find what is worth looking at." })),
 	},
 	{ additionalProperties: false }
 )

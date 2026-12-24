@@ -70,6 +70,7 @@ version = "0.1.1"
 dependencies = [
  "agent-video-core",
  "anyhow",
+ "base64 0.23.1",
  "dirs",
  "libc",
  "percent-encoding",

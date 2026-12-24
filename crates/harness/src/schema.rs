@@ -21,6 +21,8 @@ pub enum Want {
     Grids,
     /// The spoken text over the window, as `MM:SS text` cue lines.
     Transcript,
+    /// The original sound over the window, as an audio block.
+    Audio,
     /// Probe metadata and follow-up calls; decodes nothing.
     Plan,
 }
@@ -29,11 +31,11 @@ impl Want {
     /// Variant count, witnessed by an exhaustive match; same drift guard as
     /// [`Look::COUNT`].
     const COUNT: usize = match Want::Grids {
-        Want::Grids | Want::Transcript | Want::Plan => 3,
+        Want::Grids | Want::Transcript | Want::Audio | Want::Plan => 4,
     };
 
     /// Every view, in the order the schema advertises them.
-    pub const ALL: [Want; Self::COUNT] = [Want::Grids, Want::Transcript, Want::Plan];
+    pub const ALL: [Want; Self::COUNT] = [Want::Grids, Want::Transcript, Want::Audio, Want::Plan];
 }
 
 /// Intent-level presets; mapped to core parameters in `look.rs`.
@@ -191,6 +193,7 @@ impl VideoArgs {
         }
         Ok(match self.want.unwrap_or_default() {
             Want::Transcript => Intent::Transcript(window),
+            Want::Audio => Intent::Audio(window),
             Want::Plan => Intent::Plan,
             Want::Grids => Intent::Grid(GridSpec {
                 window,
@@ -214,6 +217,8 @@ pub enum Intent<'a> {
     Grid(GridSpec<'a>),
     /// The spoken text over the window.
     Transcript(WindowSpec<'a>),
+    /// The original sound over the window.
+    Audio(WindowSpec<'a>),
     /// Probe metadata only; decodes nothing.
     Plan,
     /// Verbatim core CLI passthrough.
@@ -250,7 +255,7 @@ impl GridSpec<'_> {
 }
 
 /// Single-line tool description shown in the tool list.
-pub const VIDEO_TOOL_DESCRIPTION: &str = "Watch a video (local path or URL): `want` picks the view \u{2014} grids of timestamped frames (default), the spoken transcript, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first.";
+pub const VIDEO_TOOL_DESCRIPTION: &str = "Watch a video (local path or URL): `want` picks the view \u{2014} grids of timestamped frames (default), the spoken transcript, the original sound, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first.";
 
 /// JSON Schema for MCP `tools/list`, kept in sync with [`VideoArgs`].
 pub fn video_input_schema() -> Value {
@@ -282,7 +287,7 @@ pub fn video_input_schema() -> Value {
             "want": {
                 "type": "string",
                 "enum": Want::ALL,
-                "description": "Which view to return over the window: grids (default \u{2014} frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), plan (probe metadata and follow-up calls, decoding nothing). For a long video, transcript first is the cheapest way to find what is worth looking at."
+                "description": "Which view to return over the window: grids (default \u{2014} frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC, at most 170 seconds per call, and a longer window answers with its first 170 seconds plus the call for the rest), plan (probe metadata and follow-up calls, decoding nothing). For a long video, transcript first is the cheapest way to find what is worth looking at."
             },
             "raw": {
                 "type": "string",
@@ -464,6 +469,7 @@ mod tests {
             args(Want::Transcript).intent(),
             Ok(Intent::Transcript(_))
         ));
+        assert!(matches!(args(Want::Audio).intent(), Ok(Intent::Audio(_))));
         assert!(matches!(args(Want::Grids).intent(), Ok(Intent::Grid(_))));
     }
 

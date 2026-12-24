@@ -88,6 +88,17 @@ export function parseCallResult(value: unknown): McpCallResult {
 					mimeType: item["mimeType"] === undefined ? "image/jpeg" : string("mimeType"),
 				});
 				break;
+			case "audio":
+				// pi tool results hold text and images only. Say what was lost:
+				// the text block beside the clip reads as if it had arrived.
+				blocks.push({
+					type: "text",
+					text:
+						"The sound clip could not be delivered: this host passes only text and images. " +
+						"Write it to a file with `agent-video audio <file> -o clip.aac --from … --until …`, " +
+						'or call again with want: "transcript" for the spoken words.',
+				});
+				break;
 			default:
 				// Future MCP content types are ignored; known types must be complete.
 				break;

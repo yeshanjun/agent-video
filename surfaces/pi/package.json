@@ -1,7 +1,7 @@
 {
   "name": "@agent-video/pi",
   "version": "0.1.1",
-  "description": "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first.",
+  "description": "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

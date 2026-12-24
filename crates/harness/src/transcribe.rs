@@ -23,7 +23,7 @@ mod multipart;
 mod prompt;
 #[cfg(feature = "local-asr")]
 mod sense;
-mod wav;
+pub(crate) mod wav;
 
 pub use prompt::{PROMPT_MAX_BYTES, effective_prompt};
 
