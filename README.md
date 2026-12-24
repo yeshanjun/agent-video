@@ -5,7 +5,7 @@ into VLM-readable grid images and exposes them to agents as a CLI and an MCP
 `video` tool, with URL downloads and whisper transcription built in.
 
 Instead of feeding a model one frame at a time, agent-video samples frames,
-drops blurry and near-duplicate ones, scores the rest, and packs them into grid
+drops black, blurry and near-duplicate ones, scores the rest, and packs them into grid
 images sized to a single pixel budget — key frames get larger cells so
 important moments keep their detail. The harness adds a policy layer: a budget
 ladder that bounds what a render emits, consent tokens for expensive actions, URL

@@ -263,6 +263,38 @@ fn carries_sidecar_subtitles_into_grids() {
 }
 
 #[test]
+fn black_lead_in_and_tail_take_no_cells() {
+    let fx = require_fixture!(support::fixtures::framed_by_black());
+    let dir = support::fresh_output_dir("black-extract");
+    pipeline::extract_range(
+        &source_of(&fx.media),
+        OutputSink::Files(&dir),
+        &support::config(2048, Overrides::default()),
+        TimeRange::new(0.0, 9.0).expect("valid range"),
+        SubtitleSource::Auto,
+        &Stop::new(),
+        &Discard,
+    )
+    .expect("extract succeeds on the synthesized fixture");
+    let processed = run_process(
+        &fx.media,
+        "black-process",
+        Overrides::default(),
+        SubtitleSource::Auto,
+        None,
+    );
+    for meta in [support::read_metadata(&dir), processed] {
+        for grid in &meta.grids {
+            let (start, end) = (grid.time_range.start(), grid.time_range.end());
+            assert!(
+                start >= 3.0 && end <= 6.1,
+                "{start}-{end} reaches into black"
+            );
+        }
+    }
+}
+
+#[test]
 fn extracts_single_valid_jpeg_grid() {
     let fx = require_fixture!(support::fixtures::h264_talk(6.0));
     let dir = support::fresh_output_dir("extract-jpeg");

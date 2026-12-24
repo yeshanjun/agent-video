@@ -88,6 +88,35 @@ pub fn keyframe_poor(duration: f32) -> Option<Fixture> {
     })
 }
 
+/// Nine seconds that show something only between seconds 3 and 6; black before
+/// and after.
+pub fn framed_by_black() -> Option<Fixture> {
+    require_ffmpeg()?;
+    let args = strings(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=9:size=640x360:rate=30,rotate=t",
+        "-vf",
+        "drawbox=c=black:t=fill:enable='lt(t,3)+gt(t,6)'",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "black.mp4",
+    ]);
+    let dir = cached("framed-by-black", &args, &["black.mp4"], |scratch| {
+        run_ffmpeg(scratch, &args)
+    });
+    Some(Fixture {
+        media: dir.join("black.mp4"),
+        sidecar: None,
+        duration: 9.0,
+    })
+}
+
 /// Two exact PCM runs at video seconds 1..2 and 3..5; the container starts at 10.
 pub fn sparse_audio(rate: u32) -> Option<Fixture> {
     require_ffmpeg()?;

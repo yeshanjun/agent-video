@@ -21,6 +21,7 @@ use crate::types::{
 };
 use crate::{compose, dedup, layout, sample, score, wire};
 
+use super::blank::BlankFilter;
 use super::candidates::CandidateStream;
 use super::chunk::{build_grid_draft, extract_selected};
 use super::output::OutputSession;
@@ -86,6 +87,7 @@ fn run(
 
     let batch_size = extract_batch_frames(fps, cfg.chunk_seconds());
     let mut stream = CandidateStream::new(stream, batch_size, cfg.score_edge(), None);
+    let mut blanks = BlankFilter::new(cfg.gap_threshold());
     let mut deduper = dedup::Deduper::new(cfg.hash_threshold(), cfg.dedup_window());
     let weights = cfg.weights();
     let spec = cfg.canvas_spec();
@@ -104,6 +106,7 @@ fn run(
         candidate_batch.extend(
             batch
                 .into_iter()
+                .filter_map(|sample| blanks.admit(sample))
                 .filter_map(|sample| deduper.accepts(&sample.hash).then_some(sample.frame)),
         );
 
@@ -127,6 +130,7 @@ fn run(
         }
     }
 
+    candidate_batch.extend(blanks.finish().map(|sample| sample.frame));
     if !candidate_batch.is_empty() {
         flush_batch_to_candidates(
             &mut candidate_batch,
