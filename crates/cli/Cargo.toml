@@ -27,6 +27,7 @@ agent-video-harness = { path = "../harness", default-features = false }
 clap = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
+same-file = "1"
 
 [target.'cfg(unix)'.dependencies]
 # Restore SIGPIPE to SIG_DFL at startup: the Rust runtime installs SIG_IGN,
