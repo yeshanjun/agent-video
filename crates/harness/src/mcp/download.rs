@@ -171,7 +171,7 @@ pub(super) fn wait_out(key: &DownloadKey, deps: &Arc<ServerDeps>, notify: &Notif
 }
 
 fn rate_of(bytes: u64, span: Duration) -> Option<f64> {
-    (bytes > 0 && span >= Duration::from_secs(1)).then(|| bytes as f64 / span.as_secs_f64())
+    (bytes > 0 && span >= Duration::from_secs(1)).then_some(bytes as f64 / span.as_secs_f64())
 }
 
 /// Start the download on its own thread, then wait out a sync grace window:

@@ -99,7 +99,7 @@ impl Weights {
         // Normalize once here so products in rank_normalize cannot overflow
         // and the weighted average is bounded by the rank range.
         Ok(Self {
-            w: [scene, clarity, edge].map(|w| (w > 0.0).then(|| w / total)),
+            w: [scene, clarity, edge].map(|w| (w > 0.0).then_some(w / total)),
         })
     }
 

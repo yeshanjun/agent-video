@@ -165,7 +165,7 @@ impl Aspect {
     /// The ratio of decoded frame dimensions, or `None` when either edge is
     /// zero. Non-zero `u32` edges always divide into a finite positive `f32`.
     pub fn from_dims(w: u32, h: u32) -> Option<Self> {
-        (w > 0 && h > 0).then(|| Self(w as f32 / h as f32))
+        (w > 0 && h > 0).then_some(Self(w as f32 / h as f32))
     }
 
     /// The wrapped ratio, finite and strictly positive.
