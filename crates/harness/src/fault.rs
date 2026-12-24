@@ -39,7 +39,9 @@ impl FaultKind {
     pub fn of(code: ErrorCode) -> FaultKind {
         match code {
             // This build cannot do it; retrying cannot help.
-            ErrorCode::DecoderMissing | ErrorCode::ProtocolUnsupported => FaultKind::Environment,
+            ErrorCode::DecoderMissing
+            | ErrorCode::EncodeFailed
+            | ErrorCode::ProtocolUnsupported => FaultKind::Environment,
             // The source itself is unusable or out of bounds.
             ErrorCode::DecodeFailed
             | ErrorCode::InputNotFound

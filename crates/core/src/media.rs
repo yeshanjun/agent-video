@@ -12,6 +12,7 @@
 //! pairing.
 
 pub mod audio;
+pub mod clip;
 mod clock;
 pub mod decode;
 pub mod embedded_subtitle;

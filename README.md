@@ -16,10 +16,10 @@ transcription that rides along with every grid.
 
 - `crates/core` — media kernel: decode, sample, score, compose grids.
 - `crates/harness` — policy layer over the kernel: budget ladder, consent
-  tokens, URL sources, disk cache, whisper transcription; `mcp` module owns
+  tokens, URL sources, disk cache, original sound, whisper transcription; `mcp` module owns
   the stdio server.
-- `crates/cli` — the `agent-video` binary. Harness-backed: `watch`, `probe`,
-  `mcp`. Raw core: `process`, `extract`. Plus `install-asr`, `cookie`.
+- `crates/cli` — the `agent-video` binary. Harness-backed: `watch`, `audio`,
+  `transcript`, `probe`, `mcp`. Raw core: `process`, `extract`. Plus `install-asr`, `cookie`.
   See [crates/README.md](crates/README.md).
 - `packages/harness` — npm distribution shell (`@agent-video/cli`): resolves
   the platform binary and passes through; no logic of its own.
@@ -72,6 +72,9 @@ agent-video watch video.mp4 -o out/
 agent-video probe video.mp4                      # metadata + next calls
 agent-video watch video.mp4 -o out/ --from 1:23 --until 2:00 --look detailed
 
+# The original sound of a window, on the grids' clock
+agent-video audio video.mp4 -o clip.aac --from 1:23 --until 2:00
+
 # Raw core: no budget ladder, no cached transcript
 agent-video process video.mp4 -o out/
 
@@ -122,6 +125,12 @@ Call `video` with just a `source` first: short videos run immediately, longer
 ones answer with a plan and copyable follow-up calls. Set `want: "transcript"`
 to get a transcript back as timestamped lines; it is cached and rides along
 with every grid afterwards.
+
+Set `want: "audio"` to get the original sound of `from`/`until` as an MCP
+`audio` block, for a model that can listen: AAC, 16 kHz mono, at most 170
+seconds per call. The text in front of it says how to turn a time in the clip
+into a time in the video. The CLI writes the same sound to a file and has no
+length limit.
 
 Transcription takes one of two routes. `WHISPER_API_KEY` sends audio to an
 OpenAI-compatible endpoint (Groq's `whisper-large-v3-turbo` by default) —

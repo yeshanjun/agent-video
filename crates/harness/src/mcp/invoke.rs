@@ -21,7 +21,8 @@ use crate::fault::Fault;
 use crate::identity::{ContentId, fingerprint_file};
 use crate::plan::{CoreInvocation, Sink, plan_response};
 use crate::schema::{TimeValue, VideoArgs, VideoBody};
-use crate::time::{ArgError, resolve_window};
+use crate::sound;
+use crate::time::{ArgError, Window, resolve_window};
 use crate::transcribe::{self, render_transcript};
 use agent_video_core::types::format_ts;
 
@@ -84,6 +85,44 @@ fn transcript_gate_key(
     transcript_id: &transcribe::TranscriptId,
 ) -> (ContentId, transcribe::TranscriptId) {
     (fingerprint.clone(), transcript_id.clone())
+}
+
+// ── original sound ──
+
+/// Longest window one answer carries. At the clip's bit rate even noise stays
+/// under 1 MB of base64 at this length, and MCP hosts commonly cut a message
+/// there.
+const MAX_INLINE_SECONDS: f64 = 170.0;
+
+/// The `want: "audio"` flow: one text block that places the clip on the video
+/// clock, then the clip. A window past [`MAX_INLINE_SECONDS`] answers with its
+/// beginning and quotes the call for the rest.
+pub(super) fn audio_flow(
+    args: &VideoArgs,
+    media: &Path,
+    requested: Window,
+    mut notices: Vec<String>,
+    deps: &ServerDeps,
+) -> CallToolResult {
+    let window = requested.leading(MAX_INLINE_SECONDS);
+    if window.end() < requested.end() {
+        let rest = VideoArgs {
+            from: Some(TimeValue::Number(window.end())),
+            until: Some(TimeValue::Number(requested.end())),
+            ..args.clone()
+        };
+        notices.push(format!(
+            "one call returns at most {MAX_INLINE_SECONDS} seconds of sound, so this clip stops at \
+             {}. For the rest, call again with {}, or write the whole window to a file with \
+             `agent-video audio <file> -o clip.aac`.",
+            format_ts(window.end() as f32),
+            serde_json::to_string(&rest).expect("VideoArgs serializes")
+        ));
+    }
+    match sound::record(media, window) {
+        Ok(clip) => Wire::new(&deps.config).sound(&args.source, &clip, &notices),
+        Err(fault) => failed(&fault),
+    }
 }
 
 // ── transcription execution ──
@@ -266,6 +305,105 @@ mod tests {
     use crate::mcp::testutil::{
         body_of, call, confirm, env, media_file, offered_tokens, probe, text_of,
     };
+    use rmcp::model::{CallToolResult, ContentBlock};
+
+    /// White noise is the least compressible sound, so its clip is the largest
+    /// one a window of this length can produce.
+    fn noise(env: &crate::mcp::testutil::TestEnv, seconds: usize) -> std::path::PathBuf {
+        let mut state = 1u32;
+        let samples: Vec<f32> = (0..seconds * 16_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as f32 / u32::MAX as f32 * 1.8 - 0.9
+            })
+            .collect();
+        let path = env.dir.join("noise.wav");
+        std::fs::write(&path, crate::transcribe::wav::encode(&samples, 16_000)).expect("write wav");
+        path
+    }
+
+    fn audio_of(result: &CallToolResult) -> Vec<(&str, &str)> {
+        let blocks = result.content.iter();
+        blocks
+            .filter_map(|c| match c {
+                ContentBlock::Audio(a) => Some((a.mime_type.as_str(), a.data.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audio_answers_with_the_clip_and_its_place_on_the_video_clock() {
+        let env = env(probe(6.0, vec![]), false);
+        let file = noise(&env, 6);
+        let r = call(
+            &env,
+            serde_json::json!({"source": file, "want": "audio", "from": 1.5, "until": 4}),
+        );
+        assert_ne!(r.is_error, Some(true), "{}", text_of(&r));
+        let clips = audio_of(&r);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].0, "audio/aac");
+        assert!(
+            text_of(&r).contains("add 1.5 seconds"),
+            "the text places the clip: {}",
+            text_of(&r)
+        );
+    }
+
+    #[test]
+    fn long_audio_window_fits_a_megabyte_and_quotes_the_call_for_the_rest() {
+        let env = env(probe(200.0, vec![]), false);
+        let file = noise(&env, 200);
+        let first = call(&env, serde_json::json!({"source": file, "want": "audio"}));
+        let clips = audio_of(&first);
+        assert_eq!(clips.len(), 1, "{}", text_of(&first));
+        assert!(clips[0].1.len() < 960 * 1024, "{} bytes", clips[0].1.len());
+
+        let text = text_of(&first);
+        let (_, quoted) = text.split_once("call again with ").expect("a next call");
+        let next: serde_json::Value = serde_json::Deserializer::from_str(quoted)
+            .into_iter()
+            .next()
+            .expect("the note quotes a call")
+            .expect("the quoted call is JSON");
+        assert_eq!(
+            (&next["from"], &next["until"]),
+            (&170.0.into(), &200.0.into())
+        );
+        let rest = call(&env, next);
+        assert_eq!(audio_of(&rest).len(), 1, "{}", text_of(&rest));
+        assert!(!text_of(&rest).contains("call again"), "{}", text_of(&rest));
+    }
+
+    #[test]
+    fn audio_past_the_response_ceiling_names_a_length_that_fits() {
+        let mut env = env(probe(60.0, vec![]), false);
+        std::sync::Arc::get_mut(&mut env.deps)
+            .expect("sole owner")
+            .config
+            .budget
+            .max_response_bytes = std::num::NonZeroU64::new(100 * 1024).expect("nonzero");
+        let file = noise(&env, 60);
+        let body = body_of(&call(
+            &env,
+            serde_json::json!({"source": file, "want": "audio"}),
+        ));
+        assert_eq!(body["kind"], "bad_input", "{body}");
+        let error = body["error"].as_str().expect("error text");
+        let seconds: f64 = error
+            .split_once("about ")
+            .and_then(|(_, tail)| tail.split_once(" seconds"))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("a length to ask for: {error}"));
+        let r = call(
+            &env,
+            serde_json::json!({"source": file, "want": "audio", "until": seconds}),
+        );
+        assert_eq!(audio_of(&r).len(), 1, "{}", text_of(&r));
+    }
 
     #[test]
     fn ignores_transcripts_from_other_recipes_without_redownloading_media() {

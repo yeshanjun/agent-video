@@ -47,7 +47,7 @@ impl SamplePos {
         usize::try_from(self.0.saturating_sub(earlier.0).max(0)).unwrap_or(usize::MAX)
     }
 
-    fn from_seconds(seconds: f64) -> std::result::Result<Self, ffmpeg::Error> {
+    pub(super) fn from_seconds(seconds: f64) -> std::result::Result<Self, ffmpeg::Error> {
         let samples = (seconds * f64::from(WHISPER_SAMPLE_RATE)).round();
         if !samples.is_finite() || samples < i64::MIN as f64 || samples >= i64::MAX as f64 {
             return Err(ffmpeg::Error::InvalidData);

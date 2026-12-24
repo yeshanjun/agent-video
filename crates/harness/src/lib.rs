@@ -30,6 +30,7 @@ pub mod proc;
 pub mod raw;
 pub mod relay;
 pub mod schema;
+pub mod sound;
 #[cfg(test)]
 pub(crate) mod tempdir;
 pub mod time;

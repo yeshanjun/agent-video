@@ -14,7 +14,7 @@ use rmcp::model::CallToolResult;
 
 use super::deps::{Notifier, ServerDeps};
 use super::download::{Waited, execute_download, keep_response, slot_key, wait_out};
-use super::invoke::{run_invocation, transcribe_flow};
+use super::invoke::{audio_flow, run_invocation, transcribe_flow};
 use super::probe_cache::{MediaMissing, ProbeError, probe_media};
 use super::wire::{
     coerce_args, coerce_confirm_args, evicted_rip, failed, foreign_scheme, is_url, json_result,
@@ -84,7 +84,7 @@ pub fn handle_video_call(
             let (from, until) = (window.from.cloned(), window.until.cloned());
             return transcribe_flow(&args, from, until, deps, notify);
         }
-        Ok(Intent::Raw(_) | Intent::Grid(_) | Intent::Plan) => {}
+        Ok(Intent::Raw(_) | Intent::Grid(_) | Intent::Audio(_) | Intent::Plan) => {}
     }
 
     // Background downloads: wait each slot so a URL never sits on Pending
@@ -281,6 +281,14 @@ fn execute_decision(
             let mut all = extra_notices;
             all.extend(notices);
             run_core(&args.source, &invocation, all, media_path, deps)
+        }
+        Decision::Audio { window, notices } => {
+            let mut all = extra_notices;
+            all.extend(notices);
+            let Some(media) = media_path.or_else(|| resolve_media(&args.source, deps)) else {
+                return failed(&evicted_rip());
+            };
+            audio_flow(args, &media, window, all, deps)
         }
         Decision::Download { plan, token, .. } => {
             execute_download(&args.source, plan, token, deps, notify)

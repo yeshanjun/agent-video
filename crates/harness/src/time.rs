@@ -101,6 +101,14 @@ impl Window {
         self.end - self.start
     }
 
+    /// The first `seconds` of this window; the whole window when it is shorter.
+    pub fn leading(self, seconds: f64) -> Self {
+        Self {
+            end: self.end.min(self.start + seconds),
+            ..self
+        }
+    }
+
     /// Whether the window covers the entire video.
     pub fn is_full(&self) -> bool {
         self.start == 0.0 && self.end == self.duration

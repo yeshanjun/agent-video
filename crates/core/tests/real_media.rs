@@ -12,6 +12,7 @@ use agent_video_core::config::Overrides;
 use agent_video_core::event::Discard;
 use agent_video_core::media::Stop;
 use agent_video_core::media::audio::{AudioChunk, AudioSamples, WHISPER_SAMPLE_RATE};
+use agent_video_core::media::clip::{Recording, record_clip};
 use agent_video_core::media::decode::{FrameSource, SampleSpec};
 use agent_video_core::pipeline::{self, OutputSink, SubtitleSource, Window};
 use agent_video_core::probe;
@@ -350,6 +351,72 @@ fn reports_a_missing_audio_track_as_absence_not_failure() {
     let decoded = AudioSamples::open(&source_of(&fx.media), &Stop::new())
         .expect("a video without an audio track is not a decode failure");
     assert!(decoded.is_none(), "absence is Ok(None), not an error");
+}
+
+/// Loudness of each half second of a clip, decoded back from its ADTS bytes.
+fn clip_levels(adts: &[u8]) -> Vec<f32> {
+    let path = std::env::temp_dir().join(format!("av-clip-{}.aac", std::process::id()));
+    std::fs::write(&path, adts).expect("write clip");
+    let mut track = AudioSamples::open(&source_of(&path), &Stop::new())
+        .expect("a clip is a readable ADTS file")
+        .expect("with an audio track");
+    let mut samples = Vec::new();
+    while let Some(chunk) = track
+        .next_chunk(NonZeroUsize::new(4096).expect("nonzero"))
+        .expect("every frame decodes")
+    {
+        samples.extend(chunk.samples);
+    }
+    std::fs::remove_file(&path).expect("remove clip");
+    samples
+        .chunks(WHISPER_SAMPLE_RATE as usize / 2)
+        // The encoder's priming shifts each half by 64 ms: judge its middle.
+        .filter_map(|half| half.get(2000..6000))
+        .map(|mid| mid.iter().map(|s| s.abs()).sum::<f32>() / mid.len() as f32)
+        .collect()
+}
+
+#[test]
+fn clip_keeps_the_video_clock_across_gaps() {
+    // Sound at 1..2 s and 3..5 s of a container that starts at 10.
+    let fx = require_fixture!(support::fixtures::sparse_audio(44_100));
+    let record = |from, until| {
+        record_clip(&source_of(&fx.media), &Stop::new(), from, until).expect("records")
+    };
+    let Recording::Clip(clip) = record(0.5, 4.5) else {
+        panic!("the window holds sound");
+    };
+    let heard: Vec<bool> = clip_levels(&clip.adts).iter().map(|&l| l > 0.05).collect();
+    assert_eq!(
+        heard,
+        [false, true, true, false, false, true, true, true],
+        "half seconds from 0.5 to 4.5"
+    );
+    assert_eq!(clip.sound_end.seconds(), 4.5);
+
+    let Recording::Clip(clip) = record(1.5, 2.8) else {
+        panic!("the window holds sound");
+    };
+    assert_eq!(
+        clip.sound_end.seconds(),
+        2.0,
+        "the clip ends with its sound"
+    );
+
+    let Recording::Empty { before, after } = record(2.2, 2.8) else {
+        panic!("the window falls into the gap");
+    };
+    assert_eq!(before.map(|p| p.seconds()), Some(2.0));
+    assert_eq!(after.map(|p| p.seconds()), Some(3.0));
+}
+
+#[test]
+fn clip_of_a_silent_video_reports_a_missing_track() {
+    let fx = require_fixture!(support::fixtures::keyframe_poor(2.0));
+    assert!(matches!(
+        record_clip(&source_of(&fx.media), &Stop::new(), 0.0, 2.0),
+        Ok(Recording::NoTrack)
+    ));
 }
 
 #[test]

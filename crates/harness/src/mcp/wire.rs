@@ -13,6 +13,8 @@ use super::download::Pace;
 use crate::fault::Fault;
 use crate::plan::format_bytes;
 use crate::schema::{Look, Strategy, TimeValue, VideoArgs, VideoBody, Want, wire_names};
+use crate::sound::Sound;
+use agent_video_core::media::clip::CLIP_MIME;
 use agent_video_core::types::{GridImage, format_ts};
 use agent_video_core::wire::Coverage;
 
@@ -271,9 +273,9 @@ pub(super) struct Wire {
 /// ceiling is a backstop with headroom rather than a tight fit.
 const RESPONSE_OVERHEAD: usize = 4 * 1024;
 
-/// Charged per image block for its JSON keys and quoting around the
+/// Charged per media block for its JSON keys and quoting around the
 /// base64 payload.
-const IMAGE_BLOCK_OVERHEAD: usize = 128;
+const BLOCK_OVERHEAD: usize = 128;
 
 impl Wire {
     pub(super) fn new(cfg: &crate::config::Config) -> Self {
@@ -306,6 +308,36 @@ impl Wire {
         ready_result(meta, &notices)
     }
 
+    /// Render a clip: the text that places it on the video clock, then the
+    /// audio. A clip has no tail to drop, so one past the ceiling is refused
+    /// with the length that fits.
+    pub(super) fn sound(&self, source: &str, clip: &Sound, notices: &[String]) -> CallToolResult {
+        use base64::Engine as _;
+        let mut lines: Vec<String> = notices.iter().map(|n| format!("note: {n}")).collect();
+        lines.push(clip.describe(source));
+        let text = lines.join("\n");
+        let data = base64::engine::general_purpose::STANDARD.encode(clip.adts());
+        let room = self
+            .max_bytes
+            .saturating_sub(text.len() + RESPONSE_OVERHEAD + BLOCK_OVERHEAD);
+        if data.len() > room {
+            let fits = clip.window().span() * room as f64 / data.len() as f64;
+            return failed(&Fault::bad_input(format!(
+                "this clip is {} as base64, past the {} response ceiling \
+                 (budget.max_response_bytes). Ask for about {:.0} seconds at a time with \
+                 from/until, or write the sound to a file with `agent-video audio <file> -o \
+                 clip.aac`.",
+                format_bytes(data.len() as u64),
+                format_bytes(self.max_bytes as u64),
+                fits.floor().max(1.0)
+            )));
+        }
+        CallToolResult::success(vec![
+            ContentBlock::text(text),
+            ContentBlock::audio(data, CLIP_MIME),
+        ])
+    }
+
     /// How many leading grids fit the ceiling, given what the response
     /// already spends. At least one always does: a lone grid past the
     /// budget is still better answered than withheld, and truncating to
@@ -314,7 +346,7 @@ impl Wire {
         let mut spent = already_spent;
         for (i, grid) in grids.iter().enumerate() {
             let cost = match &grid.image {
-                GridImage::Base64(b64) => b64.len() + IMAGE_BLOCK_OVERHEAD,
+                GridImage::Base64(b64) => b64.len() + BLOCK_OVERHEAD,
                 GridImage::File(_) => 0,
             };
             spent = spent.saturating_add(cost);
@@ -426,7 +458,7 @@ mod tests {
     }
 
     fn ceiling_for(n: usize) -> usize {
-        RESPONSE_OVERHEAD + 4 * 1024 + n * (64 * 1024 + IMAGE_BLOCK_OVERHEAD)
+        RESPONSE_OVERHEAD + 4 * 1024 + n * (64 * 1024 + BLOCK_OVERHEAD)
     }
 
     #[test]

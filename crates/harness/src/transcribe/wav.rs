@@ -10,7 +10,7 @@ pub(super) const BYTES_PER_SAMPLE: usize = 2;
 
 /// Encode f32 samples (clamped to [-1, 1]) as a 16-bit PCM mono WAV at
 /// `sample_rate` Hz.
-pub(super) fn encode(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+pub(crate) fn encode(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     let num_samples = samples.len();
     let data_bytes = num_samples * BYTES_PER_SAMPLE;
     let file_size = 36 + data_bytes as u32;

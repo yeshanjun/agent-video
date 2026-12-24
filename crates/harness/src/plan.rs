@@ -232,6 +232,11 @@ pub enum Decision {
         path: std::path::PathBuf,
     },
     Plan(PlanDecision),
+    /// Record the original sound of a window.
+    Audio {
+        window: Window,
+        notices: Vec<String>,
+    },
     /// Consent required: the drafts carry the model-facing effect lines
     /// and the actions to register — the caller commits them on render,
     /// and the registry mints the tokens ([`Tokens::commit`]).
@@ -294,6 +299,10 @@ fn decide_inner(
         // The caller routes transcription before deciding; one reaching here
         // is out of band and decides as a bare grid call.
         Intent::Transcript(_) => GridSpec::default(),
+        Intent::Audio(spec) => {
+            let (window, notices) = resolve_window(spec.from, spec.until, probe.duration)?;
+            return Ok(Decision::Audio { window, notices });
+        }
         Intent::Grid(grid) => grid,
     };
 

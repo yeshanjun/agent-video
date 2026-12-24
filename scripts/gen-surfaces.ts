@@ -92,11 +92,14 @@ decisions as the tool:
 npx -y @agent-video/cli probe video.mp4              # metadata + next calls
 npx -y @agent-video/cli watch video.mp4 -o out/      # grids as files
 npx -y @agent-video/cli watch video.mp4 -o out/ --from 1:23 --until 2:00 --look detailed
+npx -y @agent-video/cli audio video.mp4 -o clip.aac --from 1:23 --until 2:00   # original sound
 \`\`\`
 
 - \`out/\` receives the grid JPEGs plus \`metadata.json\`: per-grid time
   ranges, key frames, and subtitle text. \`watch\` prints that document to
   stdout too.
+- \`audio\` writes the window's original sound as AAC, at any length, and
+  prints how clip times map to video times.
 - A decision the tool would ask a model to confirm needs \`--yes\` here.
 - URLs: download first, then pass the local path.
 - Raw core access remains \`process\` / \`extract\`; see \`--help\`.
@@ -125,7 +128,9 @@ Protocol — the response always tells you what to do next:
    \`internal\`).
 6. Success — a rendered grid is *not* a tagged body: one text block
    carrying time ranges, key frames, subtitles, and notices, followed by
-   one JPEG image block per grid.
+   one JPEG image block per grid. \`want: "audio"\` answers the same way: one
+   text block that places the clip on the video's clock, then one
+   \`audio/aac\` block.
 
 Refining parameters:
 
