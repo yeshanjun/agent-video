@@ -99,16 +99,13 @@ fn evict_for_heroes(
 ) -> layout::Layout {
     // Layout reads scores only to promote normal frames beside a hero; a dark
     // backdrop earns that cell no more than it earns a hero's.
-    let promotion = |picked: &[ScoredFrame]| -> Vec<f32> {
-        picked
-            .iter()
-            .map(|f| match score::has_dark_backdrop(&f.gray) {
-                true => -1.0,
-                false => f.score.get(),
-            })
-            .collect()
-    };
-    let scores = promotion(picked);
+    let mut scores: Vec<f32> = picked
+        .iter()
+        .map(|f| match score::has_dark_backdrop(&f.gray) {
+            true => -1.0,
+            false => f.score.get(),
+        })
+        .collect();
     if heroes.is_empty() {
         return layout::compute(&scores, heroes, aspect, spec);
     }
@@ -118,7 +115,7 @@ fn evict_for_heroes(
     let baseline = min_short_edge(&uniform).min(spec.min_cell_edge());
 
     loop {
-        let lay = layout::compute(&promotion(picked), heroes, aspect, spec);
+        let lay = layout::compute(&scores, heroes, aspect, spec);
         if min_short_edge(&lay) >= baseline {
             return lay;
         }
@@ -135,6 +132,7 @@ fn evict_for_heroes(
             return lay;
         };
         picked.remove(victim);
+        scores.remove(victim);
         for h in heroes.iter_mut() {
             if *h > victim {
                 *h -= 1;
