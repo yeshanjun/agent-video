@@ -7,10 +7,10 @@
 //! cost of keeping only order.
 //!
 //! Selection takes the best frame of each time slot, then the top of the rest,
-//! with temporal non-maximum suppression, so picks spread across time. Hero detection (which picks the layout)
-//! bypasses ranks and tests raw `scene_diff` against an absolute threshold:
-//! ranks always span the full range and so carry no evidence that anything
-//! stood out.
+//! with temporal non-maximum suppression, so picks spread across time. Hero
+//! detection (which picks the layout) bypasses ranks and tests raw `scene_diff`
+//! against an absolute threshold: ranks always span the full range and so carry
+//! no evidence that anything stood out.
 
 use std::ops::{Index, IndexMut};
 
@@ -414,6 +414,7 @@ fn rank_to_percentile(raws: &[RawScores], dim: Dim) -> Vec<f32> {
 pub struct Slots {
     start: f32,
     width: f32,
+    count: usize,
 }
 
 impl Slots {
@@ -424,16 +425,18 @@ impl Slots {
             (Some(first), Some(last)) => (first.ts.get(), last.ts.get()),
             _ => (0.0, 0.0),
         };
+        let count = (capacity / 2).max(1);
         Self {
             start,
-            width: (end - start) / (capacity / 2).max(1) as f32,
+            width: (end - start) / count as f32,
+            count,
         }
     }
 
-    /// The slot that holds `frame`.
+    /// The slot that holds `frame`; the last slot includes the end of the span.
     pub fn of(&self, frame: &ScoredFrame) -> usize {
         if self.width > 0.0 {
-            ((frame.ts.get() - self.start) / self.width) as usize
+            (((frame.ts.get() - self.start) / self.width) as usize).min(self.count - 1)
         } else {
             0
         }
@@ -483,10 +486,27 @@ pub fn select_top_k(frames: &[ScoredFrame], k: usize, min_gap: f32) -> Vec<usize
 /// different `scene_diff` distribution tunes this via `--hero-scene-diff`.
 pub const DEFAULT_HERO_SCENE_DIFF: f32 = 70.0;
 
+/// Luma up to which a pixel counts as dark backdrop.
+const DARK_LUMA: u8 = 24;
+/// Share of such pixels from which a frame has a dark backdrop.
+const DARK_SHARE: f32 = 0.8;
+
+/// Whether most of a frame is dark: black under a watermark, a night scene, a
+/// title card.
+///
+/// A cut to such a frame has a large `scene_diff` because the light went away,
+/// not because there is more to see. So it earns no large cell. It keeps its
+/// score and its normal cell, because it may hold content.
+pub fn has_dark_backdrop(gray: &GrayImage) -> bool {
+    let pixels = gray.as_raw();
+    let dark = pixels.iter().filter(|&&p| p <= DARK_LUMA).count();
+    dark as f32 >= DARK_SHARE * pixels.len() as f32
+}
+
 /// Pick hero frames from an already-selected set: those whose raw scene
-/// difference (at least `scene_diff_min`) marks a hard scene change. Returns
-/// at most `max_heroes` indices (into the passed slice), strongest change
-/// first.
+/// difference (at least `scene_diff_min`) marks a hard scene change to a frame
+/// without a dark backdrop. Returns at most `max_heroes` indices (into the
+/// passed slice), strongest change first.
 ///
 /// The criterion is an absolute magnitude, not a within-set statistic: rank
 /// normalization spreads scores over `0..=100` by construction, so any
@@ -502,7 +522,10 @@ pub fn pick_heroes(
     scene_diff_min: SceneDiff,
 ) -> Vec<usize> {
     let mut heroes: Vec<usize> = (0..selected.len())
-        .filter(|&i| selected[i].scene_diff.get() >= scene_diff_min.get())
+        .filter(|&i| {
+            selected[i].scene_diff.get() >= scene_diff_min.get()
+                && !has_dark_backdrop(&selected[i].gray)
+        })
         .collect();
     heroes.sort_by(|&a, &b| {
         selected[b]
@@ -547,7 +570,7 @@ mod tests {
     fn scored(ts: f32, score: f32) -> ScoredFrame {
         ScoredFrame {
             ts: crate::types::Ts::new(ts).expect("finite test ts"),
-            gray: Arc::new(GrayImage::new(1, 1)),
+            gray: Arc::new(GrayImage::from_pixel(1, 1, Luma([128]))),
             rgb: Arc::new(RgbImage::new(1, 1)),
             score: Score::new(score).expect("test score in 0..=100"),
             scene_diff: SceneDiff::new(0.0).expect("zero diff is valid"),
@@ -777,6 +800,14 @@ mod tests {
     }
 
     #[test]
+    fn reserves_exactly_half_the_cells_for_coverage() {
+        let fs: Vec<ScoredFrame> = (0..=60).map(|i| scored(i as f32, 0.0)).collect();
+        let slots = Slots::new(&fs, 12);
+        let used: std::collections::BTreeSet<usize> = fs.iter().map(|f| slots.of(f)).collect();
+        assert_eq!(used, (0..6).collect());
+    }
+
+    #[test]
     fn returns_indices_sorted_by_time() {
         let fs = vec![scored(9.0, 50.0), scored(1.0, 99.0)];
         let sel = select_top_k(&fs, 2, 0.0);
@@ -793,6 +824,19 @@ mod tests {
         ];
         let heroes = pick_heroes(&fs, 3, default_min_diff());
         assert_eq!(heroes, vec![3]);
+    }
+
+    #[test]
+    fn a_cut_to_a_dark_backdrop_is_no_hero() {
+        let mut watermarked = GrayImage::from_pixel(100, 100, Luma([2]));
+        for x in 0..100 {
+            for y in 90..100 {
+                watermarked.put_pixel(x, y, Luma([240]));
+            }
+        }
+        let mut fs = vec![with_diff(0.0, 90.0), with_diff(1.0, 120.0)];
+        fs[1].gray = Arc::new(watermarked);
+        assert_eq!(pick_heroes(&fs, 2, default_min_diff()), vec![0]);
     }
 
     #[test]

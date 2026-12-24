@@ -91,7 +91,7 @@ impl<'a> ProcessState<'a> {
                 max_heroes: cfg.max_heroes(),
             },
             chunker: Chunker::new(cfg.chunk_seconds()),
-            blanks: BlankFilter::new(cfg.gap_threshold()),
+            blanks: BlankFilter::default(),
             deduper: Deduper::new(cfg.hash_threshold(), cfg.dedup_window()),
             stretches: StretchDetector::new(
                 cfg.chunk_seconds(),

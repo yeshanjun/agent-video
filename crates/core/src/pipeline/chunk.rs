@@ -97,7 +97,18 @@ fn evict_for_heroes(
     aspect: Aspect,
     spec: &crate::types::CanvasSpec,
 ) -> layout::Layout {
-    let scores: Vec<f32> = picked.iter().map(|f| f.score.get()).collect();
+    // Layout reads scores only to promote normal frames beside a hero; a dark
+    // backdrop earns that cell no more than it earns a hero's.
+    let promotion = |picked: &[ScoredFrame]| -> Vec<f32> {
+        picked
+            .iter()
+            .map(|f| match score::has_dark_backdrop(&f.gray) {
+                true => -1.0,
+                false => f.score.get(),
+            })
+            .collect()
+    };
+    let scores = promotion(picked);
     if heroes.is_empty() {
         return layout::compute(&scores, heroes, aspect, spec);
     }
@@ -107,8 +118,7 @@ fn evict_for_heroes(
     let baseline = min_short_edge(&uniform).min(spec.min_cell_edge());
 
     loop {
-        let scores: Vec<f32> = picked.iter().map(|f| f.score.get()).collect();
-        let lay = layout::compute(&scores, heroes, aspect, spec);
+        let lay = layout::compute(&promotion(picked), heroes, aspect, spec);
         if min_short_edge(&lay) >= baseline {
             return lay;
         }
@@ -202,7 +212,7 @@ mod tests {
         use crate::types::{SceneDiff, Score, Ts};
         ScoredFrame {
             ts: Ts::new(ts).expect("finite test ts"),
-            gray: Arc::new(GrayImage::new(1, 1)),
+            gray: Arc::new(GrayImage::from_pixel(1, 1, image::Luma([128]))),
             rgb: Arc::new(RgbImage::new(1, 1)),
             score: Score::new(0.0).expect("zero score is valid"),
             scene_diff: SceneDiff::new(0.0).expect("zero diff is valid"),
@@ -272,6 +282,22 @@ mod tests {
 
         assert!(picked.len() < 16, "hero displaced some frames");
         assert_eq!(picked[0].ts.get(), 0.0, "the opening stays on the grid");
+    }
+
+    #[test]
+    fn promotes_no_dark_frame_beside_a_hero() {
+        let spec = crate::types::CanvasSpec::new(8000, 512).expect("valid test spec");
+        let mut picked: Vec<ScoredFrame> = (0..11).map(|i| scored(i as f32, i as f32)).collect();
+        picked[10].gray = Arc::new(GrayImage::new(1, 1));
+        let slots = score::Slots::new(&picked, 11);
+        let aspect = Aspect::new(16.0 / 9.0).expect("valid aspect");
+
+        let lay = evict_for_heroes(&mut picked, &mut [0], &slots, aspect, &spec);
+
+        assert_eq!(picked.len(), 11, "no frame evicted");
+        let width = |i: usize| lay.rects[i].expect("placed").w();
+        assert_eq!(width(9), width(0), "the best lit frame joins the hero row");
+        assert!(width(10) < width(0), "the dark one stays small");
     }
 
     #[test]

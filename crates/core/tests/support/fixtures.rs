@@ -117,6 +117,61 @@ pub fn framed_by_black() -> Option<Fixture> {
     })
 }
 
+/// Six seconds of a moving pattern under a bright logo. From second 2 the
+/// pattern is dimmed to a luma of about 30; the logo stays bright.
+pub fn dimmed_under_logo() -> Option<Fixture> {
+    drawn(
+        "dimmed-under-logo",
+        "testsrc2=duration=6:size=640x360:rate=30,rotate=t",
+        "colorlevels=romax=0.12:gomax=0.12:bomax=0.12:enable='gte(t,2)',\
+         drawbox=24:24:8:40:white:fill,drawbox=40:24:8:40:white:fill,\
+         drawbox=56:24:8:40:white:fill,drawbox=72:24:8:40:white:fill",
+    )
+}
+
+/// Two seconds of white, then a white title on black, with the same channel
+/// strip at the bottom throughout.
+pub fn title_after_white() -> Option<Fixture> {
+    drawn(
+        "title-after-white",
+        "color=white:duration=6:size=640x360:rate=30",
+        "drawbox=c=black:t=fill:enable='gte(t,2)',\
+         drawbox=280:150:12:60:white:fill,drawbox=310:150:12:60:white:fill,\
+         drawbox=340:150:12:60:white:fill,\
+         drawbox=0:320:640:40:black:fill,drawbox=40:328:20:24:white:fill,\
+         drawbox=80:328:20:24:white:fill,drawbox=120:328:20:24:white:fill,\
+         drawbox=160:328:20:24:white:fill,drawbox=200:328:20:24:white:fill",
+    )
+}
+
+/// Six seconds of a lavfi `source` with `filters` drawn on it.
+fn drawn(tag: &str, source: &str, filters: &str) -> Option<Fixture> {
+    require_ffmpeg()?;
+    let args = strings(&[
+        "-f",
+        "lavfi",
+        "-i",
+        source,
+        "-vf",
+        filters,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "drawn.mp4",
+    ]);
+    let dir = cached(tag, &args, &["drawn.mp4"], |scratch| {
+        run_ffmpeg(scratch, &args)
+    });
+    Some(Fixture {
+        media: dir.join("drawn.mp4"),
+        sidecar: None,
+        duration: 6.0,
+    })
+}
+
 /// Two exact PCM runs at video seconds 1..2 and 3..5; the container starts at 10.
 pub fn sparse_audio(rate: u32) -> Option<Fixture> {
     require_ffmpeg()?;

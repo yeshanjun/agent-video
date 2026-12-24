@@ -262,15 +262,15 @@ fn carries_sidecar_subtitles_into_grids() {
     );
 }
 
-#[test]
-fn black_lead_in_and_tail_take_no_cells() {
-    let fx = require_fixture!(support::fixtures::framed_by_black());
-    let dir = support::fresh_output_dir("black-extract");
+/// The fixture's metadata from `extract` and from `process`: frame filtering
+/// has to agree between them.
+fn both_pipelines(fx: &support::fixtures::Fixture, tag: &str) -> [wire::Metadata; 2] {
+    let dir = support::fresh_output_dir(&format!("{tag}-extract"));
     pipeline::extract_range(
         &source_of(&fx.media),
         OutputSink::Files(&dir),
         &support::config(2048, Overrides::default()),
-        TimeRange::new(0.0, 9.0).expect("valid range"),
+        TimeRange::new(0.0, fx.duration).expect("valid range"),
         SubtitleSource::Auto,
         &Stop::new(),
         &Discard,
@@ -278,12 +278,18 @@ fn black_lead_in_and_tail_take_no_cells() {
     .expect("extract succeeds on the synthesized fixture");
     let processed = run_process(
         &fx.media,
-        "black-process",
+        &format!("{tag}-process"),
         Overrides::default(),
         SubtitleSource::Auto,
         None,
     );
-    for meta in [support::read_metadata(&dir), processed] {
+    [support::read_metadata(&dir), processed]
+}
+
+#[test]
+fn black_lead_in_and_tail_take_no_cells() {
+    let fx = require_fixture!(support::fixtures::framed_by_black());
+    for meta in both_pipelines(&fx, "black") {
         for grid in &meta.grids {
             let (start, end) = (grid.time_range.start(), grid.time_range.end());
             assert!(
@@ -291,6 +297,28 @@ fn black_lead_in_and_tail_take_no_cells() {
                 "{start}-{end} reaches into black"
             );
         }
+    }
+}
+
+#[test]
+fn a_dimmed_picture_under_a_bright_logo_stays() {
+    let fx = require_fixture!(support::fixtures::dimmed_under_logo());
+    for meta in both_pipelines(&fx, "dimmed") {
+        let end = meta.grids.last().expect("a grid").time_range.end();
+        assert!(
+            end >= 4.5,
+            "the dimmed part is on the grid, not cut at {end}"
+        );
+    }
+}
+
+#[test]
+fn a_title_on_black_after_a_white_scene_stays() {
+    let fx = require_fixture!(support::fixtures::title_after_white());
+    for meta in both_pipelines(&fx, "title") {
+        let grid = meta.grids.last().expect("a grid");
+        assert!(grid.total_frames >= 2, "one frame for each of the pictures");
+        assert!(grid.time_range.end() >= 2.0, "the title is on the grid");
     }
 }
 

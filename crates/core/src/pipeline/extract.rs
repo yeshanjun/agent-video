@@ -87,7 +87,7 @@ fn run(
 
     let batch_size = extract_batch_frames(fps, cfg.chunk_seconds());
     let mut stream = CandidateStream::new(stream, batch_size, cfg.score_edge(), None);
-    let mut blanks = BlankFilter::new(cfg.gap_threshold());
+    let mut blanks = BlankFilter::default();
     let mut deduper = dedup::Deduper::new(cfg.hash_threshold(), cfg.dedup_window());
     let weights = cfg.weights();
     let spec = cfg.canvas_spec();
