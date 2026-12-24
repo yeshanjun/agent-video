@@ -63,6 +63,7 @@ pub fn process_chunk(
     let capacity = layout::grid_capacity(&env.spec, env.aspect);
     let span = chunk_span(&chunk);
     let min_gap = (0.5 * span / capacity as f32).max(env.min_gap_floor);
+    let slots = score::Slots::new(&chunk, capacity);
     let selected = score::select_top_k(&chunk, capacity, min_gap);
     let mut picked = extract_selected(&mut chunk, selected);
 
@@ -70,7 +71,7 @@ pub fn process_chunk(
     // regardless of the configured cap (which is 0 when heroes are disabled).
     let hero_budget = (capacity / 4).min(env.max_heroes);
     let mut heroes = score::pick_heroes(&picked, hero_budget, env.hero_scene_diff);
-    let lay = evict_for_heroes(&mut picked, &mut heroes, env.aspect, &env.spec);
+    let lay = evict_for_heroes(&mut picked, &mut heroes, &slots, env.aspect, &env.spec);
 
     let jpeg = compose::render(&picked, &lay, &heroes, env.jpeg_quality, env.hero_border_px)?;
     let draft = build_grid_draft(&picked, &heroes, lay.template);
@@ -86,11 +87,13 @@ pub fn process_chunk(
 /// layout and measure its smallest cell. The bar is what the same frames would
 /// get with no heroes at all (capped at `min_cell_edge`): heroes must pay for
 /// their size by displacing the weakest frames, never by shrinking everyone
-/// below that baseline. Hero indices are shifted to stay aligned with
-/// `picked`.
+/// below that baseline. A frame that is alone in its time slot goes last, so
+/// heroes do not open the holes that selection just closed. Hero indices are
+/// shifted to stay aligned with `picked`.
 fn evict_for_heroes(
     picked: &mut Vec<ScoredFrame>,
     heroes: &mut [usize],
+    slots: &score::Slots,
     aspect: Aspect,
     spec: &crate::types::CanvasSpec,
 ) -> layout::Layout {
@@ -109,9 +112,14 @@ fn evict_for_heroes(
         if min_short_edge(&lay) >= baseline {
             return lay;
         }
+        let slot: Vec<usize> = picked.iter().map(|f| slots.of(f)).collect();
+        let alone = |i: usize| slot.iter().filter(|&&s| s == slot[i]).count() == 1;
         let Some(victim) = (0..picked.len())
             .filter(|i| !heroes.contains(i))
-            .min_by(|&a, &b| picked[a].score.get().total_cmp(&picked[b].score.get()))
+            .min_by(|&a, &b| {
+                let score = |i: usize| picked[i].score.get();
+                alone(a).cmp(&alone(b)).then(score(a).total_cmp(&score(b)))
+            })
         else {
             // Only heroes left: nothing to trade away.
             return lay;
@@ -231,7 +239,8 @@ mod tests {
         let mut picked: Vec<ScoredFrame> = (0..16).map(|i| scored(i as f32, i as f32)).collect();
         let mut heroes = vec![15];
 
-        let lay = evict_for_heroes(&mut picked, &mut heroes, Aspect::SQUARE, &spec);
+        let slots = score::Slots::new(&picked, 16);
+        let lay = evict_for_heroes(&mut picked, &mut heroes, &slots, Aspect::SQUARE, &spec);
 
         assert!(picked.len() < 16, "hero displaced some frames");
         assert!(
@@ -250,6 +259,22 @@ mod tests {
     }
 
     #[test]
+    fn evicts_from_crowded_slots_before_opening_a_hole() {
+        // The opening scores lowest but is the only frame of its slot.
+        let spec = crate::types::CanvasSpec::new(2048, 512).expect("valid test spec");
+        let mut picked: Vec<ScoredFrame> = (0..16)
+            .map(|i| scored(if i == 0 { 0.0 } else { 30.0 + i as f32 }, i as f32))
+            .collect();
+        let mut heroes = vec![15];
+        let slots = score::Slots::new(&picked, 16);
+
+        evict_for_heroes(&mut picked, &mut heroes, &slots, Aspect::SQUARE, &spec);
+
+        assert!(picked.len() < 16, "hero displaced some frames");
+        assert_eq!(picked[0].ts.get(), 0.0, "the opening stays on the grid");
+    }
+
+    #[test]
     fn keeps_all_frames_when_hero_fits_free() {
         // An under-full grid has slack: the hero enlarges into free space and
         // nothing needs to go.
@@ -258,7 +283,8 @@ mod tests {
             (0..4).map(|i| scored(i as f32, 50.0 + i as f32)).collect();
         let mut heroes = vec![3];
 
-        let lay = evict_for_heroes(&mut picked, &mut heroes, Aspect::SQUARE, &spec);
+        let slots = score::Slots::new(&picked, 4);
+        let lay = evict_for_heroes(&mut picked, &mut heroes, &slots, Aspect::SQUARE, &spec);
 
         assert_eq!(picked.len(), 4, "no frame evicted");
         assert_eq!(heroes, vec![3]);

@@ -16,6 +16,7 @@ use crate::event::EventSink;
 use crate::types::{Aspect, CandidateFrame, GridMeta, LayoutKind, Ts};
 use crate::{compose, dedup::Deduper, layout};
 
+use super::blank::BlankFilter;
 use super::candidates::HashedFrame;
 use super::chunk::{GridResult, ProcessChunkEnv, process_chunk};
 use super::chunker::{Chunk, Chunker};
@@ -49,6 +50,7 @@ pub struct ProcessState<'a> {
     env: ProcessChunkEnv,
     /// Groups only the frames admitted by dedup.
     chunker: Chunker,
+    blanks: BlankFilter,
     deduper: Deduper,
     stretches: StretchDetector,
     last_ts: Option<Ts>,
@@ -89,6 +91,7 @@ impl<'a> ProcessState<'a> {
                 max_heroes: cfg.max_heroes(),
             },
             chunker: Chunker::new(cfg.chunk_seconds()),
+            blanks: BlankFilter::new(cfg.gap_threshold()),
             deduper: Deduper::new(cfg.hash_threshold(), cfg.dedup_window()),
             stretches: StretchDetector::new(
                 cfg.chunk_seconds(),
@@ -123,6 +126,13 @@ impl<'a> ProcessState<'a> {
         if let Some(stretch) = self.stretches.observe(&sample) {
             self.emit_static(stretch)?;
         }
+        if let Some(sample) = self.blanks.admit(sample) {
+            self.select(sample)?;
+        }
+        Ok(())
+    }
+
+    fn select(&mut self, sample: HashedFrame) -> Result<()> {
         if self.deduper.accepts(&sample.hash) {
             let chunks = self.chunker.push(sample.frame, self.capacity());
             self.handle_chunks(chunks)?;
@@ -134,6 +144,9 @@ impl<'a> ProcessState<'a> {
     pub fn finish(mut self) -> Result<(f32, Vec<GridMeta>)> {
         if let Some(stretch) = self.stretches.finish() {
             self.emit_static(stretch)?;
+        }
+        if let Some(sample) = self.blanks.finish() {
+            self.select(sample)?;
         }
         let chunks = self.chunker.finish(self.capacity());
         self.handle_chunks(chunks)?;

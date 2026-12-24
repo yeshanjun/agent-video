@@ -6,8 +6,8 @@
 //! chunk** to `0..=100` and weighted into a final score: scale-free, at the
 //! cost of keeping only order.
 //!
-//! Selection takes the top-k with temporal non-maximum suppression, so
-//! picks spread across time. Hero detection (which picks the layout)
+//! Selection takes the best frame of each time slot, then the top of the rest,
+//! with temporal non-maximum suppression, so picks spread across time. Hero detection (which picks the layout)
 //! bypasses ranks and tests raw `scene_diff` against an absolute threshold:
 //! ranks always span the full range and so carry no evidence that anything
 //! stood out.
@@ -408,29 +408,63 @@ fn rank_to_percentile(raws: &[RawScores], dim: Dim) -> Vec<f32> {
     out
 }
 
-/// Select up to `k` frames by descending score, enforcing a minimum temporal
+/// Equal time slots over one competition set. Scores compare change and detail,
+/// so a calm opening or ending loses to busy footage frame by frame; a slot
+/// that keeps its best frame keeps that stretch on the grid.
+pub struct Slots {
+    start: f32,
+    width: f32,
+}
+
+impl Slots {
+    /// Slots for a grid of `capacity` cells over the span of `frames`, which
+    /// are in time order. Half the cells go to coverage, half to merit.
+    pub fn new(frames: &[ScoredFrame], capacity: usize) -> Self {
+        let (start, end) = match (frames.first(), frames.last()) {
+            (Some(first), Some(last)) => (first.ts.get(), last.ts.get()),
+            _ => (0.0, 0.0),
+        };
+        Self {
+            start,
+            width: (end - start) / (capacity / 2).max(1) as f32,
+        }
+    }
+
+    /// The slot that holds `frame`.
+    pub fn of(&self, frame: &ScoredFrame) -> usize {
+        if self.width > 0.0 {
+            ((frame.ts.get() - self.start) / self.width) as usize
+        } else {
+            0
+        }
+    }
+}
+
+/// Select up to `k` of `frames` (in time order), enforcing a minimum temporal
 /// gap (`min_gap`, seconds) between any two selected frames.
 ///
-/// Greedy: walk frames best-first, accept one only if it is at least `min_gap`
-/// from every already-accepted frame. Returns indices into `frames`, sorted by
-/// timestamp ascending.
+/// Greedy, best-first, in two rounds: the best frame of each time slot
+/// ([`Slots`]), then the best of the rest. Returns indices into `frames`,
+/// sorted by timestamp ascending.
 pub fn select_top_k(frames: &[ScoredFrame], k: usize, min_gap: f32) -> Vec<usize> {
-    if k == 0 || frames.is_empty() {
-        return Vec::new();
-    }
     let mut order: Vec<usize> = (0..frames.len()).collect();
     order.sort_by(|&a, &b| frames[b].score.get().total_cmp(&frames[a].score.get()));
 
+    let slots = Slots::new(frames, k);
     let mut chosen: Vec<usize> = Vec::with_capacity(k);
-    for &i in &order {
-        if chosen.len() == k {
-            break;
-        }
-        let too_close = chosen
-            .iter()
-            .any(|&c| (frames[c].ts.get() - frames[i].ts.get()).abs() < min_gap);
-        if !too_close {
-            chosen.push(i);
+    for one_per_slot in [true, false] {
+        for &i in &order {
+            if chosen.len() == k {
+                break;
+            }
+            let blocked = chosen.iter().any(|&c| {
+                c == i
+                    || (frames[c].ts.get() - frames[i].ts.get()).abs() < min_gap
+                    || (one_per_slot && slots.of(&frames[c]) == slots.of(&frames[i]))
+            });
+            if !blocked {
+                chosen.push(i);
+            }
         }
     }
     chosen.sort_by(|&a, &b| frames[a].ts.cmp(&frames[b].ts));
@@ -723,6 +757,23 @@ mod tests {
         let fs = vec![scored(0.0, 90.0), scored(0.5, 95.0), scored(5.0, 80.0)];
         let sel = select_top_k(&fs, 3, 2.0);
         assert_eq!(sel, vec![1, 2], "0.5s neighbor of the best is suppressed");
+    }
+
+    #[test]
+    fn a_calm_stretch_keeps_cells_beside_busy_footage() {
+        // 20 calm seconds, then 40 busy ones that outscore every calm frame.
+        let fs: Vec<ScoredFrame> = (0..60)
+            .map(|i| scored(i as f32, if i < 20 { 10.0 } else { 50.0 } + (i % 7) as f32))
+            .collect();
+        let sel = select_top_k(&fs, 12, 0.5);
+        assert_eq!(sel.len(), 12);
+        let mut last = 0.0;
+        for i in sel {
+            let ts = fs[i].ts.get();
+            assert!(ts - last <= 20.0, "hole before {ts}, from {last}");
+            last = ts;
+        }
+        assert!(last >= 49.0, "the ending is on the grid: {last}");
     }
 
     #[test]

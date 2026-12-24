@@ -1,7 +1,7 @@
 # agent-video
 
 Turn a video into VLM-readable grid images. Instead of feeding a model one frame
-at a time, agent-video samples frames, drops blurry and near-duplicate ones, scores
+at a time, agent-video samples frames, drops black, blurry and near-duplicate ones, scores
 the rest, and packs them into grid images sized to a single pixel budget. Key
 frames get larger cells so important moments keep their detail.
 

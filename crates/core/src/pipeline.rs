@@ -9,6 +9,7 @@
 //! forward (see `state`) — the unit of competition is "whatever fills one
 //! grid".
 
+mod blank;
 mod candidates;
 mod chunk;
 mod chunker;
