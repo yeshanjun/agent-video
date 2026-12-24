@@ -72,9 +72,10 @@ impl Sound {
         &self.adts
     }
 
-    /// The window the clip covers.
-    pub fn window(&self) -> Window {
-        self.window
+    /// Length of the clip: it ends with its last sound, which may be well
+    /// before the window does.
+    pub fn seconds(&self) -> f64 {
+        self.sound_end - self.window.start()
     }
 
     /// Where the clip sits on the video's clock, for the reader who has to line

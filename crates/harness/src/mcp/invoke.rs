@@ -380,7 +380,8 @@ mod tests {
 
     #[test]
     fn audio_past_the_response_ceiling_names_a_length_that_fits() {
-        let mut env = env(probe(60.0, vec![]), false);
+        // The sound stops a third into the window: the length must come from it.
+        let mut env = env(probe(180.0, vec![]), false);
         std::sync::Arc::get_mut(&mut env.deps)
             .expect("sole owner")
             .config

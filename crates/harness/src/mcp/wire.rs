@@ -321,7 +321,7 @@ impl Wire {
             .max_bytes
             .saturating_sub(text.len() + RESPONSE_OVERHEAD + BLOCK_OVERHEAD);
         if data.len() > room {
-            let fits = clip.window().span() * room as f64 / data.len() as f64;
+            let fits = clip.seconds() * room as f64 / data.len() as f64;
             return failed(&Fault::bad_input(format!(
                 "this clip is {} as base64, past the {} response ceiling \
                  (budget.max_response_bytes). Ask for about {:.0} seconds at a time with \

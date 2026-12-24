@@ -767,6 +767,15 @@ fn run_audio(
 ) -> anyhow::Result<()> {
     use harness::schema::TimeValue;
 
+    // By file identity, so links count too. An output that does not exist yet
+    // is an error here and cannot be the source.
+    if same_file::is_same_file(source, out).unwrap_or(false) {
+        anyhow::bail!(
+            "{} is the source video itself, and writing the clip would destroy it; give -o another \
+             path",
+            out.display()
+        );
+    }
     let probe = probe_local(source)?;
     let (window, notices) = harness::time::resolve_window(
         from.map(TimeValue::Text).as_ref(),
@@ -837,6 +846,24 @@ fn run_transcript(source: &str, from: Option<String>, until: Option<String>) -> 
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn audio_refuses_to_write_over_its_source() {
+        let dir = std::env::temp_dir().join(format!("av-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (source, link) = (dir.join("a.mp4"), dir.join("link.aac"));
+        std::fs::write(&source, b"video").expect("write source");
+        std::fs::hard_link(&source, &link).expect("hard link");
+        for out in [&source, &link] {
+            let refused = run_audio(source.to_str().expect("utf-8 path"), out, None, None)
+                .expect_err("the output is the source");
+            assert!(
+                refused.to_string().contains("the source video itself"),
+                "{refused}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 
     /// Pins the cross-crate assumption behind the harness's `raw` vetting
     /// (`agent_video_harness::raw`, `forbidden_flag`): its `-o` prefix ban
