@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/doggo-devs/agent-video.git",
+    "url": "git+https://github.com/yeshanjun/agent-video.git",
     "directory": "surfaces/pi"
   },
   "dependencies": {
