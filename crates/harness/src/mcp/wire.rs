@@ -258,11 +258,12 @@ fn describe_grids(meta: &CoreMetadata, notices: &[String]) -> String {
     lines.join("\n")
 }
 
-/// Budgeted renderer for grid results.
+/// Budgeted renderer for media results.
 ///
 /// [`Wire::ready`] is the only path that builds a grid answer: it drops
 /// tail grids that would exceed the configured response ceiling and names
-/// the `from` value that resumes the window.
+/// the `from` value that resumes the window. [`Wire::sound`] does the same for
+/// a clip, which is recorded only as far as [`Wire::clip_room`] allows.
 pub(super) struct Wire {
     max_bytes: usize,
 }
@@ -308,32 +309,34 @@ impl Wire {
         ready_result(meta, &notices)
     }
 
-    /// Render a clip: the text that places it on the video clock, then the
-    /// audio. A clip has no tail to drop, so one past the ceiling is refused
-    /// with the length that fits.
+    /// Bytes a clip may hold before base64. The text's own prose fits in
+    /// [`RESPONSE_OVERHEAD`]; what the caller put into it is charged here.
+    pub(super) fn clip_room(&self, source: &str, notices: &[String]) -> usize {
+        let text = source.len() + notices.iter().map(String::len).sum::<usize>();
+        self.max_bytes
+            .saturating_sub(text + RESPONSE_OVERHEAD + BLOCK_OVERHEAD)
+            / 4
+            * 3
+    }
+
+    /// Render a clip recorded within [`Wire::clip_room`]: the text that places
+    /// it on the video clock, then the audio.
     pub(super) fn sound(&self, source: &str, clip: &Sound, notices: &[String]) -> CallToolResult {
         use base64::Engine as _;
         let mut lines: Vec<String> = notices.iter().map(|n| format!("note: {n}")).collect();
-        lines.push(clip.describe(source));
-        let text = lines.join("\n");
-        let data = base64::engine::general_purpose::STANDARD.encode(clip.adts());
-        let room = self
-            .max_bytes
-            .saturating_sub(text.len() + RESPONSE_OVERHEAD + BLOCK_OVERHEAD);
-        if data.len() > room {
-            let fits = clip.seconds() * room as f64 / data.len() as f64;
-            return failed(&Fault::bad_input(format!(
-                "this clip is {} as base64, past the {} response ceiling \
-                 (budget.max_response_bytes). Ask for about {:.0} seconds at a time with \
-                 from/until, or write the sound to a file with `agent-video audio <file> -o \
-                 clip.aac`.",
-                format_bytes(data.len() as u64),
+        if let Some(from) = clip.resumes_at() {
+            lines.push(format!(
+                "note: response budget: the clip stops at {} because the rest did not fit the {} \
+                 ceiling. Call again with from: {from} for the rest, or use the CLI \
+                 (`agent-video audio -o clip.aac`), which writes a file and has no such ceiling.",
+                format_ts(from as f32),
                 format_bytes(self.max_bytes as u64),
-                fits.floor().max(1.0)
-            )));
+            ));
         }
+        lines.push(clip.describe(source));
+        let data = base64::engine::general_purpose::STANDARD.encode(clip.adts());
         CallToolResult::success(vec![
-            ContentBlock::text(text),
+            ContentBlock::text(lines.join("\n")),
             ContentBlock::audio(data, CLIP_MIME),
         ])
     }

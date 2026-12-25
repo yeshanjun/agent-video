@@ -783,7 +783,7 @@ fn run_audio(
         probe.duration,
     )
     .map_err(|e| anyhow::anyhow!("{}", e.0))?;
-    let clip = harness::sound::record(std::path::Path::new(source), window)
+    let clip = harness::sound::record(std::path::Path::new(source), window, usize::MAX)
         .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     std::fs::write(out, clip.adts())
         .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", out.display()))?;

@@ -127,10 +127,10 @@ to get a transcript back as timestamped lines; it is cached and rides along
 with every grid afterwards.
 
 Set `want: "audio"` to get the original sound of `from`/`until` as an MCP
-`audio` block, for a model that can listen: AAC, 16 kHz mono, at most 170
-seconds per call. The text in front of it says how to turn a time in the clip
-into a time in the video. The CLI writes the same sound to a file and has no
-length limit.
+`audio` block, for a model that can listen: AAC, 16 kHz mono. The text in front
+of it says how to turn a time in the clip into a time in the video. A window
+past `budget.max_response_bytes` returns its beginning and the `from` for the
+rest; the CLI writes the same sound to a file and has no such ceiling.
 
 Transcription takes one of two routes. `WHISPER_API_KEY` sends audio to an
 OpenAI-compatible endpoint (Groq's `whisper-large-v3-turbo` by default) —

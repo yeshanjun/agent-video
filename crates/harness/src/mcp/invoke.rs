@@ -89,38 +89,18 @@ fn transcript_gate_key(
 
 // ── original sound ──
 
-/// Longest window one answer carries. At the clip's bit rate even noise stays
-/// under 1 MB of base64 at this length, and MCP hosts commonly cut a message
-/// there.
-const MAX_INLINE_SECONDS: f64 = 170.0;
-
 /// The `want: "audio"` flow: one text block that places the clip on the video
-/// clock, then the clip. A window past [`MAX_INLINE_SECONDS`] answers with its
-/// beginning and quotes the call for the rest.
+/// clock, then the clip.
 pub(super) fn audio_flow(
-    args: &VideoArgs,
+    source: &str,
     media: &Path,
-    requested: Window,
-    mut notices: Vec<String>,
+    window: Window,
+    notices: &[String],
     deps: &ServerDeps,
 ) -> CallToolResult {
-    let window = requested.leading(MAX_INLINE_SECONDS);
-    if window.end() < requested.end() {
-        let rest = VideoArgs {
-            from: Some(TimeValue::Number(window.end())),
-            until: Some(TimeValue::Number(requested.end())),
-            ..args.clone()
-        };
-        notices.push(format!(
-            "one call returns at most {MAX_INLINE_SECONDS} seconds of sound, so this clip stops at \
-             {}. For the rest, call again with {}, or write the whole window to a file with \
-             `agent-video audio <file> -o clip.aac`.",
-            format_ts(window.end() as f32),
-            serde_json::to_string(&rest).expect("VideoArgs serializes")
-        ));
-    }
-    match sound::record(media, window) {
-        Ok(clip) => Wire::new(&deps.config).sound(&args.source, &clip, &notices),
+    let wire = Wire::new(&deps.config);
+    match sound::record(media, window, wire.clip_room(source, notices)) {
+        Ok(clip) => wire.sound(source, &clip, notices),
         Err(fault) => failed(&fault),
     }
 }
@@ -353,57 +333,56 @@ mod tests {
         );
     }
 
-    #[test]
-    fn long_audio_window_fits_a_megabyte_and_quotes_the_call_for_the_rest() {
-        let env = env(probe(200.0, vec![]), false);
-        let file = noise(&env, 200);
-        let first = call(&env, serde_json::json!({"source": file, "want": "audio"}));
-        let clips = audio_of(&first);
-        assert_eq!(clips.len(), 1, "{}", text_of(&first));
-        assert!(clips[0].1.len() < 960 * 1024, "{} bytes", clips[0].1.len());
-
-        let text = text_of(&first);
-        let (_, quoted) = text.split_once("call again with ").expect("a next call");
-        let next: serde_json::Value = serde_json::Deserializer::from_str(quoted)
-            .into_iter()
-            .next()
-            .expect("the note quotes a call")
-            .expect("the quoted call is JSON");
-        assert_eq!(
-            (&next["from"], &next["until"]),
-            (&170.0.into(), &200.0.into())
-        );
-        let rest = call(&env, next);
-        assert_eq!(audio_of(&rest).len(), 1, "{}", text_of(&rest));
-        assert!(!text_of(&rest).contains("call again"), "{}", text_of(&rest));
+    /// The `from` a cut clip names for the rest of its window.
+    fn resumes_at(result: &CallToolResult) -> Option<f64> {
+        let text = text_of(result);
+        let (_, tail) = text.split_once("Call again with from: ")?;
+        let (seconds, _) = tail.split_once(' ').expect("prose follows the number");
+        Some(seconds.parse().expect("seconds"))
     }
 
-    #[test]
-    fn audio_past_the_response_ceiling_names_a_length_that_fits() {
-        // The sound stops a third into the window: the length must come from it.
-        let mut env = env(probe(180.0, vec![]), false);
+    fn set_ceiling(env: &mut crate::mcp::testutil::TestEnv, bytes: u64) {
         std::sync::Arc::get_mut(&mut env.deps)
             .expect("sole owner")
             .config
             .budget
-            .max_response_bytes = std::num::NonZeroU64::new(100 * 1024).expect("nonzero");
-        let file = noise(&env, 60);
-        let body = body_of(&call(
-            &env,
-            serde_json::json!({"source": file, "want": "audio"}),
-        ));
-        assert_eq!(body["kind"], "bad_input", "{body}");
-        let error = body["error"].as_str().expect("error text");
-        let seconds: f64 = error
-            .split_once("about ")
-            .and_then(|(_, tail)| tail.split_once(" seconds"))
-            .and_then(|(n, _)| n.parse().ok())
-            .unwrap_or_else(|| panic!("a length to ask for: {error}"));
-        let r = call(
-            &env,
-            serde_json::json!({"source": file, "want": "audio", "until": seconds}),
-        );
+            .max_response_bytes = std::num::NonZeroU64::new(bytes).expect("nonzero");
+    }
+
+    #[test]
+    fn audio_past_the_response_ceiling_continues_call_by_call() {
+        const CEILING: usize = 100 * 1024;
+        // The sound stops before the window does: no call may point past it.
+        let mut env = env(probe(180.0, vec![]), false);
+        set_ceiling(&mut env, CEILING as u64);
+        let file = noise(&env, 50);
+        let mut from = 0.0;
+        let mut calls = 0;
+        loop {
+            let r = call(
+                &env,
+                serde_json::json!({"source": file, "want": "audio", "from": from}),
+            );
+            assert_eq!(audio_of(&r).len(), 1, "{}", text_of(&r));
+            let bytes = serde_json::to_string(&r).expect("serializes").len();
+            assert!(bytes <= CEILING, "{bytes} bytes");
+            calls += 1;
+            let Some(next) = resumes_at(&r) else { break };
+            assert!(bytes > CEILING * 9 / 10, "a cut clip fills the ceiling");
+            assert!(next > from && next < 50.0, "{from} -> {next}");
+            from = next;
+        }
+        assert!(calls > 1, "50 s of noise is past the ceiling");
+    }
+
+    #[test]
+    fn audio_moves_forward_under_the_smallest_ceiling() {
+        let mut env = env(probe(2.0, vec![]), false);
+        set_ceiling(&mut env, 1);
+        let file = noise(&env, 2);
+        let r = call(&env, serde_json::json!({"source": file, "want": "audio"}));
         assert_eq!(audio_of(&r).len(), 1, "{}", text_of(&r));
+        assert!(resumes_at(&r) > Some(0.0), "{}", text_of(&r));
     }
 
     #[test]

@@ -441,7 +441,7 @@ fn clip_keeps_the_video_clock_across_gaps() {
     // Sound at 1..2 s and 3..5 s of a container that starts at 10.
     let fx = require_fixture!(support::fixtures::sparse_audio(44_100));
     let record = |from, until| {
-        record_clip(&source_of(&fx.media), &Stop::new(), from, until).expect("records")
+        record_clip(&source_of(&fx.media), &Stop::new(), from, until, usize::MAX).expect("records")
     };
     let Recording::Clip(clip) = record(0.5, 4.5) else {
         panic!("the window holds sound");
@@ -474,7 +474,7 @@ fn clip_keeps_the_video_clock_across_gaps() {
 fn clip_of_a_silent_video_reports_a_missing_track() {
     let fx = require_fixture!(support::fixtures::keyframe_poor(2.0));
     assert!(matches!(
-        record_clip(&source_of(&fx.media), &Stop::new(), 0.0, 2.0),
+        record_clip(&source_of(&fx.media), &Stop::new(), 0.0, 2.0, usize::MAX),
         Ok(Recording::NoTrack)
     ));
 }
