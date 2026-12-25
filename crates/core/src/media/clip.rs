@@ -49,15 +49,26 @@ pub struct AudioClip {
     /// AAC-LC, 16 kHz mono, every frame behind its own ADTS header.
     pub adts: Vec<u8>,
     /// End of the last sample on the video clock; earlier than the window's
-    /// end when the track stops first.
+    /// end when the track stops first or the clip is cut.
     pub sound_end: SamplePos,
+    /// The byte limit ended the clip: the window holds more sound after
+    /// `sound_end`.
+    pub cut: bool,
 }
 
-/// Record `[start, end)` seconds of the source's best audio track.
+/// Record `[start, end)` seconds of the source's best audio track, or as much
+/// of its beginning as fits in `max_bytes`. A clip always holds some sound, so a
+/// caller that resumes from its end moves forward under any limit.
 ///
 /// Decodes from the head of the file, as transcription does: a seek would need
 /// a second rule for placing samples on the video clock.
-pub fn record_clip(source: &Source, stop: &Stop, start: f64, end: f64) -> Result<Recording> {
+pub fn record_clip(
+    source: &Source,
+    stop: &Stop,
+    start: f64,
+    end: f64,
+    max_bytes: usize,
+) -> Result<Recording> {
     let position =
         |seconds| SamplePos::from_seconds(seconds).map_err(|e| encode_error("placing window", e));
     let (first, end) = (position(start)?, position(end)?);
@@ -87,14 +98,25 @@ pub fn record_clip(source: &Source, stop: &Stop, start: f64, end: f64) -> Result
         encoder.silence(chunk.start.advance(from).samples_since(cursor))?;
         encoder.push(&chunk.samples[from..until])?;
         cursor = chunk.start.advance(until);
+        if encoder.units_within(max_bytes) < encoder.unit_ends.len() {
+            break;
+        }
     }
-    match encoder {
-        Some(encoder) => Ok(Recording::Clip(AudioClip {
-            adts: encoder.finish()?,
-            sound_end: cursor,
-        })),
-        None => Ok(Recording::Empty { before, after }),
+    let Some(mut encoder) = encoder else {
+        return Ok(Recording::Empty { before, after });
+    };
+    encoder.finish()?;
+    let units = encoder.units_within(max_bytes);
+    let cut = units < encoder.unit_ends.len();
+    if cut {
+        encoder.adts.truncate(encoder.unit_ends[units - 1]);
+        cursor = first.advance((units - 1) * FRAME_SAMPLES);
     }
+    Ok(Recording::Clip(AudioClip {
+        adts: encoder.adts,
+        sound_end: cursor,
+        cut,
+    }))
 }
 
 /// FFmpeg's native AAC encoder plus ADTS framing.
@@ -107,6 +129,8 @@ struct AdtsEncoder {
     pending: Vec<f32>,
     pts: i64,
     adts: Vec<u8>,
+    /// Where each access unit ends in `adts`: the places the stream can be cut.
+    unit_ends: Vec<usize>,
 }
 
 impl AdtsEncoder {
@@ -129,7 +153,16 @@ impl AdtsEncoder {
             pending: Vec::with_capacity(FRAME_SAMPLES),
             pts: 0,
             adts: Vec::new(),
+            unit_ends: Vec::new(),
         })
+    }
+
+    /// How many leading units fit in `max_bytes`. At least two: the first is
+    /// priming, and a clip without sound would leave nothing to resume from.
+    fn units_within(&self, max_bytes: usize) -> usize {
+        self.unit_ends
+            .partition_point(|&end| end <= max_bytes)
+            .max(2)
     }
 
     fn silence(&mut self, mut samples: usize) -> Result<()> {
@@ -153,15 +186,14 @@ impl AdtsEncoder {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<u8>> {
+    fn finish(&mut self) -> Result<()> {
         if !self.pending.is_empty() {
             self.encode_pending()?;
         }
         self.encoder
             .send_eof()
             .map_err(|e| encode_error("flushing AAC encoder", e))?;
-        self.drain()?;
-        Ok(self.adts)
+        self.drain()
     }
 
     fn encode_pending(&mut self) -> Result<()> {
@@ -189,6 +221,7 @@ impl AdtsEncoder {
                     let unit = packet.data().unwrap_or_default();
                     self.adts.extend_from_slice(&adts_header(unit.len())?);
                     self.adts.extend_from_slice(unit);
+                    self.unit_ends.push(self.adts.len());
                 }
                 Recv::Drained => return Ok(()),
                 Recv::Broken(e) => return Err(encode_error("encoding AAC", e)),

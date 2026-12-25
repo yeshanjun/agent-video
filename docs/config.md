@@ -76,7 +76,7 @@ on what one MCP result may carry.
 |-----|------|---------|-----------|----------|
 | `max` | integer | `8` | must be > 0 | Chunk-count ceiling. Above it the run's chunks are widened to fit or, if even the widened chunks are too thin, it requires explicit consent. A bound on grids, never a prediction: dedup decides the real count after decode. |
 | `max_stretch_seconds` | integer | `600` | must be > 0 | Degradation floor: the most seconds one widened chunk may cover. Past it the plan is likely too thin to be useful, so running it requires explicit consent. |
-| `max_response_bytes` | integer | `8388608` (8 MiB) | must be > 0 | Bytes one MCP tool result may carry, images and text together. Grids past it are dropped from the tail and the reply names the call that resumes from the first one dropped. Raise it if you know your client's limit; the CLI path writes grids as files and is not affected. |
+| `max_response_bytes` | integer | `8388608` (8 MiB) | must be > 0 | Bytes one MCP tool result may carry, text, images and sound together. Grids past it are dropped from the tail, a sound clip past it is cut, and the reply names the `from` that resumes there. Set it to your client's limit if you know it; the CLI writes files and is not affected. |
 
 That last key is a property of your *client*, not of this tool: nothing in
 MCP bounds a message and nothing negotiates a bound. The official

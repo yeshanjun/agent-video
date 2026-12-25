@@ -288,7 +288,7 @@ fn execute_decision(
             let Some(media) = media_path.or_else(|| resolve_media(&args.source, deps)) else {
                 return failed(&evicted_rip());
             };
-            audio_flow(args, &media, window, all, deps)
+            audio_flow(&args.source, &media, window, &all, deps)
         }
         Decision::Download { plan, token, .. } => {
             execute_download(&args.source, plan, token, deps, notify)

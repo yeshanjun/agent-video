@@ -57,13 +57,11 @@ sound, not a rendering of the transcript.
   so `from` plus a time in the clip is the time in the video, and the text block
   says so with the number. The clip ends early when the sound does, and the text
   says where.
-- **Length.** One call carries at most 170 seconds, which keeps the base64 under
-  1 MB for any content. A longer window returns its first 170 seconds, and the
-  text quotes the call for the rest. `agent-video audio` writes a file instead
-  and has no limit.
-- **Refusals.** All are `bad_input`: the source has no audio track; the window
-  holds no sound (the message names the nearest sound); the clip is past
-  `budget.max_response_bytes` (the message names a length that fits).
+- **Length.** `budget.max_response_bytes` is the only limit. A window past it
+  returns the beginning that fits, and the text names the `from` for the rest.
+  `agent-video audio` writes a file instead and has no such ceiling.
+- **Refusals.** Both are `bad_input`: the source has no audio track; the window
+  holds no sound (the message names the nearest sound).
 
 ### The probe summary
 
