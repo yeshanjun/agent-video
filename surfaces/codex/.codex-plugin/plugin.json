@@ -1,6 +1,6 @@
 {
   "name": "agent-video",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first.",
   "homepage": "https://github.com/yeshanjun/agent-video",
   "repository": "https://github.com/yeshanjun/agent-video",
