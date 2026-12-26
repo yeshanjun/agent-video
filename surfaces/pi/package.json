@@ -1,6 +1,6 @@
 {
   "name": "@agent-video/pi",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Watch a video or a live stream (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; a live URL captures a new part on every call, by default the last 30 seconds. `want: \"file\"` saves the video for the user instead.",
   "license": "Apache-2.0",
   "repository": {
@@ -9,7 +9,7 @@
     "directory": "surfaces/pi"
   },
   "dependencies": {
-    "@agent-video/cli": "0.3.0"
+    "@agent-video/cli": "0.4.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

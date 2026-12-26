@@ -1,6 +1,6 @@
 {
   "name": "agent-video",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Watch a video or a live stream (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; a live URL captures a new part on every call, by default the last 30 seconds. `want: \"file\"` saves the video for the user instead.",
   "homepage": "https://github.com/yeshanjun/agent-video",
   "repository": "https://github.com/yeshanjun/agent-video",
