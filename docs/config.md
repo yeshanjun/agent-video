@@ -64,7 +64,7 @@ platform-derived.
 
 | Key | Type | Default | Validation | Controls |
 |-----|------|---------|-----------|----------|
-| `analysis_max_height` | integer | `480` | must be > 0 | Frame-height ceiling for analysis rips (the grid-quality ceiling). Part of the rip's cache key, so changing it produces a distinct cache entry rather than serving stale bytes. |
+| `analysis_max_height` | integer | `480` | must be > 0 | Frame-height ceiling for analysis rips (the grid-quality ceiling). A source with nothing at or under it gives its smallest rendition. Part of the rip's cache key, so changing it produces a distinct cache entry rather than serving stale bytes. |
 | `max_bytes` | integer | `1073741824` (1 GiB) | must be > 0 | Size past which a download is refused, or stopped when the size was not known, with the size named. The call repeated with `allow_large: true` goes past it. |
 | `sync_wait_seconds` | integer | `300` | must be > 0 | How long a download may block the `video` call before detaching into the background tracker. Generous by design: for an agent one blocked call is cheaper than a chain of pending polls, each of which costs a full model round trip. |
 

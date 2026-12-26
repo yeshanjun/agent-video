@@ -7,6 +7,7 @@
 //! `--progress-template` for progress, `--print after_move:filepath` for the
 //! final path; the human progress bar is never parsed.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -14,7 +15,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::{
-    Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SizeLimit, SourceInfo,
+    Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SizeLimit, SourceInfo, check_opens,
     move_to_free_name,
 };
 use crate::config::Config;
@@ -22,6 +23,8 @@ use crate::cookies::CookieHandle;
 use crate::fault::Fault;
 use crate::netguard::VettedUrl;
 use crate::relay::PolicyRelay;
+
+use document::analysis_recipe;
 
 mod document;
 
@@ -35,6 +38,16 @@ const INSTALL_HINT: &str = "yt-dlp not found on PATH — install it (https://git
 pub struct YtdlpRecipe {
     /// yt-dlp `-f` format selector.
     pub format: String,
+    /// yt-dlp `-S` order that `format` picks by; `None` = its own.
+    pub sort: Option<String>,
+}
+
+impl YtdlpRecipe {
+    fn args(&self) -> impl Iterator<Item = String> {
+        let format = ["-f".to_string(), self.format.clone()];
+        let sort = self.sort.clone().map(|by| ["-S".to_string(), by]);
+        format.into_iter().chain(sort.into_iter().flatten())
+    }
 }
 
 // ── sidecar promotion ──
@@ -289,12 +302,17 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(60);
 /// Assemble the `yt-dlp -J` probe arguments, routing every connection
 /// through the relay with `--proxy`. Extracted so a test can assert the
 /// proxy is wired without spawning yt-dlp.
-fn probe_args(url: &VettedUrl, relay: &PolicyRelay, cookies: &CookieHandle) -> Vec<String> {
-    let mut args: Vec<String> = ["-J", "--no-playlist", "--proxy"]
+fn probe_args(
+    url: &VettedUrl,
+    analysis: &YtdlpRecipe,
+    relay: &PolicyRelay,
+    cookies: &CookieHandle,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-J", "--no-playlist", "--proxy", &relay.url()]
         .into_iter()
         .map(String::from)
         .collect();
-    args.push(relay.url());
+    args.extend(analysis.args());
     args.extend(cookies.args());
     args.push(url.as_str().to_string());
     args
@@ -327,7 +345,13 @@ pub fn probe(
 ) -> Result<Option<SourceInfo>, Fault> {
     let cookies = acquire_cookies(cfg)?;
     let mut cmd = Command::new("yt-dlp");
-    cmd.args(probe_args(url, relay, &cookies));
+    let max_height = cfg.download.analysis_max_height.get();
+    cmd.args(probe_args(
+        url,
+        &analysis_recipe(max_height),
+        relay,
+        &cookies,
+    ));
     set_proxy_env(&mut cmd, relay);
     let out = crate::proc::output_with_deadline(&mut cmd, PROBE_DEADLINE).map_err(spawn_error)?;
     // Even a probe rotates cookies on some sites; adopt them whatever the
@@ -365,7 +389,7 @@ pub fn probe(
         )));
     }
     let doc = parse_probe_doc(&out.stdout.bytes)?;
-    Ok(site_info(&doc, cfg.download.analysis_max_height.get()))
+    Ok(site_info(&doc, max_height))
 }
 
 /// Parse the `-J` document. A parse failure keeps the serde error — the
@@ -572,7 +596,7 @@ impl Drop for WatchdogGuard {
 }
 
 const PROGRESS_PREFIX: &str = "AVDL ";
-const PROGRESS_TEMPLATE: &str = "download:AVDL %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s";
+const PROGRESS_TEMPLATE: &str = "download:AVDL %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(info.format_id)s";
 
 /// Sentinel marking the one stdout line that names the media's final path.
 /// stdout mixes progress, this, and yt-dlp's chatter; each is recognized by
@@ -584,8 +608,7 @@ const FILEPATH_PREFIX: &str = "AVFP ";
 /// channel means adding a variant, not widening a default.
 #[derive(Debug, PartialEq)]
 enum Line<'a> {
-    /// A `--progress-template` line: bytes moved, total when known.
-    Progress(u64, Option<u64>),
+    Progress(Progress<'a>),
     /// The `--print after_move:` line: the media's final path.
     Filepath(&'a str),
     /// Anything else yt-dlp says. Never a path, always a diagnostic.
@@ -594,8 +617,8 @@ enum Line<'a> {
 
 /// Classify one stdout line by its sentinel.
 fn classify(line: &str) -> Line<'_> {
-    if let Some((downloaded, total)) = parse_progress(line) {
-        return Line::Progress(downloaded, total);
+    if let Some(progress) = parse_progress(line) {
+        return Line::Progress(progress);
     }
     match line.strip_prefix(FILEPATH_PREFIX) {
         Some(path) => Line::Filepath(path.trim()),
@@ -603,8 +626,18 @@ fn classify(line: &str) -> Line<'_> {
     }
 }
 
+/// A `--progress-template` line: how far one stream of the download is.
+#[derive(Debug, PartialEq)]
+struct Progress<'a> {
+    downloaded: u64,
+    /// `None` = the source tells no size.
+    total: Option<u64>,
+    /// yt-dlp's format id.
+    stream: &'a str,
+}
+
 /// Parse one `--progress-template` line; `None` for foreign lines.
-pub fn parse_progress(line: &str) -> Option<(u64, Option<u64>)> {
+fn parse_progress(line: &str) -> Option<Progress<'_>> {
     let rest = line.strip_prefix(PROGRESS_PREFIX)?;
     let mut fields = rest.split_whitespace();
     let num = |s: Option<&str>| -> Option<u64> {
@@ -619,7 +652,11 @@ pub fn parse_progress(line: &str) -> Option<(u64, Option<u64>)> {
     let downloaded = num(fields.next())?;
     let total = num(fields.next());
     let estimate = num(fields.next());
-    Some((downloaded, total.or(estimate)))
+    Some(Progress {
+        downloaded,
+        total: total.or(estimate),
+        stream: fields.next().unwrap_or_default(),
+    })
 }
 
 /// A per-writer staging directory in the cache: two jobs on
@@ -833,6 +870,7 @@ impl<'a> Landing<'a> {
         warning: Option<String>,
         cfg: &Config,
     ) -> Result<Downloaded, Fault> {
+        check_opens(&filepath)?;
         match self.io {
             DownloadIo::File { dir, .. } => {
                 sync(&filepath);
@@ -882,8 +920,12 @@ fn download_args(
         "1",
         "--progress-template",
         PROGRESS_TEMPLATE,
-        "-f",
-        &recipe.format,
+        // A configuration file of the user can name another downloader. Those
+        // report no progress before the end, which the size limit and the
+        // watchdog live on. A source that yt-dlp's own one cannot take still
+        // goes to ffmpeg.
+        "--downloader",
+        "http,ftp,m3u8,dash:native",
         // Every yt-dlp connection (and its ffmpeg children, via the env
         // set at spawn) routes through the policy relay.
         "--proxy",
@@ -892,6 +934,7 @@ fn download_args(
     .into_iter()
     .map(String::from)
     .collect();
+    args.extend(recipe.args());
     args.push("--print".to_string());
     args.push(format!("after_move:{FILEPATH_PREFIX}%(filepath)s"));
     args.push("-o".to_string());
@@ -935,24 +978,6 @@ struct ChildRun {
     /// A failed stdout read — not EOF: a lost filepath line must not be
     /// misdiagnosed as "no file produced".
     read_error: Option<std::io::Error>,
-}
-
-/// Bytes received by the whole run: yt-dlp reports each stream (video, then
-/// audio) from zero, so a count that falls starts the next one.
-#[derive(Default)]
-struct Received {
-    finished: u64,
-    current: u64,
-}
-
-impl Received {
-    fn report(&mut self, downloaded: u64) -> u64 {
-        if downloaded < self.current {
-            self.finished += self.current;
-        }
-        self.current = downloaded;
-        self.finished + downloaded
-    }
 }
 
 /// Spawn yt-dlp and pump it until it terminates. stdout progress lines
@@ -1000,7 +1025,8 @@ fn run_child(
     let mut filepath: Option<PathBuf> = None;
     let mut chatter = TailBuf::new(LOG_TAIL_LIMIT);
     let mut read_error: Option<std::io::Error> = None;
-    let mut received = Received::default();
+    // yt-dlp counts each stream (video, then audio) from zero.
+    let mut received: HashMap<String, u64> = HashMap::new();
     let mut over_limit: Option<Fault> = None;
     for line in BufReader::new(stdout_pipe).lines() {
         let line = match line {
@@ -1013,10 +1039,16 @@ fn run_child(
         match classify(&line) {
             // The one site that claims byte progress — the same parse feeds
             // the tracker, so both stall clocks agree on what "moving" means.
-            Line::Progress(downloaded, total) => {
+            Line::Progress(line) => {
                 let _ = activity.send(Pulse::Bytes);
-                let bytes = received.report(downloaded);
-                progress(bytes, total.map(|t| received.finished + t));
+                let others: u64 = received
+                    .iter()
+                    .filter(|(stream, _)| *stream != line.stream)
+                    .map(|(_, bytes)| bytes)
+                    .sum();
+                received.insert(line.stream.to_string(), line.downloaded);
+                let bytes = others + line.downloaded;
+                progress(bytes, line.total.map(|t| others + t));
                 if let Some(limit) = limit
                     && over_limit.is_none()
                     && let Err(fault) = limit.check(bytes, "received")
@@ -1087,6 +1119,7 @@ fn settle_outcome(run: &ChildRun) -> Result<Option<String>, Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::tests::VIDEO;
 
     #[cfg(unix)]
     fn exit_status(code: i32) -> ExitStatus {
@@ -1191,10 +1224,6 @@ mod tests {
             classify(&format!("{FILEPATH_PREFIX}/tmp/rip.mp4")),
             Line::Filepath("/tmp/rip.mp4")
         );
-        assert_eq!(
-            classify("AVDL 1024 4096 NA"),
-            Line::Progress(1024, Some(4096))
-        );
     }
 
     #[test]
@@ -1213,6 +1242,7 @@ mod tests {
         .expect("staging dir");
         let recipe = YtdlpRecipe {
             format: "best".to_string(),
+            sort: None,
         };
 
         let args = download_args(&url, &recipe, &landing, &relay, &cookies);
@@ -1253,31 +1283,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_args_route_through_the_relay() {
-        let relay = crate::relay::PolicyRelay::start(false).expect("relay starts");
-        let mut cfg =
-            crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        // Skip DNS in `vet` so the test never depends on how a public
-        // hostname resolves on the runner (offline CI, or a resolver that
-        // maps example.com into a non-global range); the arg wiring under
-        // test is independent of the address policy.
-        cfg.network.allow_private_hosts = true;
-        let cookies = acquire_cookies(&cfg).expect("anonymous cookies stage cleanly");
-        let url = crate::netguard::vet("https://example.com/watch", &cfg).expect("well-formed url");
-        let args = probe_args(&url, &relay, &cookies);
-        let proxy_at = args
-            .iter()
-            .position(|a| a == "--proxy")
-            .expect("probe passes --proxy");
-        assert_eq!(
-            args[proxy_at + 1],
-            relay.url(),
-            "--proxy points at the policy relay"
-        );
-        assert_eq!(args.last().expect("url is last"), url.as_str());
-    }
-
-    #[test]
     fn proxy_env_blanks_no_proxy_for_children() {
         let relay = crate::relay::PolicyRelay::start(false).expect("relay starts");
         let mut cmd = Command::new("yt-dlp");
@@ -1304,18 +1309,21 @@ mod tests {
 
     #[test]
     fn parses_progress_template_lines() {
-        assert_eq!(
-            parse_progress("AVDL 1024 2048 NA"),
-            Some((1024, Some(2048)))
-        );
-        assert_eq!(
-            parse_progress("AVDL 1024 NA 4096"),
-            Some((1024, Some(4096)))
-        );
-        assert_eq!(parse_progress("AVDL 1024 NA NA"), Some((1024, None)));
-        assert_eq!(parse_progress("AVDL 1536.0 NA NA"), Some((1536, None)));
-        assert_eq!(parse_progress("/some/file/path.mp4"), None);
-        assert_eq!(parse_progress("AVDL NA NA NA"), None);
+        for (line, total) in [
+            ("AVDL 1024 2048 4096 137", Some(2048)),
+            ("AVDL 1024 NA 4096 137", Some(4096)),
+            ("AVDL 1024.0 NA NA 137", None),
+        ] {
+            assert_eq!(
+                classify(line),
+                Line::Progress(Progress {
+                    downloaded: 1024,
+                    total,
+                    stream: "137",
+                })
+            );
+        }
+        assert_eq!(parse_progress("AVDL NA NA NA 137"), None);
     }
 
     fn temp_dir(tag: &str) -> crate::tempdir::TempDir {
@@ -1468,14 +1476,14 @@ mod tests {
     }
 
     #[test]
-    fn download_args_bind_the_output_template_to_dash_o() {
+    fn probe_and_download_share_the_relay_and_analysis_recipe() {
         // Regression: the --proxy pair was once inserted between `-o` and
         // its value, so yt-dlp's parser took "--proxy" as the output
         // template and the relay URL became a positional download target.
         let relay = crate::relay::PolicyRelay::start(false).expect("relay starts");
         let mut cfg =
             crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        cfg.network.allow_private_hosts = true; // skip DNS in `vet`; see probe_args test
+        cfg.network.allow_private_hosts = true; // skip DNS in `vet`
         let cookies = acquire_cookies(&cfg).expect("anonymous cookies stage cleanly");
         let url = crate::netguard::vet("https://example.com/watch", &cfg).expect("well-formed");
         let dir = temp_dir("args");
@@ -1485,11 +1493,16 @@ mod tests {
             key: &key,
         })
         .expect("staging dir");
-        let recipe = YtdlpRecipe {
-            format: "best".to_string(),
-        };
-
+        let recipe = analysis_recipe(480);
+        let probe = probe_args(&url, &recipe, &relay, &cookies);
         let args = download_args(&url, &recipe, &landing, &relay, &cookies);
+        for argv in [&probe, &args] {
+            let proxy = argv.iter().position(|a| a == "--proxy").expect("--proxy");
+            assert_eq!(argv[proxy + 1], relay.url());
+            assert!(argv.windows(2).any(|w| w == ["-f", "bv*+ba/b"]));
+            assert!(argv.windows(2).any(|w| w == ["-S", "height:480"]));
+            assert_eq!(argv.last().expect("url is last"), url.as_str());
+        }
 
         let o = args.iter().position(|a| a == "-o").expect("-o present");
         assert_eq!(
@@ -1497,8 +1510,6 @@ mod tests {
             landing.media_template().to_string_lossy(),
             "-o must be immediately followed by the media template"
         );
-        let proxy = args.iter().position(|a| a == "--proxy").expect("--proxy");
-        assert_eq!(args[proxy + 1], relay.url(), "--proxy names the relay");
         let sub_o = args.iter().rposition(|a| a == "-o").expect("subtitle -o");
         assert_ne!(sub_o, o, "subtitle output gets its own -o");
         assert!(
@@ -1506,7 +1517,6 @@ mod tests {
             "{}",
             args[sub_o + 1]
         );
-        assert_eq!(args.last().expect("url is last"), url.as_str());
     }
 
     #[test]
@@ -1520,7 +1530,7 @@ mod tests {
         })
         .expect("staging dir");
         let staging_path = landing.staging.path.clone();
-        std::fs::write(staging_path.join("k.mp4"), b"v").expect("write media");
+        std::fs::write(staging_path.join("k.mp4"), VIDEO).expect("write media");
         std::fs::write(staging_path.join("k_subs.en.srt"), b"en").expect("write subs");
 
         let downloaded = landing
@@ -1542,7 +1552,7 @@ mod tests {
         })
         .expect("staging dir");
         let staged = landing.staging.path.join("My Video [id].mp4");
-        std::fs::write(&staged, b"new").expect("write media");
+        std::fs::write(&staged, VIDEO).expect("write media");
         std::fs::write(dir.join("My Video [id].mp4"), b"old").expect("a file of the user");
 
         let downloaded = landing
@@ -1573,8 +1583,8 @@ mod tests {
         let run = run_child(
             Command::new("sh").current_dir(&landing.staging.path).args([
                 "-c",
-                "echo x > v.part; sleep 60 & echo 'AVDL 700 700 NA'; echo 'AVDL 200 500 NA'; \
-                     echo 'AVDL 400 500 NA'; wait",
+                "echo x > v.part; sleep 60 & echo 'AVDL 400 400 NA v'; echo 'AVDL 500 700 NA a'; \
+                     echo 'AVDL 700 700 NA a'; wait",
             ]),
             Some(&limit),
             &mut |bytes, total| reports.push((bytes, total)),
@@ -1590,7 +1600,7 @@ mod tests {
         );
         assert_eq!(
             reports,
-            [(700, Some(700)), (900, Some(1200)), (1100, Some(1200))]
+            [(400, Some(400)), (900, Some(1100)), (1100, Some(1100))]
         );
         drop(landing);
         assert_eq!(std::fs::read_dir(&*dir).expect("dir").count(), 0);

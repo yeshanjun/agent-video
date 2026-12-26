@@ -45,9 +45,15 @@ return a text block followed by media blocks, not a tagged body.
 A ready grid response (not a `VideoBody`) carries one text block — ranges, key
 frames, subtitles, and any notices — followed by one image block per grid.
 
-A view of a URL says that it comes from the low-resolution analysis copy. Grids
-and audio carry that, and a warning of the download, as a notice; `transcript`
-carries it in `guidance`.
+A view of a URL says that it comes from the analysis copy, and how large that
+copy is. Grids and audio carry that as a notice; `transcript` carries it in
+`guidance`. So does what is wrong with the download: a truncated track is read
+from the file, so every call says it; a problem of the transfer alone (a
+subtitle, the cookie jar) is told once.
+
+Grids over a window, with `strategy: "uniform"`, or of a video with few
+keyframes decode every second they cover, so one call covers at most an hour.
+A longer one is `bad_input` and names that limit.
 
 ### The audio clip
 
@@ -89,8 +95,10 @@ and starts a job. Two calls that wait on one job both get their view.
   or without `allow_large`.
 - **Files for the user** land in `paths.keep`. A download is staged in the cache and
   renamed when it is complete; an existing file is never overwritten. The same
-  call repeated answers with the same file while it exists, for as long as the
-  server runs.
+  call repeated answers with the same file while it exists unchanged, for as
+  long as the server runs.
+- **A file that does not open as a video**, such as an error page behind a media
+  link, is `bad_input`, and nothing is kept.
 
 ### The host's directory
 

@@ -72,13 +72,22 @@ pub struct YtdlpJson {
     pub is_live: Option<bool>,
     #[serde(default)]
     pub live_status: Option<String>,
+    /// What yt-dlp itself picks as the analysis copy: its height, and the
+    /// size of all its streams.
+    #[serde(default, deserialize_with = "positive_height")]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub filesize: Option<f64>,
+    #[serde(default)]
+    pub filesize_approx: Option<f64>,
+}
+
+fn size(exact: Option<f64>, approx: Option<f64>) -> Option<u64> {
+    exact.or(approx).filter(|&n| n > 0.0).map(|n| n as u64)
 }
 
 fn size_of(f: &YtdlpFormat) -> Option<u64> {
-    f.filesize
-        .or(f.filesize_approx)
-        .filter(|&n| n > 0.0)
-        .map(|n| n as u64)
+    size(f.filesize, f.filesize_approx)
 }
 
 /// Largest known size among `fmts`, or `None` when none reports one.
@@ -101,14 +110,19 @@ fn estimate<'a>(
     Some(size + if muxed { 0 } else { audio_size.unwrap_or(0) })
 }
 
-fn recipe(format: String) -> Recipe {
-    Recipe::Ytdlp(YtdlpRecipe { format })
+/// The recipe of the analysis copy: the best rendition at or under
+/// `max_height`, else the smallest one there is. The probe passes it too, so
+/// what the document says about the pick is what the download fetches.
+pub fn analysis_recipe(max_height: u32) -> YtdlpRecipe {
+    YtdlpRecipe {
+        format: "bv*+ba/b".to_string(),
+        sort: Some(format!("height:{max_height}")),
+    }
 }
 
 /// Reduce a `-J` document to what the source holds; pure. `None` = a live
-/// stream, now or announced. Size estimates mirror the format selectors: a
-/// file = best video at its height + best audio, analysis = best video-only
-/// rendition at or under `analysis_max_height`, plus audio.
+/// stream, now or announced. The size of a file mirrors its format selector:
+/// best video at its height + best audio.
 pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Option<SourceInfo> {
     let live_status = doc.live_status.as_deref();
     if doc.is_live == Some(true) || matches!(live_status, Some("is_live" | "is_upcoming")) {
@@ -134,38 +148,16 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Option<SourceInfo
                 video.iter().copied().filter(|f| f.height == height),
                 audio_size,
             ),
-            recipe: recipe(match height {
-                Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*[height<={h}]"),
-                None => "bv*+ba/b".to_string(),
+            recipe: Recipe::Ytdlp(YtdlpRecipe {
+                format: match height {
+                    Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*[height<={h}]"),
+                    None => "bv*+ba/b".to_string(),
+                },
+                sort: None,
             }),
         })
         .collect();
 
-    // A rendition that reports no height cannot be excluded by the height
-    // cap; the analysis selector's final `/b` fallback would take it anyway.
-    let under_cap = |f: &&YtdlpFormat| f.height.is_none_or(|h| h <= analysis_max_height);
-    let video_only: Vec<&YtdlpFormat> = video
-        .iter()
-        .copied()
-        .filter(|f| under_cap(f) && !f.audio)
-        .collect();
-    let pool: Vec<&YtdlpFormat> = if video_only.is_empty() {
-        video.iter().copied().filter(under_cap).collect()
-    } else {
-        video_only
-    };
-    // The selector takes the highest rendition under the cap first, so the
-    // estimate reads the same slice; all-unknown heights leave the whole
-    // pool in play.
-    let best_height = pool.iter().filter_map(|f| f.height).max();
-    let analysis_bytes = estimate(
-        pool.iter()
-            .copied()
-            .filter(|f| best_height.is_none() || f.height == best_height),
-        audio_size,
-    );
-
-    let h = analysis_max_height;
     let title = doc.title.as_deref().or(doc.id.as_deref());
     let title = title.unwrap_or("untitled").to_string();
     let duration = doc
@@ -186,11 +178,9 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Option<SourceInfo
         headline: format!("\"{title}\" — {duration}, {subtitles}"),
         title: Some(title),
         analysis: Rendition {
-            height: best_height,
-            bytes: analysis_bytes,
-            recipe: recipe(format!(
-                "bv[height<={h}]+ba/bv*[height<={h}]+ba/b[height<={h}]/b"
-            )),
+            height: doc.height,
+            bytes: size(doc.filesize, doc.filesize_approx),
+            recipe: Recipe::Ytdlp(analysis_recipe(analysis_max_height)),
         },
         files,
     })
@@ -206,6 +196,13 @@ mod tests {
 
     fn heights(info: &SourceInfo) -> Vec<Option<u32>> {
         info.files.iter().map(|f| f.height).collect()
+    }
+
+    fn file_recipe(format: &str) -> Recipe {
+        Recipe::Ytdlp(YtdlpRecipe {
+            format: format.into(),
+            sort: None,
+        })
     }
 
     fn fmt(height: Option<u32>, vcodec: &str, acodec: &str, size: Option<f64>) -> YtdlpFormat {
@@ -271,7 +268,7 @@ mod tests {
         assert_eq!(heights(&only), [None]);
         assert_eq!(only.files[0].bytes, Some(50));
         assert_eq!(only.files[0].quality(), "best");
-        assert_eq!(only.files[0].recipe, recipe("bv*+ba/b".to_string()));
+        assert_eq!(only.files[0].recipe, file_recipe("bv*+ba/b"));
 
         let sized = fmt(Some(720), "avc1", "none", Some(50.0));
         doc.formats = Some(vec![bare(), sized]);
@@ -290,22 +287,6 @@ mod tests {
         }
         let doc = serde_json::from_str(r#"{"is_live":false,"live_status":"was_live"}"#);
         assert!(site_info(&doc.expect("valid json"), 480).is_some());
-    }
-
-    #[test]
-    fn analysis_pool_admits_heightless_renditions() {
-        // A height cap cannot exclude a rendition that reports no height;
-        // the selector's `/b` fallback would fetch it, so the estimate
-        // must count it too.
-        let doc = YtdlpJson {
-            formats: Some(vec![
-                fmt(None, "avc1", "none", Some(40.0)),
-                fmt(None, "none", "opus", Some(5.0)),
-            ]),
-            ..Default::default()
-        };
-        let info = info(&doc);
-        assert_eq!(info.analysis.bytes, Some(45));
     }
 
     #[test]
@@ -340,31 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn analysis_estimate_prefers_video_only_under_cap_plus_audio() {
-        let doc = YtdlpJson {
-            formats: Some(vec![
-                fmt(Some(480), "avc1", "none", Some(30.0)),
-                fmt(Some(360), "avc1", "none", Some(20.0)),
-                fmt(Some(480), "avc1", "mp4a", Some(60.0)),
-                fmt(None, "none", "opus", Some(5.0)),
-            ]),
-            ..Default::default()
-        };
-        let info = info(&doc);
-        assert_eq!(info.analysis.bytes, Some(35));
-    }
-
-    #[test]
-    fn falls_back_to_muxed_when_no_video_only() {
-        let doc = YtdlpJson {
-            formats: Some(vec![fmt(Some(480), "avc1", "mp4a", Some(60.0))]),
-            ..Default::default()
-        };
-        let info = info(&doc);
-        assert_eq!(info.analysis.bytes, Some(60));
-    }
-
-    #[test]
     fn untitled_falls_back_to_id_then_placeholder() {
         let doc = YtdlpJson {
             id: Some("abc123".into()),
@@ -376,21 +332,22 @@ mod tests {
     }
 
     #[test]
-    fn describes_the_video_and_caps_the_analysis_copy() {
+    fn describes_the_video_and_uses_yt_dlps_analysis_pick() {
         let doc: YtdlpJson = serde_json::from_str(
             r#"{"title":"Talk","duration":90,"subtitles":{"en":[]},
-                "formats":[{"height":1080,"vcodec":"avc1","acodec":"none"}]}"#,
+                "height":720,"filesize_approx":85,
+                "formats":[{"height":1080,"filesize":120},
+                           {"height":720,"filesize":80,"acodec":"none"},
+                           {"vcodec":"none","filesize":5}]}"#,
         )
         .expect("valid json");
         let info = info(&doc);
         assert_eq!(info.headline, "\"Talk\" — 01:30, subtitles: en");
-        assert_eq!(
-            info.analysis.recipe,
-            recipe("bv[height<=480]+ba/bv*[height<=480]+ba/b[height<=480]/b".to_string())
-        );
+        assert_eq!(info.analysis.height, Some(720));
+        assert_eq!(info.analysis.bytes, Some(85));
         assert_eq!(
             info.files[0].recipe,
-            recipe("bv*[height<=1080]+ba/b[height<=1080]/bv*[height<=1080]".to_string())
+            file_recipe("bv*[height<=1080]+ba/b[height<=1080]/bv*[height<=1080]")
         );
     }
 }

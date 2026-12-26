@@ -35,22 +35,14 @@ impl FileProber for FakeProber {
 }
 
 pub(crate) struct FakeCore {
-    stdout: String,
-    /// Tests flip this after env construction to simulate a run whose
-    /// stdout blew the capture cap.
-    pub(crate) truncate: std::sync::atomic::AtomicBool,
+    pub(crate) result: Mutex<CoreRun>,
     pub(crate) calls: Mutex<Vec<Vec<String>>>,
 }
 
 impl CoreRunner for FakeCore {
     fn run(&self, args: &[String]) -> std::io::Result<CoreRun> {
         self.calls.lock().expect("calls").push(args.to_vec());
-        Ok(CoreRun {
-            exit: CoreExit::Success,
-            stdout: self.stdout.clone(),
-            stdout_truncated: self.truncate.load(std::sync::atomic::Ordering::SeqCst),
-            stderr: String::new(),
-        })
+        Ok(self.result.lock().expect("core result").clone())
     }
 }
 
@@ -156,6 +148,7 @@ impl Whisper for FakeWhisper {
 pub(crate) struct FakeFetcher {
     /// `None` = a live stream.
     pub(crate) info: Option<SourceInfo>,
+    pub(crate) media: Vec<u8>,
     pub(crate) gate: Option<Mutex<Receiver<()>>>,
     pub(crate) warning: Option<String>,
     pub(crate) downloads: Mutex<u32>,
@@ -177,6 +170,7 @@ impl Default for FakeFetcher {
                 analysis: rendition(480, 1024),
                 files: vec![rendition(1080, 4096), rendition(720, 2048)],
             }),
+            media: crate::fetch::tests::VIDEO.to_vec(),
             gate: None,
             warning: None,
             downloads: Mutex::new(0),
@@ -236,13 +230,14 @@ impl UrlFetcher for FakeFetcher {
             });
         }
         let staged = dest.with_extension(format!("{:?}.part", std::thread::current().id()));
-        std::fs::write(&staged, b"fake video bytes").expect("write");
+        std::fs::write(&staged, &self.media).expect("write");
         let dest = match io {
             DownloadIo::Cache { .. } => std::fs::rename(&staged, &dest).map(|()| dest),
             DownloadIo::File { .. } => Ok(move_to_free_name(&staged, &dest)?),
         }
         .expect("publish");
-        progress(16, Some(16));
+        let size = self.media.len() as u64;
+        progress(size, Some(size));
         *self.finished.lock().expect("finished") += 1;
         Ok(Attempt::Complete(Downloaded {
             path: dest,
@@ -320,8 +315,12 @@ pub(crate) fn env_with_fetcher(
     config.paths.keep = dir.join("keep");
     let cache = crate::cache::Cache::new(&config.paths.cache, config.cache.max_bytes);
     let core = Arc::new(FakeCore {
-        stdout: core_json(),
-        truncate: std::sync::atomic::AtomicBool::new(false),
+        result: Mutex::new(CoreRun {
+            exit: CoreExit::Success,
+            stdout: core_json(),
+            stdout_truncated: false,
+            stderr: String::new(),
+        }),
         calls: Mutex::new(Vec::new()),
     });
     let fetcher = Arc::new(fetcher);

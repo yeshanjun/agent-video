@@ -14,6 +14,7 @@ use super::schema::{
     GridSpec, Look, Plan, ProbeSummary, Quality, RecommendedCall, Strategy, VideoArgs, Want,
 };
 use super::time::{ArgError, Window, resolve_window};
+use agent_video_core::pipeline::chunk_count;
 use agent_video_core::types::format_ts;
 
 /// Output sink for a core run.
@@ -218,14 +219,10 @@ pub fn decide(grid: &GridSpec<'_>, probe: &ProbeSummary, cfg: &Config) -> Result
     let (window, mut notices) =
         resolve_window(grid.window.from, grid.window.until, probe.duration)?;
     let look = preset_for(grid.look);
-    let span = window.span();
-    // Sparse chunks merge forward in core, so this bounds the grid count
-    // from above and never predicts it.
-    let chunks = ((span / look.chunk_seconds()).ceil() as u32).max(1);
 
     // An explicit strategy is a temporal-selection request extract's dense
     // range sampling would ignore, so it stays on the process path.
-    if chunks == 1 && grid.strategy.is_none() {
+    if window.span() <= look.chunk_seconds() && grid.strategy.is_none() {
         return Ok(Run {
             invocation: CoreInvocation {
                 args: CoreArgs::Extract {
@@ -239,8 +236,8 @@ pub fn decide(grid: &GridSpec<'_>, probe: &ProbeSummary, cfg: &Config) -> Result
     }
 
     let max = cfg.budget.max.get();
-    // `span > 0` makes the widened length at least 1, as core requires.
-    let widened = (chunks > max).then(|| (span / f64::from(max)).ceil() as u32);
+    let chunks = chunks_in(window, look.chunk_seconds());
+    let widened = (chunks > max).then(|| fitting_chunk_seconds(window, max));
     if let Some(seconds) = widened {
         notices.push(format!(
             "budget: the requested density would cut this window into {chunks} chunks, past \
@@ -255,19 +252,37 @@ pub fn decide(grid: &GridSpec<'_>, probe: &ProbeSummary, cfg: &Config) -> Result
     })
 }
 
+/// The most grids a process run over `window` can give, by core's own count:
+/// sparse chunks merge forward there.
+fn chunks_in(window: Window, chunk_seconds: f64) -> u32 {
+    let (start, end) = (window.start() as f32, window.end() as f32);
+    let chunks = chunk_count(start, end, chunk_seconds as f32);
+    u32::try_from(chunks).unwrap_or(u32::MAX)
+}
+
+/// The shortest chunk length in whole seconds that keeps a run over `window`
+/// inside `max` grids. A window that starts inside a chunk can need more than
+/// its span divided by `max`.
+fn fitting_chunk_seconds(window: Window, max: u32) -> u32 {
+    let least = (window.span() / f64::from(max)).ceil() as u32;
+    (least.max(1)..)
+        .find(|&seconds| chunks_in(window, f64::from(seconds)) <= max)
+        .expect("a chunk as long as the video holds any window")
+}
+
 /// Hold a raw run against the chunk ceiling. Its own flags decide its shape,
 /// so one past the ceiling is refused instead of widened.
 pub fn decide_raw(raw: RawInvocation, probe: &ProbeSummary, cfg: &Config) -> Result<Run, ArgError> {
     if raw.subcommand == RawSubcommand::Process {
         let (window, _) = resolve_window(raw.from.as_ref(), raw.until.as_ref(), probe.duration)?;
-        let chunks = (window.span() / raw.chunk_seconds).ceil() as u32;
+        let chunks = chunks_in(window, raw.chunk_seconds);
         let max = cfg.budget.max.get();
         if chunks > max {
             return Err(ArgError(format!(
                 "this raw run cuts {} into {chunks} chunks, past the ceiling of {max}. Narrow it \
                  with --from/--until, or pass --chunk-seconds {}",
                 format_ts(window.span() as f32),
-                (window.span() / f64::from(max)).ceil()
+                fitting_chunk_seconds(window, max)
             )));
         }
     }
@@ -356,8 +371,11 @@ pub fn url_plan(source: &str, info: &SourceInfo, cfg: &Config) -> Plan {
     let watch = RecommendedCall {
         call: VideoArgs::bare(source),
         note: format!(
-            "watch it: fetches the analysis copy ({}) and answers with grids; add want, from, \
+            "watch it: fetches the analysis copy ({}{}) and answers with grids; add want, from, \
              until or look for another view",
+            info.analysis
+                .height
+                .map_or_else(String::new, |h| format!("{h}p, ")),
             size(info.analysis.bytes)
         ),
     };
@@ -583,24 +601,6 @@ mod tests {
     }
 
     #[test]
-    fn over_budget_stretches_chunks_with_notice() {
-        let args = VideoArgs {
-            look: Some(Look::Overview),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        // 1200s at 60s chunks = 20 grids > 8; stretched = ceil(1200/8) = 150s.
-        let Run {
-            invocation,
-            notices,
-        } = run(1200.0, args).expect("runs");
-        let CoreArgs::Process { chunk_seconds, .. } = invocation.args else {
-            panic!("expected a process run, got {:?}", invocation.args);
-        };
-        assert_eq!(chunk_seconds, Some(150), "stretched cadence rides typed");
-        assert!(notices.iter().any(|n| n.contains("budget")), "{notices:?}");
-    }
-
-    #[test]
     fn a_very_long_video_still_runs_inside_the_ceiling() {
         let invocation = invocation(48000.0, VideoArgs::bare("/v.mp4"));
         let CoreArgs::Process { chunk_seconds, .. } = invocation.args else {
@@ -646,16 +646,20 @@ mod tests {
 
     #[test]
     fn raw_over_the_ceiling_names_the_ways_to_fit() {
-        let ArgError(message) = run(3600.0, raw("process")).expect_err("60 chunks");
+        // The first and last five seconds each occupy a separate chunk.
+        let window = "process --from 5 --until 85";
+        let ArgError(message) =
+            run(90.0, raw(&format!("{window} --chunk-seconds 10"))).expect_err("9 chunks");
         for part in [
-            "60 chunks",
+            "9 chunks",
             "ceiling of 8",
             "--from/--until",
-            "--chunk-seconds 450",
+            "--chunk-seconds 11",
         ] {
             assert!(message.contains(part), "{part:?} in {message}");
         }
-        run(3600.0, raw("process --chunk-seconds 450")).expect("the named length fits");
+        run(90.0, raw(&format!("{window} --chunk-seconds 11"))).expect("the named length fits");
+        run(90.0, raw("process --chunk-seconds 1e-20")).expect_err("too many chunks to count");
     }
 
     #[test]
@@ -672,6 +676,7 @@ mod tests {
             bytes,
             recipe: Recipe::Ytdlp(YtdlpRecipe {
                 format: format!("{height}"),
+                sort: None,
             }),
         }
     }

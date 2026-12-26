@@ -578,12 +578,29 @@ mod tests {
     }
 
     #[test]
+    fn a_too_long_process_run_names_the_window_without_cli_flags() {
+        use crate::core_run::CoreExit;
+        use agent_video_core::error::ErrorCode;
+        let env = env(probe(7200.0, vec![]), false);
+        let file = media_file(&env, "v.mp4");
+        {
+            let mut result = env.core.result.lock().expect("core result");
+            let code = i32::from(ErrorCode::InputTooLong.exit_code());
+            result.exit = CoreExit::Failure(code.try_into().expect("nonzero exit code"));
+            result.stderr = "use --force or --max-duration".into();
+        }
+        let body = body_of(&call(&env, serde_json::json!({"source": file})));
+        assert_eq!(body["kind"], "bad_input", "{body}");
+        let error = body["error"].as_str().expect("error text");
+        assert!(error.contains("1:00:00"), "{error}");
+        assert!(!error.contains("--"), "{error}");
+    }
+
+    #[test]
     fn truncated_core_stdout_rejects_as_bad_input() {
         let env = env(probe(90.0, vec![]), false);
         let file = media_file(&env, "v.mp4");
-        env.core
-            .truncate
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        env.core.result.lock().expect("result").stdout_truncated = true;
         let r = call(&env, serde_json::json!({"source": file}));
         let body = body_of(&r);
         // Clipped output is the caller's request being too big, not a wire

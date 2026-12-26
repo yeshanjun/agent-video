@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use super::schema::TimeValue;
 use super::time::{ArgError, resolve_window};
 use agent_video_core::config::{DEFAULT_CHUNK_SECONDS, Profile, default_chunk_seconds};
+use agent_video_core::pipeline::parse_range;
 
 /// Server-owned long flags; rejected exact or in clap's `--flag=value`
 /// form. The short `-o` is handled separately ([`forbidden_flag`]) because
@@ -252,7 +253,8 @@ pub fn parse_raw(raw: &str) -> Result<RawInvocation, ArgError> {
     // unknown name dies here, with core's own message, instead of running
     // core just to watch it reject the flag.
     let mut chunk_seconds = f64::from(DEFAULT_CHUNK_SECONDS);
-    if let Some(name) = sole_flag(&flags.0, "--profile")?.and_then(|o| o.value) {
+    if let Some(occurrence) = sole_flag(&flags.0, "--profile")? {
+        let name = occurrence.value.unwrap_or_default();
         let profile = name.parse::<Profile>().map_err(|e| ArgError(e.reason))?;
         chunk_seconds = f64::from(default_chunk_seconds(Some(profile)));
     }
@@ -261,6 +263,14 @@ pub fn parse_raw(raw: &str) -> Result<RawInvocation, ArgError> {
             return Err(ArgError("--chunk-seconds must be more than 0".to_string()));
         }
         chunk_seconds = v;
+    }
+    if subcommand == RawSubcommand::Extract {
+        let range = sole_flag(&flags.0, "--range")?.and_then(|o| o.value);
+        parse_range(&range.unwrap_or_default()).map_err(|e| {
+            ArgError(format!(
+                "extract needs --range, e.g. --range 01:23-01:35: {e}"
+            ))
+        })?;
     }
     let from = seconds(&flags.0, "--from")?.map(TimeValue::Number);
     let until = seconds(&flags.0, "--until")?.map(TimeValue::Number);
@@ -363,8 +373,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_seconds_that_core_would_refuse() {
+    fn rejects_invalid_process_and_extract_arguments() {
         for raw in [
+            "extract",
+            "extract --range 10-5",
+            "process --profile",
             "process --chunk-seconds nope",
             "process --chunk-seconds=",
             "process --chunk-seconds 0",

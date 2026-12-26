@@ -10,6 +10,20 @@ use image::GrayImage;
 
 use crate::types::CandidateFrame;
 
+/// The time chunk that holds the instant `ts`: the grid is absolute, so a
+/// window can start in the middle of a chunk. Pre-start frames (negative ts
+/// from edit lists / decoder pre-roll) belong to the first chunk.
+fn chunk_at(ts: f32, chunk_seconds: f32) -> usize {
+    (ts / chunk_seconds).floor().max(0.0) as usize
+}
+
+/// How many time chunks `start..end` touches, which is the most grids a run
+/// over it can give: sparse chunks merge.
+pub fn chunk_count(start: f32, end: f32, chunk_seconds: f32) -> usize {
+    let last = chunk_at(end.next_down().max(start), chunk_seconds);
+    (last - chunk_at(start, chunk_seconds)).saturating_add(1)
+}
+
 /// One scoring batch and the grayscale immediately preceding its frames.
 #[derive(Debug)]
 pub(super) struct Chunk {
@@ -68,11 +82,7 @@ impl Chunker {
         capacity: usize,
         events: &mut Vec<Chunk>,
     ) {
-        // Pre-start frames (negative ts from edit lists / decoder pre-roll)
-        // can only arrive before the first placed frame and belong to the
-        // first chunk: clamp explicitly instead of leaning on as-usize
-        // saturation.
-        let key = (frame.ts.get() / self.chunk_seconds).floor().max(0.0) as usize;
+        let key = chunk_at(frame.ts.get(), self.chunk_seconds);
         self.pending.entry(key).or_default().push(frame);
 
         if let Some(hwm) = self.high_water_mark

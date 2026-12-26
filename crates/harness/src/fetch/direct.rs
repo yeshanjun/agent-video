@@ -26,7 +26,7 @@ use ureq::unversioned::transport::{
 
 use super::{
     Attempt, CancelSignal, DownloadIo, Downloaded, ProgressFn, Recipe, Rendition, Shortfall,
-    SizeLimit, SourceInfo, move_to_free_name,
+    SizeLimit, SourceInfo, check_opens, move_to_free_name,
 };
 use crate::config::Config;
 use crate::fault::Fault;
@@ -306,6 +306,7 @@ pub fn download(
                     if cancel.is_cancelled() {
                         return Err(Fault::transient(CANCELLED_NOTE));
                     }
+                    check_opens(&part)?;
                     let path = match io {
                         // Last writer wins: equal keys mean equal recipes.
                         DownloadIo::Cache { .. } => {
@@ -476,8 +477,9 @@ fn stream_to_part(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::fetch::tests::VIDEO;
 
     fn probe_with(container: Option<&str>, height: u32, size: u64) -> ProbeSummary {
         ProbeSummary {
@@ -713,13 +715,14 @@ mod tests {
     }
 
     /// Serve one GET: `head` after the status line, then `body`.
-    fn serve_once(head: &'static str, body: &'static [u8]) -> String {
+    pub(crate) fn serve_once(head: &str, body: &'static [u8]) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let response = format!("HTTP/1.1 200 OK\r\n{head}\r\n");
         std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().expect("accept");
             let _ = socket.read(&mut [0u8; 1024]);
-            let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\n{head}\r\n").as_bytes());
+            let _ = socket.write_all(response.as_bytes());
             let _ = socket.write_all(body);
         });
         format!("http://{addr}/v.mp4")
@@ -765,13 +768,15 @@ mod tests {
 
     #[test]
     fn completes_known_and_unknown_length_bodies() {
-        for head in ["Content-Length: 128\r\n", "Connection: close\r\n"] {
+        let size = VIDEO.len() as u64;
+        let length = format!("Content-Length: {size}\r\n");
+        for head in [length.as_str(), "Connection: close\r\n"] {
             let dir = crate::tempdir::TempDir::new("av-direct-complete");
             let mut reports = Vec::new();
             let attempt = fetch(
-                &serve_once(head, &[42; 128]),
+                &serve_once(head, VIDEO),
                 &dir,
-                Some(128),
+                Some(size),
                 &CancelSignal::new(),
                 &mut |bytes, total| reports.push((bytes, total)),
             )
@@ -779,8 +784,8 @@ mod tests {
             let Attempt::Complete(done) = attempt else {
                 panic!("expected a complete file, got {attempt:?}");
             };
-            assert_eq!(std::fs::read(done.path).expect("published"), [42; 128]);
-            assert_eq!(reports.last(), Some(&(128, Some(128))));
+            assert_eq!(std::fs::read(done.path).expect("published"), VIDEO);
+            assert_eq!(reports.last(), Some(&(size, Some(size))));
         }
     }
 

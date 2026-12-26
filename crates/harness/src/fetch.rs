@@ -32,7 +32,7 @@ use super::schema::Quality;
 /// key still means exactly the bytes it always meant, and keys that
 /// existed only under non-canonical spellings orphan into natural misses
 /// the LRU ages out.
-const RECIPE_VERSION: u32 = 1;
+const RECIPE_VERSION: u32 = 2;
 
 /// Disk identity of an analysis rip, derived from its source and download recipe.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -444,6 +444,24 @@ fn judge_coverage(
     }
 }
 
+/// Refuse a finished download that is no video, such as an error page behind
+/// a media link. It runs before the file leaves staging, so neither the cache
+/// nor the user's directory ever holds one.
+fn check_opens(staged: &Path) -> Result<(), Fault> {
+    crate::probe::probe_local_file(staged)
+        .map(drop)
+        .map_err(|e| {
+            Fault::new(
+                e.kind,
+                format!(
+                    "the source delivered a file that does not open as a video, so nothing was \
+                     kept: {}",
+                    e.message
+                ),
+            )
+        })
+}
+
 /// Move a finished download to `dest`, or to the first free variant of it
 /// (`name.ext`, `name (1).ext`, …): a file of the user is never overwritten.
 ///
@@ -486,10 +504,13 @@ pub(crate) fn move_to_free_name(from: &Path, dest: &Path) -> Result<PathBuf, Fau
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{default_config, test_dirs};
     use std::path::Path;
+
+    // One 2x2 frame, recognized by libav even under a staging filename.
+    pub(crate) const VIDEO: &[u8] = b"YUV4MPEG2 W2 H2 F1:1 Ip A1:1 C420\nFRAME\n123456";
 
     fn complete(name: &str) -> Attempt {
         Attempt::Complete(Downloaded {

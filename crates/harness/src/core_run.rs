@@ -22,7 +22,10 @@ use std::time::Duration;
 
 use crate::fault::{Fault, FaultKind};
 use crate::gate::Semaphore;
-use crate::plan::{CoreDocument, CoreInvocation, Sink};
+use crate::plan::{CoreArgs, CoreDocument, CoreInvocation, Sink};
+use agent_video_core::config::StrategyOpts;
+use agent_video_core::error::ErrorCode;
+use agent_video_core::types::format_ts;
 
 /// How long one core run may take before it is killed. Server-side core
 /// work is local decode/compose on an already-fetched file — no network —
@@ -148,6 +151,18 @@ pub fn run_core(
     if !run.exit.is_success() {
         let detail: Vec<&str> = run.stderr.trim().lines().rev().take(5).collect();
         let detail: Vec<&str> = detail.into_iter().rev().collect();
+        // Core names its own flags as the way out; only `raw` can pass those.
+        if let (CoreExit::Failure(code), CoreArgs::Process { .. }) = (run.exit, &invocation.args)
+            && code.get() == i32::from(ErrorCode::InputTooLong.exit_code())
+        {
+            let longest = format_ts(StrategyOpts::DEFAULT_MAX_DURATION);
+            return Err(Fault::bad_input(format!(
+                "this call samples the video at a fixed rate, which decodes every second of it, \
+                 so it can cover at most {longest}. A window, strategy: \"uniform\" and a video \
+                 with few keyframes are all sampled that way. Set from and until at most \
+                 {longest} apart."
+            )));
+        }
         return Err(Fault::new(
             core_exit_kind(run.exit),
             format!(
@@ -184,7 +199,6 @@ pub fn run_core(
 /// exits (bugs, panics, clap usage — the harness built those arguments)
 /// and signals are ours.
 fn core_exit_kind(exit: CoreExit) -> FaultKind {
-    use agent_video_core::error::ErrorCode;
     match exit {
         CoreExit::Failure(code) => u8::try_from(code.get())
             .ok()

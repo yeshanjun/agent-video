@@ -16,6 +16,7 @@ use crate::fetch::{
     Attempt, CancelSignal, Dest, DownloadIo, DownloadPlan, Downloaded, ProgressFn, Shortfall,
     rip_key,
 };
+use crate::identity::fingerprint_file;
 use crate::plan::{format_bytes, plan_download};
 
 /// A job with no progress for this long is presumed wedged and abandoned on
@@ -145,7 +146,10 @@ fn landed(source: &str, key: &DownloadKey, deps: &ServerDeps) -> Option<PathBuf>
         Dest::Cache => deps.cache.find_download(&rip_key(source, &deps.config)),
         Dest::File { .. } => {
             let saved = deps.saved.lock().expect("saved files poisoned");
-            saved.get(key).filter(|path| path.is_file()).cloned()
+            let (path, id) = saved.get(key).cloned()?;
+            drop(saved);
+            let same = fingerprint_file(&path).is_ok_and(|now| now.id == id);
+            same.then_some(path)
         }
     }
 }
@@ -258,9 +262,8 @@ fn perform_download(
     // must be observable: an untitled rip derives a different transcript id
     // than titled rips of the same content on other machines, splitting the
     // shared transcript cache.
-    if let Some(title) = &plan.title
-        && let Ok(fp) = crate::identity::fingerprint_file(&done.path)
-        && fp.stable
+    let content = fingerprint_file(&done.path).ok().filter(|fp| fp.stable);
+    if let (Some(title), Some(fp)) = (&plan.title, &content)
         && let Err(e) = deps.cache.put_title(&fp.id, title)
     {
         tracing::warn!(
@@ -269,9 +272,9 @@ fn perform_download(
              untitled prompt on this machine, splitting the shared transcript cache"
         );
     }
-    if matches!(key.dest, Dest::File { .. }) {
+    if let (Dest::File { .. }, Some(fp)) = (&key.dest, content) {
         let mut saved = deps.saved.lock().expect("saved files poisoned");
-        saved.insert(key.clone(), done.path.clone());
+        saved.insert(key.clone(), (done.path.clone(), fp.id));
     }
     Ok(done)
 }
@@ -359,13 +362,14 @@ fn fetch_complete(
             match fetch(&mut report) {
                 Ok(Attempt::Complete(done)) => return Ok(done),
                 Ok(Attempt::Short { evidence, landed }) => {
+                    fallback = fallback.or(landed);
                     // A file for the user is reported as it is: another
                     // attempt would put a second one beside it.
-                    if landed.is_some() && matches!(dest, Dest::File { .. }) {
-                        return Ok(short_landing(landed, evidence, attempts)
-                            .expect("a landed rip yields a landing"));
+                    if matches!(dest, Dest::File { .. })
+                        && let Some(done) = fallback
+                    {
+                        return Ok(done);
                     }
-                    fallback = fallback.or(landed);
                     Setback::Short(evidence)
                 }
                 // Only a transient fault is worth a second attempt; a
@@ -395,43 +399,27 @@ fn verdict(
     attempts: u32,
     span: Duration,
 ) -> Result<Downloaded, Fault> {
+    if let Some(landed) = fallback {
+        return Ok(landed);
+    }
     match last {
-        Setback::Short(evidence) => {
-            if let Some(landed) = short_landing(fallback, evidence.clone(), attempts) {
-                return Ok(landed);
-            }
-            Err(Fault::transient(format!(
-                "the source served an incomplete rip on every attempt ({}, {}): {}. \
-                 {RETRY_HINT}, or pick a different format so the download resolves to a \
-                 different stored object",
+        Setback::Short(evidence) => Err(Fault::transient(format!(
+            "the source served an incomplete rip on every attempt ({}, {}): {}. {RETRY_HINT}, or \
+             pick a different format so the download resolves to a different stored object",
+            attempt_count(attempts),
+            span_label(span),
+            evidence.describe()
+        ))),
+        Setback::Failed(fault) if attempts > 1 => Err(Fault::new(
+            fault.kind,
+            format!(
+                "{} ({}, {}). {RETRY_HINT}",
+                fault.message,
                 attempt_count(attempts),
-                span_label(span),
-                evidence.describe()
-            )))
-        }
-        Setback::Failed(fault) => match fallback {
-            Some(landed) => Ok(Downloaded {
-                warning: join_warning(
-                    landed.warning,
-                    format!(
-                        "the rip is incomplete and a fresh attempt failed ({}: {}) — keeping \
-                         this copy; grids and transcription stop where the tracks end",
-                        fault.kind, fault.message
-                    ),
-                ),
-                ..landed
-            }),
-            None if attempts > 1 => Err(Fault::new(
-                fault.kind,
-                format!(
-                    "{} ({}, {}). {RETRY_HINT}",
-                    fault.message,
-                    attempt_count(attempts),
-                    span_label(span)
-                ),
-            )),
-            None => Err(fault),
-        },
+                span_label(span)
+            ),
+        )),
+        Setback::Failed(fault) => Err(fault),
     }
 }
 
@@ -440,27 +428,6 @@ fn verdict(
 /// in the wild got wrong.
 const RETRY_HINT: &str = "the attempts above were already spread over that window, so this \
      fault outlasts an immediate retry — wait a few minutes before calling again";
-
-/// Serve an incomplete rip that landed anyway, with the evidence attached:
-/// the file is real and usable up to where its tracks end, and saying so
-/// beats failing a download the caller can still work with.
-fn short_landing(
-    landed: Option<Downloaded>,
-    evidence: Shortfall,
-    attempts: u32,
-) -> Option<Downloaded> {
-    let landed = landed?;
-    let note = format!(
-        "{} after {} — the source itself serves a truncated stream; grids and transcription \
-         stop where the tracks end",
-        evidence.describe(),
-        attempt_count(attempts)
-    );
-    Some(Downloaded {
-        warning: join_warning(landed.warning, note),
-        ..landed
-    })
-}
 
 fn attempt_count(attempts: u32) -> String {
     match attempts {
@@ -475,14 +442,6 @@ fn span_label(span: Duration) -> String {
         0..60 => format!("over {secs}s"),
         _ => format!("over {}m{:02}s", secs / 60, secs % 60),
     }
-}
-
-/// Append a degradation note to an optional existing warning.
-fn join_warning(existing: Option<String>, note: String) -> Option<String> {
-    Some(match existing {
-        Some(w) => format!("{w}; {note}"),
-        None => note,
-    })
 }
 
 #[cfg(test)]
@@ -526,6 +485,37 @@ mod tests {
         Dest::File {
             quality: crate::schema::Quality::Best,
             dir: "/keep".into(),
+        }
+    }
+
+    #[test]
+    fn a_download_that_is_not_video_is_neither_kept_nor_registered() {
+        use crate::fetch::direct::{direct_info, tests::serve_once};
+        let dir = crate::tempdir::TempDir::new("av-invalid-video");
+        let mut cfg = crate::config::default_config(&crate::config::test_dirs(&dir));
+        cfg.network.allow_private_hosts = true;
+        let deps = ServerDeps::production(cfg);
+        let keep = &deps.config.paths.keep;
+        let dest = Dest::File {
+            quality: crate::schema::Quality::Best,
+            dir: keep.clone(),
+        };
+        for dest in [dest, Dest::Cache] {
+            let url = serve_once("Connection: close\r\n", b"<html>not a video</html>");
+            let info = direct_info(&url, &crate::mcp::testutil::probe(90.0, vec![]));
+            let plan = plan_download(&url, &dest, false, info, &deps.config).expect("plan");
+            let key = DownloadKey {
+                source: SourceId::from_spelling(&url),
+                dest,
+            };
+            let error = perform_download(&plan, &key, &deps, &CancelSignal::new(), &mut |_, _| {})
+                .expect_err("not a video");
+            assert!(error.message.contains("does not open as a video"));
+        }
+        assert!(deps.saved.lock().expect("saved").is_empty());
+        let cache = deps.cache.ensure_downloads_dir().expect("cache");
+        for path in [keep.as_path(), cache] {
+            assert_eq!(std::fs::read_dir(path).expect("dir").count(), 0);
         }
     }
 
@@ -581,8 +571,6 @@ mod tests {
             PathBuf::from("first.mp4"),
             "retries adopt over the same names, so the first copy survives"
         );
-        let warning = served.warning.expect("the shortfall must be disclosed");
-        assert!(warning.contains("truncated"), "{warning}");
     }
 
     #[test]
@@ -590,8 +578,7 @@ mod tests {
         let (result, attempts) = run(&file(), vec![short(Some(landed("user.mp4")))]);
 
         assert_eq!(attempts, 1);
-        let served = result.expect("the file landed");
-        assert!(served.warning.expect("disclosed").contains("truncated"));
+        assert_eq!(result.expect("landed").path, PathBuf::from("user.mp4"));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use super::wire::{coerce_args, failed, foreign_scheme, is_url, json_result, pend
 use crate::fault::Fault;
 use crate::fetch::Dest;
 use crate::plan::{decide, decide_raw, plan_response, size_label, url_plan};
+use crate::probe::coverage_shortfall;
 use crate::schema::{Intent, Plan, Quality, RecommendedCall, VideoArgs, VideoBody, Want};
 use crate::time::resolve_window;
 
@@ -88,13 +89,17 @@ fn view_url(
             Obtained::Ready(copy) => copy,
             Obtained::Pending(pace) => return Ok(pending_result(&pace)),
         };
-        let mut notices = vec![format!(
-            "this comes from the low-resolution analysis copy (at most {}p; a direct link as it \
-             is); for a file for the user, call with want: \"file\"",
-            deps.config.download.analysis_max_height
-        )];
-        notices.extend(copy.warning);
-        match view(&args.source, intent, &copy.path, notices, deps, notify) {
+        let seen = probe_media(&copy.path, deps).and_then(|(probe, _)| {
+            let mut notices = vec![format!(
+                "this comes from the analysis copy of this URL ({}x{}); for a file for the user, \
+                 call with want: \"file\"",
+                probe.width, probe.height
+            )];
+            notices.extend(truncation(&copy.path));
+            notices.extend(copy.warning);
+            view(&args.source, intent, &copy.path, notices, deps, notify)
+        });
+        match seen {
             // Evicted between lookup and use, which is a cache miss.
             Err(_) if !copy.path.exists() => {}
             answer => return answer,
@@ -103,6 +108,16 @@ fn view_url(
     Err(Fault::transient(
         "the analysis copy of this URL was evicted from the cache while it was in use — repeat \
          this call to download it again",
+    ))
+}
+
+/// What a truncated download lacks, read from the file itself, so that every
+/// call that gets the file says it.
+fn truncation(file: &Path) -> Option<String> {
+    let short = coverage_shortfall(file)?;
+    Some(format!(
+        "{short}: the source delivered a truncated stream; grids and transcription stop where the \
+         tracks end"
     ))
 }
 
@@ -133,6 +148,11 @@ fn save_file(
         Obtained::Pending(pace) => return Ok(pending_result(&pace)),
     };
     let (probe, _) = probe_media(&file.path, deps)?;
+    let warnings: Vec<String> = truncation(&file.path)
+        .into_iter()
+        .chain(file.warning)
+        .collect();
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     Ok(json_result(&VideoBody::Saved {
         path: file.path.to_string_lossy().into_owned(),
         guidance: format!(
@@ -140,7 +160,7 @@ fn save_file(
             size_label(probe.size_bytes)
         ),
         probe,
-        warning: file.warning,
+        warning,
     }))
 }
 
@@ -494,7 +514,7 @@ mod tests {
         let env = env(probe(3600.0, vec![]), true);
         let r = call(&env, json!({"source": URL, "from": 60, "until": 90}));
         assert_grids(&r);
-        assert!(text_of(&r).contains("at most 480p"), "{}", text_of(&r));
+        assert!(text_of(&r).contains("1920x1080"), "{}", text_of(&r));
         let calls = env.core.calls.lock().expect("calls").clone();
         let run = calls.last().expect("core ran");
         assert!(run.contains(&"60-90".to_string()), "{run:?}");
@@ -502,7 +522,7 @@ mod tests {
         let body = body_of(&call(&env, json!({"source": URL, "want": "transcript"})));
         assert_eq!(body["transcript"], "00:00 hi", "{body}");
         let guidance = body["guidance"].as_str().expect("guidance");
-        assert!(guidance.contains("at most 480p"), "{guidance}");
+        assert!(guidance.contains("1920x1080"), "{guidance}");
         assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 1);
     }
 
@@ -564,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_saved_once_and_again_when_it_is_gone() {
+    fn a_saved_file_is_reused_until_removed_or_replaced() {
         let env = env(probe(90.0, vec![]), false);
         let args = json!({"source": URL, "want": "file"});
         let saved = body_of(&call(&env, args.clone()));
@@ -576,8 +596,14 @@ mod tests {
         assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 1);
 
         std::fs::remove_file(&path).expect("the user moved it");
-        assert_eq!(body_of(&call(&env, args)), saved);
+        assert_eq!(body_of(&call(&env, args.clone())), saved);
         assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 2);
+
+        let replacement = vec![0; env.fetcher.media.len()];
+        std::fs::write(&path, &replacement).expect("another file of the same size");
+        let fresh = body_of(&call(&env, args));
+        assert_eq!(fresh["path"], json!(path.with_file_name("v (1).mp4")));
+        assert_eq!(std::fs::read(path).expect("untouched"), replacement);
     }
 
     #[test]
@@ -631,6 +657,36 @@ mod tests {
             3,
             "the re-extractions happen behind the one call"
         );
+    }
+
+    #[test]
+    fn a_truncated_track_is_reported_again_when_the_download_is_reused() {
+        let dir = crate::tempdir::TempDir::new("av-short-track");
+        let path = dir.join("short.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=20"])
+            .args(["-f", "lavfi", "-i", "anullsrc=d=1", "-c:v", "mpeg4"])
+            .arg(&path)
+            .status();
+        if let Err(e) = &status
+            && e.kind() == std::io::ErrorKind::NotFound
+            && std::env::var_os("AV_REQUIRE_MEDIA_TESTS").is_none()
+        {
+            return;
+        }
+        assert!(status.expect("ffmpeg").success());
+        let fetcher = FakeFetcher {
+            media: std::fs::read(path).expect("short audio track"),
+            ..FakeFetcher::default()
+        };
+        let env = env_with_fetcher(probe(20.0, vec![]), false, fetcher);
+        for want in ["grids", "file"] {
+            for _ in 0..2 {
+                let text = text_of(&call(&env, json!({"source": URL, "want": want})));
+                assert!(text.contains("audio track covers only"), "{text}");
+            }
+        }
+        assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 2);
     }
 
     #[test]

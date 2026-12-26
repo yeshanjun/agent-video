@@ -16,6 +16,7 @@ use crate::core_run::{CoreRunner, SelfSpawn};
 use crate::fault::Fault;
 use crate::fetch::{self, Attempt, CancelSignal, DownloadIo, DownloadPlan, ProgressFn, SourceInfo};
 use crate::gate::KeyedGate;
+use crate::identity::ContentId;
 use crate::mcp::tracker::{DownloadKey, Tracker};
 use crate::probe::probe_local_file;
 use crate::relay::PolicyRelay;
@@ -120,8 +121,9 @@ pub struct ServerDeps {
     pub cache: Cache,
     pub downloads: Tracker,
     /// Files saved for the user by the jobs of this process, so that a
-    /// repeated call answers with the same file.
-    pub saved: Mutex<HashMap<DownloadKey, PathBuf>>,
+    /// repeated call answers with the same file. The content identity tells
+    /// it from another file that took its name later.
+    pub saved: Mutex<HashMap<DownloadKey, (PathBuf, ContentId)>>,
     /// Single-flight admission for transcription, keyed by content ×
     /// transcript recipe: the cache check and the whisper run share one
     /// critical section, so concurrent requests for the same transcript
