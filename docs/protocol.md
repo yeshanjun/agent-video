@@ -14,14 +14,17 @@ optional and, when omitted, lets the server pick a lenient default.
 | Field | Type | Meaning |
 |-------|------|---------|
 | `source` | string | Local file path or URL. Non-empty. |
-| `from` | seconds (number) or `"MM:SS"` / `"H:MM:SS"` string | Window start; omit = start of video. |
+| `from` | seconds (number) or `"MM:SS"` / `"H:MM:SS"` string | Window start; omit = start of video. A negative time counts from the end: `"-5:00"` is the last 5 minutes. For a [live stream](#live-streams) 0 is now. |
 | `until` | same as `from` | Window end; omit = end of video. |
 | `look` | `overview` \| `detailed` \| `read_text` \| `track_motion` | How to look at the window (frame size/density); omit = balanced default. |
 | `strategy` | `adaptive` \| `keyframes` \| `uniform` | Which moments become frames; omit = lenient adaptive. Orthogonal to `look`. |
 | `raw` | string | Expert escape hatch: verbatim core CLI arguments (`process ...` / `extract ...`). Mutually exclusive with every other argument except `allow_large`. |
-| `want` | `grids` \| `transcript` \| `audio` \| `plan` \| `file` | Which view of the window to return; omit = grids. `file` saves the video of a URL for the user instead, and takes no window, `look` or `strategy`. |
+| `want` | `grids` \| `transcript` \| `audio` \| `plan` \| `file` | Which view of the window to return; omit = grids. `file` saves the video of a URL for the user instead, and takes no `look` or `strategy`, and a window only for a live stream. |
 | `quality` | `"best"` or a height such as `"720p"` / `"720"` | For `want: "file"` alone: the best rendition, or the best one at or under this height; omit = best. |
-| `allow_large` | boolean | Download past `download.max_bytes`. |
+| `allow_large` | boolean | Download past `download.max_bytes`. Refused for a live stream. |
+
+A `from` before the start of the video moves to the start, with a notice; an
+`until` before the start is `bad_input`. `raw` takes no negative time.
 
 The published JSON Schema advertises `additionalProperties: false`, but clients
 do not reliably enforce it, so the server re-checks the argument whitelist
@@ -38,8 +41,8 @@ return a text block followed by media blocks, not a tagged body.
 |----------|-------|---------|----------------------|
 | `plan` | `probe`, `guidance`, `recommended_calls` | The product of `want: "plan"`: metadata plus ready-to-paste follow-up calls. For a URL, `probe` is absent, nothing is downloaded, and the calls are the watch call and one `want: "file"` call for each rendition, with its size in the note. | Pick a recommended call and copy its args verbatim, or answer from the metadata alone. |
 | `transcript` | `transcript`, `guidance`, `recommended_calls` | The product of `want: "transcript"`: the whole transcript as `MM:SS text` cue lines. It is also cached and rides along with every grid afterwards, sliced per grid. | Read the text; render grids to pair it with frames. |
-| `saved` | `path`, `probe`, `guidance`, `warning` | The product of `want: "file"`: a video file that belongs to the user. `warning` is there when something is wrong with it. | Hand the path over. |
-| `pending` | `message` | A download continues in the background after the sync grace window elapsed. | Repeat the same call; it answers with its own view once the download is there. |
+| `saved` | `path`, `probe`, `started_at`, `ended_at`, `guidance`, `warning` | The product of `want: "file"`: a video file that belongs to the user. `started_at` and `ended_at` (RFC 3339, UTC, whole seconds) are there for a part of a live stream. `warning` is there when something is wrong with it. | Hand the path over. |
+| `pending` | `message`, `call` | A download or a capture continues in the background after the sync grace window elapsed. `call` is there for a capture. | For a download, repeat the same call; it answers with its own view once the download is there. For a capture, make the call in `call`: the URL would start another capture. |
 | `failed` | `error`, `kind` | The call failed. `error` is model-presentable prose; `kind` is the machine-readable class (see fault taxonomy). This is the one body rendered as an MCP *error* result. | Branch on `kind`: fix arguments, tell the user, retry, or report a bug. |
 
 A ready grid response (not a `VideoBody`) carries one text block — ranges, key
@@ -95,8 +98,6 @@ and starts a job. Two calls that wait on one job both get their view.
   the bytes arrive, all streams counted together, and every partial file is
   removed. Both refusals are `bad_input` and name `allow_large: true`, which
   passes the limit.
-- **Live streams** are not supported: the probe refuses them as `bad_input`, with
-  or without `allow_large`.
 - **Files for the user** land in `paths.keep`. A download is staged in the cache and
   renamed when it is complete; an existing file is never overwritten. The same
   call repeated answers with the same file while it exists unchanged, for as
@@ -117,6 +118,54 @@ directory for one call, in the `_meta` of the `tools/call` request:
 It must be an absolute path, else the call is `bad_input`. It is not in the tool
 schema, so a model cannot set it. Two directories, like two qualities, are two
 downloads.
+
+## Live streams
+
+A call on a live URL captures one part of the stream as an mp4 file, the
+snapshot, and then answers as for a call with the path of that file. Every call
+on the URL captures anew. A call with the path always reads the same snapshot.
+
+- **Time.** 0 is now, a negative time is the past, a positive `until` is the
+  future. Now is the end of the newest segment that the stream lists, some
+  seconds behind the real time. Without a window the part is the last 30 s; a
+  stream that lists less goes on until there are 30 s. `until` alone starts at
+  now. These are `bad_input`: `from: 0` without `until`, a `from` more than 0,
+  and a negative `until` without `from`.
+- **Advertisements.** Twitch opens every session with an advertisement of about
+  30 s, whose segments show a placeholder. Now is then the end of the
+  advertisement, and the capture waits for it. One that comes later is left out as a
+  hole, and the answer says so.
+- **The past** is what the stream lists. An earlier `from` is `bad_input`, names
+  how much the stream keeps, and captures nothing. A `from` less than one segment
+  too early starts at the oldest one, because the list moves on between two calls.
+- **The answer** names the snapshot path and its UTC start and end, in a note of
+  each view, or in `started_at` and `ended_at` of `saved`. A capture takes whole
+  segments, so it can be some seconds longer than the window. In the snapshot
+  `from` and `until` count from its start. Every call on the path tells the times
+  again while the server runs. A view that fails after the capture, such as
+  `want: "audio"` on a stream without sound, names the path and the times too.
+- **Holes.** 00:00 of the file is its UTC start, and a time in the file added to
+  it is the UTC time. The file starts with its first picture; sound before it is
+  left out. A part that is missing stays a hole, so nothing behind it
+  moves; the answer names each one of more than a second. A stream without a
+  date-time, or with one more than a minute ahead of the local clock or an hour
+  behind it, gets its times from the local clock, and the answer says "about".
+- **`pending`** carries `call`, the complete arguments that get this capture. A
+  call on the path of a running capture waits for it, as for a download.
+- **Limits.** One capture has at most 30 minutes. A part whose bit rate does not
+  fit `download.max_bytes` is refused; one that passes it on the way stops there
+  and keeps what it has, because the past cannot be fetched again. So does a
+  stream that ends or sends nothing new for 60 s.
+- **Where it lands.** The snapshot of a view is in the cache (`downloads/`),
+  under its size limit; the path of an evicted one is `bad_input`. A part for the
+  user (`want: "file"`) lands where files for the user do.
+- **`want: "plan"`** says how much of the past the stream keeps, and lists the
+  qualities. It captures nothing.
+- **What works.** HLS without encryption. FLV, DASH and endless direct links are
+  `bad_input`, and so is a stream that has not started.
+
+The harness reads the playlist and fetches the segments itself, through the
+egress policy of direct links. libav never opens a playlist.
 
 ## Fault classification
 

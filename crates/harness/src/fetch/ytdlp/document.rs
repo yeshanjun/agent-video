@@ -5,10 +5,13 @@
 
 use std::collections::BTreeMap;
 
+use chrono::DateTime;
 use serde::Deserialize;
 
-use super::super::{Recipe, Rendition, SourceInfo};
+use super::super::live::{Feed, LiveInfo, LiveRecipe};
+use super::super::{Probed, Recipe, Rendition, SourceInfo};
 use super::YtdlpRecipe;
+use crate::fault::Fault;
 use agent_video_core::types::format_ts;
 
 #[derive(Debug, Deserialize)]
@@ -18,36 +21,44 @@ pub struct YtdlpFormat {
     /// consumer ever compares against 0.
     #[serde(default, deserialize_with = "positive_height")]
     pub height: Option<u32>,
-    /// Whether the format carries video. As in yt-dlp's own selectors, only
-    /// the codec `"none"` says no: a page's bare media link names no codec.
-    #[serde(default = "unnamed", rename = "vcodec", deserialize_with = "carried")]
-    pub video: bool,
-    /// Whether the format carries audio; same rule as `video`.
-    #[serde(default = "unnamed", rename = "acodec", deserialize_with = "carried")]
-    pub audio: bool,
+    /// The codec of each stream; `None` = the document does not name it.
+    #[serde(default)]
+    pub vcodec: Option<String>,
+    #[serde(default)]
+    pub acodec: Option<String>,
     #[serde(default)]
     pub filesize: Option<f64>,
     #[serde(default)]
     pub filesize_approx: Option<f64>,
+    /// The address of a live playlist, when `protocol` says that it is one.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub ext: Option<String>,
+    /// Kilobits per second, picture and sound together.
+    #[serde(default)]
+    pub tbr: Option<f64>,
+    #[serde(default)]
+    pub http_headers: Option<BTreeMap<String, String>>,
 }
 
-/// A codec the document leaves out counts as carried.
-fn unnamed() -> bool {
-    true
-}
+impl YtdlpFormat {
+    /// Whether the format carries video. As in yt-dlp's own selectors, only
+    /// the codec `"none"` says no: a page's bare media link names no codec.
+    fn video(&self) -> bool {
+        self.vcodec.as_deref() != Some("none")
+    }
 
-/// Reduce a codec to whether its stream exists, so no in-memory consumer
-/// ever compares against the magic string `"none"`.
-fn carried<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value.as_deref() != Some("none"))
+    /// Whether the format carries audio; same rule as `video`.
+    fn audio(&self) -> bool {
+        self.acodec.as_deref() != Some("none")
+    }
 }
 
 /// Map an absent, `null`, or non-positive height to a plain absent value;
-/// like the codec sentinel above, that dies at the wire boundary.
+/// it dies at the wire boundary.
 fn positive_height<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -60,6 +71,9 @@ where
 pub struct YtdlpJson {
     #[serde(default)]
     pub title: Option<String>,
+    /// The title without the clock time that yt-dlp puts behind a live one.
+    #[serde(default)]
+    pub fulltitle: Option<String>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -72,6 +86,9 @@ pub struct YtdlpJson {
     pub is_live: Option<bool>,
     #[serde(default)]
     pub live_status: Option<String>,
+    /// When the stream started, or will start, in Unix time.
+    #[serde(default)]
+    pub release_timestamp: Option<f64>,
     /// What yt-dlp itself picks as the analysis copy: its height, and the
     /// size of all its streams.
     #[serde(default, deserialize_with = "positive_height")]
@@ -105,7 +122,7 @@ fn estimate<'a>(
     audio_size: Option<u64>,
 ) -> Option<u64> {
     let (size, muxed) = pool
-        .filter_map(|f| size_of(f).map(|s| (s, f.audio)))
+        .filter_map(|f| size_of(f).map(|s| (s, f.audio())))
         .max_by_key(|&(s, _)| s)?;
     Some(size + if muxed { 0 } else { audio_size.unwrap_or(0) })
 }
@@ -120,27 +137,122 @@ pub fn analysis_recipe(max_height: u32) -> YtdlpRecipe {
     }
 }
 
-/// Reduce a `-J` document to what the source holds; pure. `None` = a live
-/// stream, now or announced. The size of a file mirrors its format selector:
-/// best video at its height + best audio.
-pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Option<SourceInfo> {
-    let live_status = doc.live_status.as_deref();
-    if doc.is_live == Some(true) || matches!(live_status, Some("is_live" | "is_upcoming")) {
-        return None;
-    }
-    let formats = doc.formats.as_deref().unwrap_or_default();
-    let video: Vec<&YtdlpFormat> = formats.iter().filter(|f| f.video).collect();
-    let audio_size = max_size(formats.iter().filter(|f| f.audio && !f.video));
-
-    // One file per distinct height, best first. Renditions that report no
-    // height cannot be told apart, so they count only when no other exists.
+/// Every distinct height of `video`, best first. Renditions that report no
+/// height cannot be told apart, so they count only when no other exists.
+fn heights(video: &[&YtdlpFormat]) -> Vec<Option<u32>> {
     let mut heights: Vec<Option<u32>> = video.iter().map(|f| f.height).collect();
     heights.sort_unstable_by_key(|&h| std::cmp::Reverse(h));
     heights.dedup();
     if heights.len() > 1 {
         heights.retain(Option::is_some);
     }
-    let files = heights
+    heights
+}
+
+fn title(doc: &YtdlpJson) -> String {
+    let title = doc.title.as_deref().or(doc.id.as_deref());
+    title.unwrap_or("untitled").to_string()
+}
+
+/// What a live stream offers. Only HLS has a list of the past, and segments
+/// that can be fetched one by one.
+fn live_info(doc: &YtdlpJson, analysis_max_height: u32) -> Result<LiveInfo, Fault> {
+    let formats = doc.formats.as_deref().unwrap_or_default();
+    let is_hls = |f: &&YtdlpFormat| f.protocol.as_deref().is_some_and(|p| p.starts_with("m3u8"));
+    let hls = || formats.iter().filter(is_hls).filter(|f| f.url.is_some());
+    // yt-dlp lists the worst format first, and `max_by` takes the last of
+    // equals, so the order decides where no rate is known.
+    let rate = |f: &YtdlpFormat| f.tbr.unwrap_or(0.0);
+    let best = |a: &&YtdlpFormat, b: &&YtdlpFormat| rate(a).total_cmp(&rate(b));
+    let sound = hls().filter(|f| f.audio() && !f.video()).max_by(best);
+    let rendition = |picture: &YtdlpFormat| {
+        // A list that names no codec does not say that the picture has sound; the
+        // separate one is there for sure.
+        let own = sound.filter(|_| !picture.audio() || picture.acodec.is_none());
+        let parts = || std::iter::once(picture).chain(own);
+        Rendition {
+            height: picture.height,
+            bytes: None,
+            recipe: LiveRecipe {
+                rate: (picture.tbr).map(|_| parts().map(rate).sum::<f64>() * 1000.0 / 8.0),
+                sound: parts().any(YtdlpFormat::audio),
+                feeds: parts().map(feed).collect(),
+            },
+        }
+    };
+    let video: Vec<&YtdlpFormat> = hls().filter(|f| f.video()).collect();
+    let files: Vec<Rendition<LiveRecipe>> = heights(&video)
+        .into_iter()
+        .filter_map(|height| {
+            let same = video.iter().copied().filter(|f| f.height == height);
+            same.max_by(best).map(rendition)
+        })
+        .collect();
+    let small = |r: &&Rendition<_>| r.height.is_some_and(|h| h <= analysis_max_height);
+    let analysis = match files.iter().find(small).or(files.last()) {
+        // One without a height is the best of all; a view takes the worst.
+        Some(Rendition { height: None, .. }) => rendition(video[0]),
+        Some(found) => found.clone(),
+        None => {
+            let mut kinds: Vec<String> = formats
+                .iter()
+                .map(|f| match (f.ext.as_deref(), f.protocol.as_deref()) {
+                    (_, Some(p)) if p.contains("dash") => "DASH".to_string(),
+                    (Some("flv"), _) => "FLV".to_string(),
+                    (ext, protocol) => protocol.or(ext).unwrap_or("unknown").to_string(),
+                })
+                .collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            let kinds = if kinds.is_empty() {
+                "no formats".to_string()
+            } else {
+                kinds.join(", ")
+            };
+            return Err(Fault::bad_input(format!(
+                "this live stream has no HLS video, the only kind that is supported; it has: \
+                 {kinds}. Nothing was captured."
+            )));
+        }
+    };
+    Ok(LiveInfo {
+        title: doc.fulltitle.clone().unwrap_or_else(|| title(doc)),
+        analysis,
+        files,
+    })
+}
+
+fn feed(f: &YtdlpFormat) -> Feed {
+    let headers = f.http_headers.clone().unwrap_or_default();
+    Feed {
+        url: f.url.clone().unwrap_or_default(),
+        headers: headers.into_iter().collect(),
+    }
+}
+
+/// Reduce a `-J` document to what the source holds; pure. Refuses a stream
+/// that is only announced, and one that cannot be captured. The size of a file
+/// mirrors its format selector: best video at its height + best audio.
+pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Result<Probed, Fault> {
+    let live_status = doc.live_status.as_deref();
+    if live_status == Some("is_upcoming") {
+        let start = doc.release_timestamp;
+        let start = start.and_then(|at| DateTime::from_timestamp(at as i64, 0));
+        let start = start.map_or_else(String::new, |at| {
+            format!(" It starts at {}.", at.format("%Y-%m-%dT%H:%M:%SZ"))
+        });
+        return Err(Fault::bad_input(format!(
+            "this live stream has not started.{start} Nothing was captured."
+        )));
+    }
+    if doc.is_live == Some(true) || live_status == Some("is_live") {
+        return live_info(doc, analysis_max_height).map(Probed::Live);
+    }
+    let formats = doc.formats.as_deref().unwrap_or_default();
+    let video: Vec<&YtdlpFormat> = formats.iter().filter(|f| f.video()).collect();
+    let audio_size = max_size(formats.iter().filter(|f| f.audio() && !f.video()));
+
+    let files = heights(&video)
         .into_iter()
         .map(|height| Rendition {
             height,
@@ -158,8 +270,7 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Option<SourceInfo
         })
         .collect();
 
-    let title = doc.title.as_deref().or(doc.id.as_deref());
-    let title = title.unwrap_or("untitled").to_string();
+    let title = title(doc);
     let duration = doc
         .duration
         .filter(|&d| d > 0.0)
@@ -174,7 +285,7 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Option<SourceInfo
     } else {
         format!("subtitles: {}", langs.join(", "))
     };
-    Some(SourceInfo {
+    Ok(Probed::Recording(SourceInfo {
         headline: format!("\"{title}\" — {duration}, {subtitles}"),
         title: Some(title),
         analysis: Rendition {
@@ -183,7 +294,7 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Option<SourceInfo
             recipe: Recipe::Ytdlp(analysis_recipe(analysis_max_height)),
         },
         files,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -191,7 +302,10 @@ mod tests {
     use super::*;
 
     fn info(doc: &YtdlpJson) -> SourceInfo {
-        site_info(doc, 480).expect("not live")
+        match site_info(doc, 480) {
+            Ok(Probed::Recording(info)) => info,
+            other => panic!("not a recording: {other:?}"),
+        }
     }
 
     fn heights(info: &SourceInfo) -> Vec<Option<u32>> {
@@ -208,10 +322,10 @@ mod tests {
     fn fmt(height: Option<u32>, vcodec: &str, acodec: &str, size: Option<f64>) -> YtdlpFormat {
         YtdlpFormat {
             height,
-            video: vcodec != "none",
-            audio: acodec != "none",
+            vcodec: Some(vcodec.to_string()),
+            acodec: Some(acodec.to_string()),
             filesize: size,
-            filesize_approx: None,
+            ..serde_json::from_str("{}").expect("every field has a default")
         }
     }
 
@@ -219,7 +333,7 @@ mod tests {
     fn only_the_codec_none_means_no_stream() {
         let f: YtdlpFormat =
             serde_json::from_str(r#"{"vcodec":"none","acodec":"opus"}"#).expect("valid json");
-        assert!(!f.video && f.audio);
+        assert!(!f.video() && f.audio());
         // What the generic extractor reports for a page's bare media link.
         let doc = serde_json::from_str(r#"{"formats":[{"vcodec":null,"ext":"mp4"}]}"#);
         assert_eq!(heights(&info(&doc.expect("valid json"))), [None]);
@@ -275,18 +389,88 @@ mod tests {
         assert_eq!(heights(&info(&doc)), [Some(720)]);
     }
 
+    fn live(json: &str) -> Result<LiveInfo, Fault> {
+        match site_info(&serde_json::from_str(json).expect("valid json"), 480)? {
+            Probed::Live(info) => Ok(info),
+            Probed::Recording(info) => panic!("not live: {info:?}"),
+        }
+    }
+
+    fn urls(rendition: &Rendition<LiveRecipe>) -> Vec<&str> {
+        let feeds = rendition.recipe.feeds.iter();
+        feeds.map(|f| f.url.as_str()).collect()
+    }
+
     #[test]
-    fn a_live_stream_is_no_source() {
-        for json in [
-            r#"{"is_live":true}"#,
-            r#"{"live_status":"is_live"}"#,
-            r#"{"live_status":"is_upcoming"}"#,
+    fn a_live_stream_offers_its_best_hls_format_of_each_height() {
+        let info = live(
+            r#"{"is_live":true,"title":"News 2026-12-26 13:40","fulltitle":"News","formats":[
+                {"url":"sound","protocol":"m3u8_native","vcodec":"none","tbr":160,"height":null},
+                {"url":"160","protocol":"m3u8_native","height":160,"tbr":230,"acodec":"mp4a"},
+                {"url":"480","protocol":"m3u8_native","height":480,"tbr":1400,"acodec":"mp4a",
+                 "http_headers":{"Referer":"https://e.com"}},
+                {"url":"720a","protocol":"m3u8_native","height":720,"tbr":2400,"acodec":"mp4a"},
+                {"url":"720b","protocol":"m3u8_native","height":720,"tbr":2100,"acodec":"mp4a"},
+                {"url":"1080","protocol":"https","ext":"flv","height":1080,"tbr":4000}]}"#,
+        )
+        .expect("live");
+        assert_eq!(info.title, "News", "without yt-dlp's clock time");
+        let files: Vec<_> = info.files.iter().map(urls).collect();
+        assert_eq!(files, [["720a"], ["480"], ["160"]]);
+        assert_eq!(info.files[1].recipe.rate, Some(175_000.0));
+        assert_eq!(urls(&info.analysis), ["480"]);
+        let header = ("Referer".to_string(), "https://e.com".to_string());
+        assert_eq!(info.analysis.recipe.feeds[0].headers, [header]);
+    }
+
+    #[test]
+    fn a_silent_live_format_takes_the_best_sound_along() {
+        let info = live(
+            r#"{"live_status":"is_live","formats":[
+                {"url":"low","protocol":"m3u8_native","vcodec":"none","acodec":null},
+                {"url":"high","protocol":"m3u8_native","vcodec":"none","acodec":null},
+                {"url":"1080","protocol":"m3u8_native","height":1080},
+                {"url":"720","protocol":"m3u8_native","height":720,"tbr":800,"acodec":"none"}]}"#,
+        )
+        .expect("live");
+        assert_eq!(urls(&info.files[0]), ["1080", "high"], "no acodec named");
+        assert_eq!(urls(&info.files[1]), ["720", "high"]);
+        assert_eq!(urls(&info.analysis), ["720", "high"], "nothing is smaller");
+    }
+
+    #[test]
+    fn live_formats_without_a_height_go_by_their_order() {
+        let info = live(
+            r#"{"is_live":true,"formats":[
+                {"url":"worst","protocol":"m3u8_native","vcodec":"avc"},
+                {"url":"best","protocol":"m3u8_native","vcodec":"avc"}]}"#,
+        )
+        .expect("live");
+        assert_eq!(info.files.len(), 1);
+        assert_eq!(urls(&info.files[0]), ["best"]);
+        assert_eq!(urls(&info.analysis), ["worst"]);
+    }
+
+    #[test]
+    fn a_stream_that_cannot_be_captured_is_refused_with_the_reason() {
+        for (json, part) in [
+            (
+                r#"{"live_status":"is_upcoming","release_timestamp":1798290000}"#,
+                "It starts at 2026-12-26T13:00:00Z",
+            ),
+            (r#"{"live_status":"is_upcoming"}"#, "has not started"),
+            (
+                r#"{"is_live":true,"formats":[{"url":"a","protocol":"https","ext":"flv"},
+                    {"url":"b","protocol":"http_dash_segments","ext":"mp4"}]}"#,
+                "it has: DASH, FLV",
+            ),
         ] {
-            let doc = serde_json::from_str(json).expect("valid json");
-            assert!(site_info(&doc, 480).is_none(), "{json}");
+            let fault = live(json).expect_err("refused");
+            assert_eq!(fault.kind, crate::fault::FaultKind::BadInput);
+            assert!(fault.message.contains(part), "{part:?} in {fault}");
         }
         let doc = serde_json::from_str(r#"{"is_live":false,"live_status":"was_live"}"#);
-        assert!(site_info(&doc.expect("valid json"), 480).is_some());
+        info(&doc.expect("valid json"));
     }
 
     #[test]
@@ -345,6 +529,7 @@ mod tests {
         assert_eq!(info.headline, "\"Talk\" — 01:30, subtitles: en");
         assert_eq!(info.analysis.height, Some(720));
         assert_eq!(info.analysis.bytes, Some(85));
+        assert_eq!(info.files[0].bytes, Some(120), "assumes muxed");
         assert_eq!(
             info.files[0].recipe,
             file_recipe("bv*[height<=1080]+ba/b[height<=1080]/bv*[height<=1080]")

@@ -9,7 +9,7 @@ drops black, blurry and near-duplicate ones, scores the rest, and packs them int
 images sized to a single pixel budget — key frames get larger cells so
 important moments keep their detail. The harness adds a policy layer: a budget
 ladder that bounds what a render emits, a size limit on downloads, URL
-sources (direct links and yt-dlp), a shared disk cache, and whisper
+sources (direct links, yt-dlp and live streams), a shared disk cache, and whisper
 transcription that rides along with every grid.
 
 ## Layout
@@ -71,6 +71,7 @@ cargo build --release
 agent-video watch video.mp4 -o out/
 agent-video probe video.mp4                      # metadata + next calls
 agent-video watch video.mp4 -o out/ --from 1:23 --until 2:00 --look detailed
+agent-video watch video.mp4 -o out/ --from -5:00  # the last 5 minutes
 
 # The original sound of a window, on the grids' clock
 agent-video audio video.mp4 -o clip.aac --from 1:23 --until 2:00
@@ -102,8 +103,9 @@ yt-dlp -o talk.mp4 https://example.com/live/index.m3u8
 agent-video watch talk.mp4 -o out/
 ```
 
-The MCP `video` tool needs no such step for a playlist URL: it downloads the
-stream with yt-dlp and reads the file that lands.
+The MCP `video` tool needs no such step for a playlist URL: it downloads a
+recording with yt-dlp, or captures a part of a live stream, and reads the file
+that lands.
 
 ## MCP quickstart
 
@@ -141,6 +143,14 @@ the `quality` you name, and `want: "plan"` lists the qualities and their sizes
 without a download. A download past `download.max_bytes` (1 GiB) stops to name
 its size and goes on with `allow_large: true`. Set `want: "transcript"` to get a transcript back as timestamped lines; it is cached and rides along
 with every grid afterwards.
+
+A live URL works too, if the stream has HLS (YouTube, Twitch, Bilibili and most
+news sites). Every call on it captures a new part: the last 30 seconds, or what
+`from` and `until` name, where 0 is now and a negative time is the past that the
+stream still keeps. `from: 0, until: 60` with `want: "file"` records the next
+minute for the user. The answer names the UTC times and the path of the
+snapshot; call with that path to look at the same part again. See
+[docs/protocol.md](docs/protocol.md#live-streams).
 
 Set `want: "audio"` to get the original sound of `from`/`until` as an MCP
 `audio` block, for a model that can listen: AAC, 16 kHz mono. The text in front

@@ -18,8 +18,8 @@ use crate::config::{Config, default_config, test_dirs};
 use crate::core_run::{CoreExit, CoreRun, CoreRunner};
 use crate::fault::Fault;
 use crate::fetch::{
-    Attempt, CancelSignal, DownloadIo, DownloadPlan, Downloaded, ProgressFn, Recipe, Rendition,
-    Shortfall, SourceInfo, direct::DirectRecipe, live_stream, move_to_free_name,
+    Attempt, CancelSignal, DownloadIo, DownloadPlan, Downloaded, Probed, ProgressFn, Recipe,
+    Rendition, Shortfall, SourceInfo, direct::DirectRecipe, live, move_to_free_name,
 };
 use crate::relay::PolicyRelay;
 use crate::schema::ProbeSummary;
@@ -54,8 +54,24 @@ impl<T: CoreRunner> CoreRunner for Arc<T> {
 }
 
 impl<T: UrlFetcher> UrlFetcher for Arc<T> {
-    fn probe_url(&self, url: &str, cfg: &Config, relay: &PolicyRelay) -> Result<SourceInfo, Fault> {
+    fn probe_url(&self, url: &str, cfg: &Config, relay: &PolicyRelay) -> Result<Probed, Fault> {
         (**self).probe_url(url, cfg, relay)
+    }
+
+    fn open_live(&self, recipe: &live::LiveRecipe, cfg: &Config) -> Result<live::Edge, Fault> {
+        (**self).open_live(recipe, cfg)
+    }
+
+    fn capture(
+        &self,
+        part: live::Part,
+        staging: &Path,
+        dest: &Path,
+        cfg: &Config,
+        cancel: &CancelSignal,
+        progress: ProgressFn<'_>,
+    ) -> Result<live::Captured, Fault> {
+        (**self).capture(part, staging, dest, cfg, cancel, progress)
     }
 
     fn download(
@@ -146,8 +162,7 @@ impl Whisper for FakeWhisper {
 /// fetches so tests can sequence against a download thread they cannot
 /// join.
 pub(crate) struct FakeFetcher {
-    /// `None` = a live stream.
-    pub(crate) info: Option<SourceInfo>,
+    pub(crate) probed: Probed,
     pub(crate) media: Vec<u8>,
     pub(crate) gate: Option<Mutex<Receiver<()>>>,
     pub(crate) warning: Option<String>,
@@ -164,7 +179,7 @@ pub(crate) struct FakeFetcher {
 impl Default for FakeFetcher {
     fn default() -> Self {
         FakeFetcher {
-            info: Some(SourceInfo {
+            probed: Probed::Recording(SourceInfo {
                 headline: "A video".to_string(),
                 title: None,
                 analysis: rendition(480, 1024),
@@ -181,14 +196,56 @@ impl Default for FakeFetcher {
     }
 }
 
+impl FakeFetcher {
+    fn begin(&self, cancel: &CancelSignal, report: impl FnOnce()) -> Result<(), Fault> {
+        *self.downloads.lock().expect("downloads") += 1;
+        *self.last_cancel.lock().expect("last_cancel") = Some(cancel.clone());
+        if let Some(gate) = &self.gate {
+            report();
+            gate.lock()
+                .expect("gate")
+                .recv()
+                .map_err(|_| Fault::transient("gate closed"))?;
+        }
+        Ok(())
+    }
+}
+
 impl UrlFetcher for FakeFetcher {
-    fn probe_url(
+    fn probe_url(&self, _url: &str, _cfg: &Config, _relay: &PolicyRelay) -> Result<Probed, Fault> {
+        Ok(self.probed.clone())
+    }
+
+    /// The stream keeps 40 s.
+    fn open_live(&self, _recipe: &live::LiveRecipe, _cfg: &Config) -> Result<live::Edge, Fault> {
+        Ok(live::tests::edge(20))
+    }
+
+    fn capture(
         &self,
-        _url: &str,
+        part: live::Part,
+        staging: &Path,
+        dest: &Path,
         _cfg: &Config,
-        _relay: &PolicyRelay,
-    ) -> Result<SourceInfo, Fault> {
-        self.info.clone().ok_or_else(live_stream)
+        cancel: &CancelSignal,
+        progress: ProgressFn<'_>,
+    ) -> Result<live::Captured, Fault> {
+        let duration = part.seconds();
+        self.begin(cancel, || progress(4, Some(duration as u64)))?;
+        let staged = staging.join(format!("{:?}.part", std::thread::current().id()));
+        std::fs::write(&staged, &self.media).expect("write");
+        let spans = vec![(0.0, duration)];
+        Ok(live::Captured {
+            path: move_to_free_name(&staged, dest)?,
+            spliced: agent_video_core::media::splice::Spliced {
+                lead: 0.0,
+                duration,
+                picture: spans.clone(),
+                sound: Some(spans),
+            },
+            cut: None,
+            ads: false,
+        })
     }
 
     fn download(
@@ -200,15 +257,7 @@ impl UrlFetcher for FakeFetcher {
         cancel: &CancelSignal,
         progress: ProgressFn<'_>,
     ) -> Result<Attempt, Fault> {
-        *self.downloads.lock().expect("downloads") += 1;
-        *self.last_cancel.lock().expect("last_cancel") = Some(cancel.clone());
-        if let Some(gate) = &self.gate {
-            progress(1024, Some(4096));
-            gate.lock()
-                .expect("gate")
-                .recv()
-                .map_err(|_| Fault::transient("gate closed"))?;
-        }
+        self.begin(cancel, || progress(1024, Some(4096)))?;
         let dest = match io {
             DownloadIo::Cache { dir, key } => dir.join(format!("{key}.mp4")),
             DownloadIo::File { dir, .. } => dir.join("v.mp4"),
@@ -335,6 +384,7 @@ pub(crate) fn env_with_fetcher(
         cache,
         downloads: Tracker::default(),
         saved: Mutex::default(),
+        snapshots: Mutex::default(),
         transcriptions: crate::gate::KeyedGate::default(),
         // Generous enough that only tests which shrink it observe the
         // bound; real waits in tests are released in milliseconds.
@@ -363,6 +413,27 @@ pub(crate) fn rendition(height: u32, bytes: u64) -> Rendition {
             ext: "mp4".to_string(),
             filename: "v.mp4".to_string(),
         }),
+    }
+}
+
+/// A fetcher whose URL is a live stream of about 1 Mbit/s.
+pub(crate) fn live_fetcher() -> FakeFetcher {
+    let rendition = |height| Rendition {
+        height: Some(height),
+        bytes: None,
+        recipe: live::LiveRecipe {
+            rate: Some(125_000.0),
+            sound: true,
+            feeds: Vec::new(),
+        },
+    };
+    FakeFetcher {
+        probed: Probed::Live(live::LiveInfo {
+            title: "Harbour: cam/1".to_string(),
+            analysis: rendition(480),
+            files: vec![rendition(1080), rendition(480)],
+        }),
+        ..FakeFetcher::default()
     }
 }
 

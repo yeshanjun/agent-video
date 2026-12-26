@@ -3,6 +3,9 @@
 //!
 //! Lenient on format, strict on validity within the video bounds. Rejection
 //! messages are model-presentable and carry a literal example of valid input.
+//!
+//! A negative time counts from the end of a video. For a live stream 0 is now,
+//! so the same sign reaches into the past ([`resolve_live`]).
 
 use super::schema::TimeValue;
 use crate::fault::Fault;
@@ -19,26 +22,87 @@ impl From<ArgError> for Fault {
 }
 
 /// Parse a user-provided timestamp into seconds: bare seconds (`83`, `"83.5"`),
-/// `"MM:SS"`, or `"H:MM:SS"`. `param` names the argument in errors.
+/// `"MM:SS"`, or `"H:MM:SS"`, each with an optional minus in front. `param`
+/// names the argument in errors.
 pub fn parse_timestamp(value: &TimeValue, param: &str) -> Result<f64, ArgError> {
     match value {
-        TimeValue::Number(n) => {
-            if !n.is_finite() || *n < 0.0 {
-                return Err(ArgError(format!(
-                    "{param} must be a non-negative number of seconds, got {n}"
-                )));
-            }
-            Ok(*n)
-        }
+        TimeValue::Number(n) if n.is_finite() => Ok(*n),
+        TimeValue::Number(n) => Err(ArgError(format!(
+            "{param} must be a number of seconds, got {n}"
+        ))),
         TimeValue::Text(s) => {
             let s = s.trim();
-            parse_text_timestamp(s).ok_or_else(|| {
+            let parsed = match s.strip_prefix('-') {
+                Some(size) => parse_text_timestamp(size).map(|t| -t),
+                None => parse_text_timestamp(s),
+            };
+            parsed.ok_or_else(|| {
                 ArgError(format!(
-                    "{param} must be seconds or a timestamp — e.g. 83, \"1:23\", or \"1:02:03\" — got \"{s}\""
+                    "{param} must be seconds or a timestamp — e.g. 83, \"1:23\", \"1:02:03\", or \"-5:00\" — got \"{s}\""
                 ))
             })
         }
     }
+}
+
+/// `format_ts` with the sign that it drops.
+fn signed_ts(seconds: f64) -> String {
+    let sign = if seconds < 0.0 { "-" } else { "" };
+    format!("{sign}{}", format_ts(seconds.abs() as f32))
+}
+
+fn ordered(from: f64, until: f64) -> Result<(), ArgError> {
+    if until > from {
+        return Ok(());
+    }
+    Err(ArgError(format!(
+        "until ({}) must be after from ({})",
+        signed_ts(until),
+        signed_ts(from)
+    )))
+}
+
+/// Refuse what is wrong with a window whatever the source turns out to be, so
+/// that nothing is downloaded for it. Bounds of different signs count from
+/// different ends, so their order waits for the duration.
+pub fn check_window(from: Option<&TimeValue>, until: Option<&TimeValue>) -> Result<(), ArgError> {
+    let from = from.map(|v| parse_timestamp(v, "from")).transpose()?;
+    let until = until.map(|v| parse_timestamp(v, "until")).transpose()?;
+    match (from, until) {
+        (Some(from), Some(until)) if (from < 0.0) == (until < 0.0) => ordered(from, until),
+        (None, Some(0.0)) => ordered(0.0, 0.0),
+        _ => Ok(()),
+    }
+}
+
+/// The part of a live stream that a call names, in seconds from now; `None` =
+/// it names none.
+pub fn resolve_live(
+    from: Option<&TimeValue>,
+    until: Option<&TimeValue>,
+) -> Result<Option<(f64, f64)>, ArgError> {
+    let from = from.map(|v| parse_timestamp(v, "from")).transpose()?;
+    let until = until.map(|v| parse_timestamp(v, "until")).transpose()?;
+    let refused = |why: &str| {
+        Err(ArgError(format!(
+            "this source is a live stream, where 0 is now and a negative time is the past: {why}"
+        )))
+    };
+    let (from, until) = match (from, until) {
+        (None, None) => return Ok(None),
+        (Some(from), _) if from > 0.0 => {
+            return refused("from cannot be more than 0. For the next minute: from 0, until 60");
+        }
+        (Some(0.0), None) => {
+            return refused("from 0 needs an until. For the next minute: from 0, until 60");
+        }
+        (None, Some(until)) if until < 0.0 => {
+            return refused("a negative until needs a from, such as from -300, until -240");
+        }
+        (from, until) => (from.unwrap_or(0.0), until.unwrap_or(0.0)),
+    };
+    ordered(from, until)?;
+    Ok(Some((from, until)))
 }
 
 fn parse_text_timestamp(s: &str) -> Option<f64> {
@@ -115,8 +179,9 @@ impl Window {
 }
 
 /// Resolve `[from ?? 0, until ?? duration]` against the video duration into
-/// a [`Window`] plus resolution notices. Out-of-bounds `until` is clamped
-/// with a notice; out-of-bounds `from` errors. A zero (or negative)
+/// a [`Window`] plus resolution notices. A bound that is outside on its own
+/// side is clamped with a notice; `from` past the end and `until` before the
+/// start are errors. A zero (or negative)
 /// `duration` is the probe reporting a zero-length video — rejected naming
 /// the file, not the arguments, as the problem.
 pub fn resolve_window(
@@ -132,19 +197,30 @@ pub fn resolve_window(
         ));
     }
     let mut notices = Vec::new();
-    let start = match from {
-        None => 0.0,
-        Some(v) => parse_timestamp(v, "from")?,
+    let place = |value, param| -> Result<f64, ArgError> {
+        let t = parse_timestamp(value, param)?;
+        Ok(if t < 0.0 { duration + t } else { t })
     };
-    let mut end = match until {
-        None => duration,
-        Some(v) => parse_timestamp(v, "until")?,
-    };
+    let mut start = from.map_or(Ok(0.0), |v| place(v, "from"))?;
+    let mut end = until.map_or(Ok(duration), |v| place(v, "until"))?;
 
     if start >= duration {
         return Err(ArgError(format!(
             "from ({}) is past the end of the video ({})",
             format_ts(start as f32),
+            format_ts(duration as f32)
+        )));
+    }
+    if start < 0.0 {
+        notices.push(format!(
+            "from moved to the start: the video is only {} long",
+            format_ts(duration as f32)
+        ));
+        start = 0.0;
+    }
+    if end < 0.0 {
+        return Err(ArgError(format!(
+            "until is before the start of the video, which is {} long",
             format_ts(duration as f32)
         )));
     }
@@ -155,13 +231,7 @@ pub fn resolve_window(
         ));
         end = duration;
     }
-    if end <= start {
-        return Err(ArgError(format!(
-            "until ({}) must be after from ({})",
-            format_ts(end as f32),
-            format_ts(start as f32)
-        )));
-    }
+    ordered(start, end)?;
     Ok((
         Window {
             start,
@@ -215,9 +285,62 @@ mod tests {
     }
 
     #[test]
-    fn rejects_negative_number() {
-        assert!(parse_timestamp(&TimeValue::Number(-1.0), "until").is_err());
-        assert!(parse_timestamp(&TimeValue::Number(f64::NAN), "until").is_err());
+    fn a_minus_negates_both_spellings() {
+        let from = |v| parse_timestamp(&v, "from");
+        assert_eq!(from(TimeValue::Number(-300.0)), Ok(-300.0));
+        assert_eq!(from(text("-5:00")), Ok(-300.0));
+        assert_eq!(from(text("-83.5")), Ok(-83.5));
+        for junk in [TimeValue::Number(f64::NAN), text("--5"), text("5:-1")] {
+            assert!(from(junk.clone()).is_err(), "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn a_negative_bound_counts_from_the_end() {
+        for (from, until, window) in [
+            (Some("-0:30"), None, (90.0, 120.0)),
+            (Some("-30"), Some("-10"), (90.0, 110.0)),
+            (Some("60"), Some("-10"), (60.0, 110.0)),
+            (None, Some("-60"), (0.0, 60.0)),
+        ] {
+            let (from, until) = (from.map(text), until.map(text));
+            let (w, notices) = resolve_window(from.as_ref(), until.as_ref(), 120.0).expect("valid");
+            assert_eq!((w.start(), w.end()), window);
+            assert!(notices.is_empty(), "{notices:?}");
+        }
+        let (w, notices) = resolve_window(Some(&text("-5:00")), None, 120.0).expect("moved");
+        assert!(w.is_full());
+        assert!(notices[0].contains("only 02:00 long"), "{notices:?}");
+        let err = resolve_window(None, Some(&text("-5:00")), 120.0).expect_err("before the start");
+        assert!(err.0.contains("before the start"), "{}", err.0);
+    }
+
+    #[test]
+    fn only_bounds_of_one_sign_are_ordered_without_a_duration() {
+        let check = |from: &str, until: &str| check_window(Some(&text(from)), Some(&text(until)));
+        for (from, until) in [("60", "30"), ("-30", "-60"), ("0", "0")] {
+            assert!(check(from, until).is_err(), "{from} to {until}");
+        }
+        for (from, until) in [("60", "-30"), ("-30", "0"), ("-30", "60"), ("0", "60")] {
+            assert_eq!(check(from, until), Ok(()), "{from} to {until}");
+        }
+    }
+
+    #[test]
+    fn a_live_window_counts_from_now() {
+        let live = |from: Option<&str>, until: Option<&str>| {
+            resolve_live(from.map(text).as_ref(), until.map(text).as_ref())
+        };
+        assert_eq!(live(None, None), Ok(None));
+        for (from, until, window) in [
+            (Some("-5:00"), None, (-300.0, 0.0)),
+            (Some("-300"), Some("-240"), (-300.0, -240.0)),
+            (Some("-10"), Some("50"), (-10.0, 50.0)),
+            (Some("0"), Some("60"), (0.0, 60.0)),
+            (None, Some("60"), (0.0, 60.0)),
+        ] {
+            assert_eq!(live(from, until), Ok(Some(window)));
+        }
     }
 
     #[test]

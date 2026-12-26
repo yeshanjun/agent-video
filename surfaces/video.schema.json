@@ -1,10 +1,10 @@
 {
-  "description": "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; `want: \"file\"` saves the video for the user instead.",
+  "description": "Watch a video or a live stream (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; a live URL captures a new part on every call, by default the last 30 seconds. `want: \"file\"` saves the video for the user instead.",
   "inputSchema": {
     "additionalProperties": false,
     "properties": {
       "allow_large": {
-        "description": "Download a file past the size limit. Set it only after an answer named the size.",
+        "description": "Download a file past the size limit. Set it only after an answer named the size. Not for a live stream.",
         "type": "boolean"
       },
       "from": {
@@ -16,7 +16,7 @@
             "type": "number"
           }
         ],
-        "description": "Window start: seconds (83) or timestamp (\"1:23\", \"1:02:03\"). Omit to start from the beginning."
+        "description": "Window start: seconds (83) or timestamp (\"1:23\", \"1:02:03\"). A negative time counts from the end: \"-5:00\" is the last 5 minutes. Omit to start from the beginning. Live stream: 0 is now, negative is the past that the stream still keeps; without from and until, the last 30 seconds."
       },
       "look": {
         "description": "How to look: overview (fast triage), detailed (miss nothing), read_text (few large frames to read on-screen text/UI), track_motion (dense small frames for fast action). Subtitle text always rides along in metadata regardless; this only affects frame size/density. Omit for a balanced default.",
@@ -37,7 +37,7 @@
         "type": "string"
       },
       "source": {
-        "description": "Local video file path or URL.",
+        "description": "Local video file path or URL. A live URL always captures anew; to look at the same part again, pass the snapshot path from the answer.",
         "type": "string"
       },
       "strategy": {
@@ -58,10 +58,10 @@
             "type": "number"
           }
         ],
-        "description": "Window end, same formats. Omit to go to the end of the video."
+        "description": "Window end, same formats. Omit to go to the end of the video. Live stream: `from: 0, until: 60` records the next minute."
       },
       "want": {
-        "description": "Which view to return over the window: grids (default — frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (metadata and follow-up calls, decoding nothing; for a URL, the qualities a file can have with their sizes, downloading nothing), file (save the video file for the user and return its path; URL only, no window; never hand the user the analysis copy). For a long video, transcript first is the cheapest way to find what is worth looking at.",
+        "description": "Which view to return over the window: grids (default — frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (metadata and follow-up calls, decoding nothing; for a URL, the qualities a file can have with their sizes, downloading nothing), file (save the video file for the user and return its path; URL only; the whole video, or of a live stream the part that from/until name; never hand the user the analysis copy). For a long video, transcript first is the cheapest way to find what is worth looking at.",
         "enum": [
           "grids",
           "transcript",

@@ -354,6 +354,32 @@ pub(super) fn pending_result(pace: &Pace) -> CallToolResult {
              only a fresh byte count — if the numbers above say the wait is long, report the \
              progress to the user or do other work first, and poll after."
         ),
+        call: None,
+    })
+}
+
+/// How far a capture is: seconds of the stream.
+pub(super) fn capture_message(captured: u64, total: Option<u64>) -> String {
+    let total = total.map(|t| format!(" of {t}")).unwrap_or_default();
+    format!("capturing: {captured}{total} s of the live stream")
+}
+
+/// A capture that outlasts its call; `call` gets it.
+pub(super) fn pending_capture(pace: &Pace, call: &VideoArgs) -> CallToolResult {
+    let waited = format_span(pace.waited);
+    let answer = match call.want {
+        Some(Want::File) => "answers `saved` with the path of the file",
+        _ => "gives this answer",
+    };
+    json_result(&VideoBody::Pending {
+        message: format!(
+            "{}. This call already waited {waited}, and the capture goes on in the background. To \
+             get it, make the call in `call` (copy it verbatim): it waits the same {waited} and \
+             {answer} the moment the capture is done. The URL starts another capture of another \
+             part.",
+            capture_message(pace.downloaded, pace.total)
+        ),
+        call: Some(call.clone()),
     })
 }
 

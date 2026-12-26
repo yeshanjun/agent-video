@@ -18,6 +18,7 @@ pub mod decode;
 pub mod embedded_subtitle;
 mod orientation;
 mod scale;
+pub mod splice;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -58,7 +59,7 @@ pub fn init() {
 /// manual token ([`Stop::new`]) for local files, a deadline
 /// ([`Stop::after`]) for network probes, a Drop-tripped token for a
 /// consumer-owned decode thread.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Stop {
     flag: Arc<AtomicBool>,
     /// Held only by deadline-armed tokens: dropping the last clone

@@ -30,6 +30,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ubuntu-26.04-ffmpeg-8
+      # rust-cache keeps the directories of the prebuilt sherpa-onnx, but not its
+      # files. The build script downloads it only when the directory is missing.
+      - run: rm -rf target/sherpa-onnx-prebuilt
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - name: Check documentation links

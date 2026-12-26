@@ -4,6 +4,7 @@
 //! channel between the download thread and the protocol; the waiter that
 //! started a job is just its slot's first poller.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -12,10 +13,10 @@ use super::tracker::{DownloadKey, Poll};
 use crate::cache::source::SourceId;
 use crate::fault::Fault;
 use crate::fetch::{
-    Attempt, CancelSignal, Dest, DownloadIo, DownloadPlan, Downloaded, ProgressFn, Shortfall,
-    rip_key,
+    Attempt, CancelSignal, Dest, DownloadIo, DownloadPlan, Downloaded, Probed, ProgressFn,
+    Shortfall, live::LiveInfo, rip_key,
 };
-use crate::identity::fingerprint_file;
+use crate::identity::{ContentId, fingerprint_file};
 use crate::plan::{format_bytes, plan_download};
 
 /// A job with no progress for this long is presumed wedged and abandoned on
@@ -83,7 +84,8 @@ pub(super) fn progress_message(downloaded: u64, total: Option<u64>) -> String {
     format!("downloading: {}{total_text}", format_bytes(downloaded))
 }
 
-/// Snapshot of a live download: how far, how fast, how long watched.
+/// Snapshot of a running job: how far, how fast, how long watched. It counts
+/// bytes for a download, and seconds of the stream for a capture.
 pub(super) struct Pace {
     pub downloaded: u64,
     pub total: Option<u64>,
@@ -103,6 +105,9 @@ impl Pace {
 pub(super) enum Obtained {
     Ready(Downloaded),
     Pending(Pace),
+    /// The URL is live: nothing was started, because a capture has no use for
+    /// the job or the copy of its URL.
+    Live(LiveInfo),
 }
 
 /// Get `source` to `dest`: join the job that is running, else take what an
@@ -118,12 +123,22 @@ pub(super) fn obtain(
         source: SourceId::from_spelling(source),
         dest,
     };
-    if let Some(found) = wait_out(source, &key, deps, notify)? {
+    let join = || -> Result<Option<Obtained>, Fault> {
+        let waited = wait_out(&key, progress_message, deps, notify)?;
+        // With two waiters, only one is handed the result; the other one looks
+        // for what the job left.
+        Ok(waited.or_else(|| landed(source, &key, deps).map(Obtained::Ready)))
+    };
+    if let Some(found) = join()? {
         return Ok(found);
     }
-    let info = deps
+    let probed = deps
         .fetcher
         .probe_url(source, &deps.config, deps.relay()?)?;
+    let info = match probed {
+        Probed::Recording(info) => info,
+        Probed::Live(info) => return Ok(Obtained::Live(info)),
+    };
     let plan = plan_download(source, &key.dest, allow_large, info, &deps.config)?;
     if let Some(reporter) = deps.downloads.admit(&key, DOWNLOAD_ABANDON_LIMIT) {
         let (key, deps) = (key.clone(), Arc::clone(deps));
@@ -134,7 +149,7 @@ pub(super) fn obtain(
             reporter.settle(result);
         });
     }
-    wait_out(source, &key, deps, notify)?.ok_or_else(|| {
+    join()?.ok_or_else(|| {
         Fault::transient("this download failed, and another call took the reason — call again")
     })
 }
@@ -162,12 +177,11 @@ fn landed(source: &str, key: &DownloadKey, deps: &ServerDeps) -> Option<Download
     }
 }
 
-/// Wait out the grace window on `key`, forwarding progress, then look for
-/// what the job left: with two waiters, only one is handed the result.
-/// `None` = nothing runs and nothing is there.
-fn wait_out(
-    source: &str,
+/// Wait out the grace window on `key`, forwarding progress as `say` words it.
+/// `None` = nothing runs.
+pub(super) fn wait_out(
     key: &DownloadKey,
+    say: fn(u64, Option<u64>) -> String,
     deps: &ServerDeps,
     notify: &Notifier,
 ) -> Result<Option<Obtained>, Fault> {
@@ -178,9 +192,7 @@ fn wait_out(
     let mut first: Option<(Instant, u64)> = None;
     loop {
         match deps.downloads.poll(key, DOWNLOAD_ABANDON_LIMIT) {
-            Poll::Vacant => {
-                return Ok(landed(source, key, deps).map(Obtained::Ready));
-            }
+            Poll::Vacant => return Ok(None),
             Poll::Settled(result) => return result.map(|done| Some(Obtained::Ready(done))),
             Poll::Abandoned => {
                 return Err(Fault::transient(
@@ -196,7 +208,7 @@ fn wait_out(
                     notify(
                         downloaded as f64,
                         total.map(|t| t as f64),
-                        progress_message(downloaded, total),
+                        say(downloaded, total),
                     );
                 }
                 let (since, base) = *first.get_or_insert((Instant::now(), downloaded));
@@ -256,15 +268,28 @@ fn perform_download(
     let done = fetch_complete(&key.dest, cancel, &mut beat, &mut fetch, RETRIES)?;
     // The rip that just landed survives via the eviction grace window.
     let _ = deps.cache.evict(SystemTime::now());
-    // Record the probe's title against the landed bytes: transcription
-    // derives its whisper prompt (and thus the transcript's cache key) from
-    // content identity alone, with no URL in hand. Best-effort, but the loss
-    // must be observable: an untitled rip derives a different transcript id
-    // than titled rips of the same content on other machines, splitting the
-    // shared transcript cache.
-    let content = fingerprint_file(&done.path).ok().filter(|fp| fp.stable);
-    if let (Some(title), Some(fp)) = (&plan.title, &content)
-        && let Err(e) = deps.cache.put_title(&fp.id, title)
+    let content = record_title(&done.path, plan.title.as_deref(), deps);
+    if let (Dest::File { .. }, Some(id)) = (&key.dest, content) {
+        let mut saved = deps.saved.lock().expect("saved files poisoned");
+        saved.insert(key.clone(), (done.path.clone(), id));
+    }
+    Ok(done)
+}
+
+/// Record the probe's title against the landed bytes, and return their
+/// identity: transcription derives its whisper prompt (and thus the
+/// transcript's cache key) from content identity alone, with no URL in hand.
+/// Best-effort, but the loss must be observable: an untitled rip derives a
+/// different transcript id than titled rips of the same content on other
+/// machines, splitting the shared transcript cache.
+pub(super) fn record_title(
+    file: &Path,
+    title: Option<&str>,
+    deps: &ServerDeps,
+) -> Option<ContentId> {
+    let content = fingerprint_file(file).ok().filter(|fp| fp.stable)?;
+    if let Some(title) = title
+        && let Err(e) = deps.cache.put_title(&content.id, title)
     {
         tracing::warn!(
             error = %e,
@@ -272,11 +297,7 @@ fn perform_download(
              untitled prompt on this machine, splitting the shared transcript cache"
         );
     }
-    if let (Dest::File { .. }, Some(fp)) = (&key.dest, content) {
-        let mut saved = deps.saved.lock().expect("saved files poisoned");
-        saved.insert(key.clone(), (done.path.clone(), fp.id));
-    }
-    Ok(done)
+    Some(content.id)
 }
 
 /// The job's voice to the tracker, and its memory of what it last said.

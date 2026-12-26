@@ -11,6 +11,7 @@ pub mod deps;
 mod download;
 pub mod handler;
 mod invoke;
+pub mod live;
 mod probe_cache;
 pub mod server;
 #[cfg(test)]

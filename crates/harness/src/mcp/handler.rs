@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The `video` call flow, from coerced arguments to a wire result.
 //!
-//! Resolves the media one call is about — a local path, or what a URL's
-//! download left — and gives the view the call asks for. Everything here is synchronous; the rmcp server hosts it via
+//! Resolves the media one call is about — a local path, what a URL's download
+//! left, or a snapshot of a live stream — and gives the view the call asks for.
+//! Everything here is synchronous; the rmcp server hosts it via
 //! `spawn_blocking`.
 
 use std::path::{Path, PathBuf};
@@ -11,16 +12,22 @@ use std::sync::Arc;
 use rmcp::model::CallToolResult;
 
 use super::deps::{Notifier, ServerDeps};
-use super::download::{Obtained, obtain};
+use super::download::{Obtained, obtain, wait_out};
 use super::invoke::{audio_flow, run_invocation, transcribe_flow};
+use super::live::{self, Snapshot};
 use super::probe_cache::probe_media;
-use super::wire::{coerce_args, failed, foreign_scheme, is_url, json_result, pending_result};
+use super::wire::{
+    capture_message, coerce_args, failed, foreign_scheme, is_url, json_result, pending_capture,
+    pending_result,
+};
 use crate::fault::Fault;
-use crate::fetch::Dest;
-use crate::plan::{decide, decide_raw, plan_response, size_label, url_plan};
+use crate::fetch::live::{DEFAULT_SECONDS, LiveInfo};
+use crate::fetch::{Dest, Probed};
+use crate::plan::{decide, decide_raw, live_plan, plan_response, size_label, url_plan};
 use crate::probe::coverage_shortfall;
 use crate::schema::{
-    Intent, Plan, ProbeSummary, Quality, RecommendedCall, VideoArgs, VideoBody, Want,
+    FILE_IS_WHOLE, Intent, Plan, ProbeSummary, Quality, RecommendedCall, VideoArgs, VideoBody,
+    Want, WindowSpec,
 };
 use crate::time::resolve_window;
 
@@ -63,20 +70,85 @@ fn answer(
     }
 
     if !is_url(&args.source) {
-        let media = Path::new(&args.source);
-        return view(&args.source, &intent, media, |_| Vec::new(), deps, notify);
+        return local(&args, &intent, deps, notify);
     }
     match intent {
         Intent::Plan => {
-            let info = deps
+            let probed = deps
                 .fetcher
                 .probe_url(&args.source, &deps.config, deps.relay()?)?;
-            let plan = url_plan(&args.source, &info, &deps.config);
+            let plan = match probed {
+                Probed::Recording(info) => url_plan(&args.source, &info, &deps.config),
+                Probed::Live(info) => {
+                    let recipe = &info.analysis.recipe;
+                    let kept = deps.fetcher.open_live(recipe, &deps.config)?.kept;
+                    live_plan(&args.source, &info.sized(DEFAULT_SECONDS), kept)
+                }
+            };
             Ok(json_result(&VideoBody::Plan(plan)))
         }
-        Intent::File(quality) => save_file(&args, quality, keep_dir, deps, notify),
+        Intent::File { quality, window } => {
+            save_file(&args, quality, window, keep_dir, deps, notify)
+        }
         _ => view_url(&args, &intent, deps, notify),
     }
+}
+
+/// Answer a call whose source is a path. A capture can still work on that
+/// path, so the call waits for it first, as for a download.
+fn local(
+    args: &VideoArgs,
+    intent: &Intent<'_>,
+    deps: &Arc<ServerDeps>,
+    notify: &Notifier,
+) -> Result<CallToolResult, Fault> {
+    let source = &args.source;
+    if let Some(Obtained::Pending(pace)) =
+        wait_out(&live::key(source), capture_message, deps, notify)?
+    {
+        return Ok(pending_capture(&pace, args));
+    }
+    let snapshot = live::known(source, deps);
+    // A failed view does not lose the capture: the past cannot be captured again.
+    let keep = |mut fault: Fault| {
+        for note in snapshot.iter().flat_map(Snapshot::notices) {
+            fault.message += &format!(". Note: {note}");
+        }
+        fault
+    };
+    let media = snapshot
+        .as_ref()
+        .map_or(Path::new(source), |snapshot| &snapshot.path);
+    if let Intent::File { window, .. } = intent
+        && let Some(snapshot) = snapshot.as_ref().filter(|snapshot| snapshot.saved)
+    {
+        if !window.is_bare() {
+            return Err(Fault::bad_input(FILE_IS_WHOLE));
+        }
+        return saved(media, &snapshot.faults, Some(snapshot), deps).map_err(keep);
+    }
+    let cached = deps.cache.touch_download(media);
+    let origin = |_: &ProbeSummary| snapshot.as_ref().map_or_else(Vec::new, Snapshot::notices);
+    match view(source, intent, media, origin, deps, notify) {
+        Err(_) if cached && !media.exists() => Err(Fault::bad_input(format!(
+            "{source} is gone: this snapshot was evicted from the cache, or its capture did not \
+             finish. Call with the URL of the stream to capture a new part."
+        ))),
+        answer => answer.map_err(keep),
+    }
+}
+
+/// Capture a part of a live stream, then answer as for a call with the path of
+/// the snapshot.
+fn view_live(
+    args: &VideoArgs,
+    file: Option<(Quality, PathBuf)>,
+    info: LiveInfo,
+    deps: &Arc<ServerDeps>,
+    notify: &Notifier,
+) -> Result<CallToolResult, Fault> {
+    let call = live::start(args, file, info, deps)?;
+    local(&call, &call.intent()?, deps, notify)
 }
 
 /// Give a view of a URL's analysis copy, downloading it first if need be.
@@ -90,6 +162,7 @@ fn view_url(
         let copy = match obtain(&args.source, Dest::Cache, args.allow_large, deps, notify)? {
             Obtained::Ready(copy) => copy,
             Obtained::Pending(pace) => return Ok(pending_result(&pace)),
+            Obtained::Live(info) => return view_live(args, None, info, deps, notify),
         };
         let origin = |probe: &ProbeSummary| {
             let note = format!(
@@ -126,6 +199,7 @@ fn truncation(file: &Path) -> Option<String> {
 fn save_file(
     args: &VideoArgs,
     quality: Quality,
+    window: WindowSpec<'_>,
     keep_dir: Option<&serde_json::Value>,
     deps: &Arc<ServerDeps>,
     notify: &Notifier,
@@ -143,25 +217,54 @@ fn save_file(
                 ))
             })?,
     };
-    let dest = Dest::File { quality, dir };
-    let file = match obtain(&args.source, dest, args.allow_large, deps, notify)? {
-        Obtained::Ready(file) => file,
-        Obtained::Pending(pace) => return Ok(pending_result(&pace)),
+    let obtained = if window.is_bare() {
+        let dest = Dest::File {
+            quality,
+            dir: dir.clone(),
+        };
+        obtain(&args.source, dest, args.allow_large, deps, notify)?
+    } else {
+        // What an earlier call saved of this URL is a whole recording.
+        let relay = deps.relay()?;
+        match deps.fetcher.probe_url(&args.source, &deps.config, relay)? {
+            Probed::Recording(_) => return Err(Fault::bad_input(FILE_IS_WHOLE)),
+            Probed::Live(info) => Obtained::Live(info),
+        }
     };
-    let (probe, _) = probe_media(&file.path, deps)?;
-    let warnings: Vec<String> = truncation(&file.path)
-        .into_iter()
-        .chain(file.warning)
-        .collect();
-    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+    match obtained {
+        Obtained::Ready(file) => {
+            let faults: Vec<_> = truncation(&file.path)
+                .into_iter()
+                .chain(file.warning)
+                .collect();
+            saved(&file.path, &faults, None, deps)
+        }
+        Obtained::Pending(pace) => Ok(pending_result(&pace)),
+        Obtained::Live(info) => view_live(args, Some((quality, dir)), info, deps, notify),
+    }
+}
+
+/// Hand over a file that belongs to the user, with the times of its `snapshot`
+/// if it is a part of a live stream.
+fn saved(
+    file: &Path,
+    faults: &[String],
+    snapshot: Option<&Snapshot>,
+    deps: &ServerDeps,
+) -> Result<CallToolResult, Fault> {
+    let (probe, _) = probe_media(file, deps)?;
+    let estimate = snapshot.and_then(Snapshot::estimate);
+    let estimate = estimate.map_or_else(String::new, |note| format!(" Note: {note}."));
     Ok(json_result(&VideoBody::Saved {
-        path: file.path.to_string_lossy().into_owned(),
+        path: file.to_string_lossy().into_owned(),
         guidance: format!(
-            "The video is saved ({}). The file belongs to the user: hand over the path.",
+            "The video is saved ({}). The file belongs to the user: hand over the path.{estimate}",
             size_label(probe.size_bytes)
         ),
         probe,
-        warning,
+        started_at: snapshot.map(Snapshot::started_at),
+        ended_at: snapshot.map(Snapshot::ended_at),
+        warning: (!faults.is_empty()).then(|| faults.join("; ")),
     }))
 }
 
@@ -178,13 +281,16 @@ fn view(
     let (probe, content) = probe_media(media, deps)?;
     let mut notices = origin(&probe);
     let run = match intent {
-        Intent::File(_) => {
+        Intent::File { .. } => {
             return Err(Fault::bad_input(format!(
                 "{source} is already a file; want: \"file\" saves the video of a URL"
             )));
         }
         Intent::Plan => {
             let mut plan = plan_response(source, &probe, &deps.config);
+            for note in notices.iter().rev() {
+                plan.guidance.insert_str(0, &format!("Note: {note}. "));
+            }
             if probe.subtitles.is_empty() {
                 offer_transcription(source, &mut plan, deps);
             }
@@ -568,22 +674,207 @@ mod tests {
         assert_grids(&call(&env, json!({"source": URL, "allow_large": true})));
     }
 
+    fn live_env() -> TestEnv {
+        env_with_fetcher(probe(30.0, vec![]), true, live_fetcher())
+    }
+
+    /// The snapshot path that an answer names.
+    fn snapshot_of(text: &str) -> String {
+        let (_, note) = text.split_once("live snapshot ").expect("a note");
+        note.split_once(": ")
+            .expect("the times follow")
+            .0
+            .to_string()
+    }
+
     #[test]
-    fn a_live_stream_is_refused_and_leaves_nothing() {
-        let fetcher = FakeFetcher {
-            info: None,
-            ..FakeFetcher::default()
-        };
-        let env = env_with_fetcher(probe(90.0, vec![]), false, fetcher);
-        for want in ["grids", "file"] {
-            let r = call(
-                &env,
-                json!({"source": URL, "want": want, "allow_large": true}),
-            );
-            assert_refused(&r, "live stream");
+    fn a_live_call_that_cannot_be_kept_is_refused_and_leaves_nothing() {
+        let mut env = live_env();
+        for (args, part) in [
+            (json!({"source": URL, "allow_large": true}), "allow_large"),
+            (json!({"source": URL, "from": 0}), "needs an until"),
+            (
+                json!({"source": URL, "from": 1, "until": 60}),
+                "from cannot be more than 0",
+            ),
+            (
+                json!({"source": URL, "until": -10}),
+                "negative until needs a from",
+            ),
+            (
+                json!({"source": URL, "from": 0, "until": -10}),
+                "must be after from",
+            ),
+            (
+                json!({"source": URL, "from": -1000, "until": 900}),
+                "at most 30:00",
+            ),
+            (json!({"source": URL, "from": "-5:00"}), "the last 40 s"),
+        ] {
+            assert_refused(&call(&env, args), part);
         }
+        config(&mut env).download.max_bytes = std::num::NonZeroU64::new(1 << 20).expect("nonzero");
+        let file = json!({"source": URL, "want": "file", "until": 60});
+        assert_refused(&call(&env, file), "480p (7 MiB)");
         assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 0);
         assert!(!env.deps.config.paths.cache.exists(), "no cache entry");
+    }
+
+    #[test]
+    fn each_call_on_a_live_url_captures_anew_and_the_path_does_not() {
+        let env = live_env();
+        let args = json!({"source": URL});
+        let first = call(&env, args.clone());
+        assert_grids(&first);
+        let path = snapshot_of(&text_of(&first));
+        let times = format!("{path}: 2026-12-26T11:59:30Z to 2026-12-26T12:00:00Z");
+        assert!(text_of(&first).contains(&times));
+        assert_ne!(path, snapshot_of(&text_of(&call(&env, args))));
+        assert_eq!(*env.whisper.calls.lock().expect("calls"), 0);
+
+        let again = call(&env, json!({"source": path, "from": 5, "until": -3}));
+        assert_grids(&again);
+        let text = text_of(&again);
+        assert!(text.contains(&times) && !text.contains(URL), "{text}");
+        let calls = env.core.calls.lock().expect("calls").clone();
+        let run = calls.last().expect("core ran");
+        assert!(run.contains(&"5-27".to_string()), "{run:?}");
+        assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 2);
+        assert_refused(
+            &call(&env, json!({"source": path, "want": "file"})),
+            "already a file",
+        );
+        evict_downloads(&env);
+        assert_refused(&call(&env, json!({"source": path})), "evicted");
+    }
+
+    #[test]
+    fn a_failed_view_still_names_the_snapshot_and_its_times() {
+        let env = live_env();
+        let body = body_of(&call(&env, json!({"source": URL, "want": "audio"})));
+        assert_eq!(body["status"], "failed", "{body}");
+        let error = body["error"].as_str().expect("error text");
+        assert!(error.contains("no audio track"), "{error}");
+        let path = snapshot_of(error);
+        let times = format!("{path}: 2026-12-26T11:59:30Z to 2026-12-26T12:00:00Z");
+        assert!(error.contains(&times), "{error}");
+        assert_grids(&call(&env, json!({"source": path})));
+    }
+
+    #[test]
+    fn a_live_transcript_knows_the_title_and_names_the_snapshot() {
+        let env = live_env();
+        let body = body_of(&call(&env, json!({"source": URL, "want": "transcript"})));
+        assert_eq!(body["transcript"], "00:00 hi", "{body}");
+        let path = snapshot_of(body["guidance"].as_str().expect("guidance"));
+        assert_eq!(body["recommended_calls"][0]["call"]["source"], json!(path));
+        let prompts = env.whisper.prompts.lock().expect("prompts");
+        assert_eq!(*prompts, ["Harbour: cam/1."]);
+    }
+
+    #[test]
+    fn a_plan_of_a_live_url_captures_nothing() {
+        let env = live_env();
+        let body = body_of(&call(&env, json!({"source": URL, "want": "plan"})));
+        let guidance = body["guidance"].as_str().expect("guidance");
+        assert!(guidance.contains("the last 40 s"), "{guidance}");
+        let calls = &body["recommended_calls"];
+        assert_eq!(calls[0]["call"], json!({"source": URL}));
+        for (index, quality) in [(1, "1080p"), (2, "480p")] {
+            assert_eq!(
+                calls[index]["call"],
+                json!({"source": URL, "want": "file", "quality": quality})
+            );
+        }
+        assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 0);
+    }
+
+    #[test]
+    fn a_window_saves_a_part_of_a_live_stream_and_none_of_a_recording() {
+        let window = json!({"source": URL, "want": "file", "from": -20, "until": 10});
+        let recording = env(probe(30.0, vec![]), false);
+        let whole = body_of(&call(&recording, json!({"source": URL, "want": "file"})));
+        assert_eq!(whole["status"], "saved");
+        assert_refused(&call(&recording, window.clone()), "saves the whole video");
+
+        let env = live_env();
+        let body = body_of(&call(&env, window));
+        assert_eq!(body["status"], "saved", "{body}");
+        assert_eq!(body["started_at"], "2026-12-26T11:59:40Z");
+        assert_eq!(body["ended_at"], "2026-12-26T12:00:10Z");
+        let keep = &env.deps.config.paths.keep;
+        assert_eq!(
+            body["path"],
+            json!(keep.join("Harbour cam1 20261226T115940Z.mp4"))
+        );
+    }
+
+    #[test]
+    fn a_pending_capture_is_had_by_the_call_that_it_names() {
+        let (env, release) = gated_env_of(live_fetcher());
+        let pending = |args| {
+            let body = body_of(&call(&env, args));
+            assert_eq!(body["status"], "pending", "{body}");
+            let message = body["message"].as_str().expect("message");
+            assert!(message.contains("URL starts another capture"), "{message}");
+            let next = &body["call"];
+            assert_ne!(next["source"], URL);
+            if next["want"] == "file" {
+                assert!(
+                    message.contains("4 of 20 s") && message.contains("saved"),
+                    "{message}"
+                );
+                assert_eq!(*next, json!({"source": next["source"], "want": "file"}));
+            }
+            next.clone()
+        };
+        let grids = pending(json!({
+            "source": URL, "from": -40, "until": -20,
+            "want": "grids", "look": "detailed", "strategy": "uniform"
+        }));
+        assert_eq!(
+            grids,
+            json!({
+                "source": grids["source"], "want": "grids", "look": "detailed", "strategy": "uniform"
+            })
+        );
+        let raw = pending(json!({"source": URL, "raw": "extract --range 10-20"}));
+        assert_eq!(raw["raw"], "extract --range 10-20");
+        assert_ne!(raw["source"], grids["source"]);
+        // Same title and UTC second: the first name is already claimed.
+        let file = json!({"source": URL, "want": "file", "quality": "480p", "from": -20});
+        let first = pending(file.clone());
+        let second = pending(file);
+        assert_ne!(first["source"], second["source"]);
+
+        for _ in 0..4 {
+            release.send(()).expect("release");
+        }
+        for next in [grids, raw] {
+            let done = settle(&env, &next);
+            assert_grids(&done);
+            assert_eq!(snapshot_of(&text_of(&done)), next["source"]);
+        }
+        for next in [first, second] {
+            let body = body_of(&settle(&env, &next));
+            assert_eq!(body["status"], "saved");
+            assert_eq!(body["path"], next["source"]);
+            assert_eq!(body_of(&call(&env, next)), body);
+        }
+        assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 4);
+    }
+
+    #[test]
+    fn a_failed_capture_tells_its_reason_once_and_then_that_it_is_gone() {
+        let (env, release) = gated_env_of(live_fetcher());
+        let pending = body_of(&call(&env, json!({"source": URL})));
+        let waiting = body_of(&call(&env, pending["call"].clone()));
+        assert_eq!(waiting["status"], "pending");
+        assert_eq!(waiting["call"], pending["call"]);
+        drop(release);
+        let failed = body_of(&settle(&env, &pending["call"]));
+        assert_eq!(failed["kind"], "transient", "{failed}");
+        assert_refused(&call(&env, pending["call"].clone()), "did not finish");
     }
 
     #[test]
@@ -729,10 +1020,14 @@ mod tests {
 
     /// Downloads wait for the sender, and calls wait one second for them.
     fn gated_env() -> (TestEnv, Sender<()>) {
+        gated_env_of(FakeFetcher::default())
+    }
+
+    fn gated_env_of(fetcher: FakeFetcher) -> (TestEnv, Sender<()>) {
         let (release, gate): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
         let fetcher = FakeFetcher {
             gate: Some(Mutex::new(gate)),
-            ..FakeFetcher::default()
+            ..fetcher
         };
         let mut env = env_with_fetcher(probe(3600.0, vec![]), true, fetcher);
         config(&mut env).download.sync_wait_seconds =

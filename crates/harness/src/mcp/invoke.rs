@@ -200,6 +200,7 @@ fn transcript_swept() -> Fault {
 
 #[cfg(test)]
 mod tests {
+    use crate::fetch::Probed;
     use crate::mcp::testutil::{
         FakeFetcher, TestEnv, body_of, call, config, env, env_with_fetcher, evict_downloads,
         media_file, probe, text_of,
@@ -338,7 +339,9 @@ mod tests {
 
     fn titled_env() -> TestEnv {
         let mut fetcher = FakeFetcher::default();
-        let info = fetcher.info.as_mut().expect("not live");
+        let Probed::Recording(info) = &mut fetcher.probed else {
+            panic!("not live");
+        };
         info.title = Some("Rust Ownership Explained".to_string());
         env_with_fetcher(probe(3600.0, vec![]), true, fetcher)
     }

@@ -11,12 +11,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::cache::Cache;
+use crate::cache::source::SourceId;
 use crate::config::Config;
 use crate::core_run::{CoreRunner, SelfSpawn};
 use crate::fault::Fault;
-use crate::fetch::{self, Attempt, CancelSignal, DownloadIo, DownloadPlan, ProgressFn, SourceInfo};
+use crate::fetch::live::{Captured, Edge, LiveRecipe, Part};
+use crate::fetch::{self, Attempt, CancelSignal, DownloadIo, DownloadPlan, Probed, ProgressFn};
 use crate::gate::KeyedGate;
 use crate::identity::ContentId;
+use crate::mcp::live::Snapshot;
 use crate::mcp::tracker::{DownloadKey, Tracker};
 use crate::probe::probe_local_file;
 use crate::relay::PolicyRelay;
@@ -32,9 +35,22 @@ pub trait FileProber: Send + Sync {
 ///
 /// Contract: implementations that reach a real network own the egress
 /// policy — the production impl vets every URL through [`crate::netguard`]
-/// before any request and again before executing a download.
+/// before any request and again before executing a download; a capture vets
+/// every address that a playlist names.
 pub trait UrlFetcher: Send + Sync {
-    fn probe_url(&self, url: &str, cfg: &Config, relay: &PolicyRelay) -> Result<SourceInfo, Fault>;
+    fn probe_url(&self, url: &str, cfg: &Config, relay: &PolicyRelay) -> Result<Probed, Fault>;
+    /// Read the playlists of a live rendition for the first time.
+    fn open_live(&self, recipe: &LiveRecipe, cfg: &Config) -> Result<Edge, Fault>;
+    /// Capture a part of a live stream into `dest`, by way of `staging`.
+    fn capture(
+        &self,
+        part: Part,
+        staging: &Path,
+        dest: &Path,
+        cfg: &Config,
+        cancel: &CancelSignal,
+        progress: ProgressFn<'_>,
+    ) -> Result<Captured, Fault>;
     fn download(
         &self,
         plan: &DownloadPlan,
@@ -73,11 +89,27 @@ impl FileProber for RealProber {
 struct RealFetcher;
 
 impl UrlFetcher for RealFetcher {
-    fn probe_url(&self, url: &str, cfg: &Config, relay: &PolicyRelay) -> Result<SourceInfo, Fault> {
+    fn probe_url(&self, url: &str, cfg: &Config, relay: &PolicyRelay) -> Result<Probed, Fault> {
         // The rejection carries its own fault class: a bad or forbidden URL
         // is the caller's, a resolution failure may be the network's.
         let vetted = crate::netguard::vet(url, cfg)?;
         fetch::probe_url(&vetted, cfg, relay)
+    }
+
+    fn open_live(&self, recipe: &LiveRecipe, cfg: &Config) -> Result<Edge, Fault> {
+        fetch::live::open(recipe, cfg)
+    }
+
+    fn capture(
+        &self,
+        part: Part,
+        staging: &Path,
+        dest: &Path,
+        cfg: &Config,
+        cancel: &CancelSignal,
+        progress: ProgressFn<'_>,
+    ) -> Result<Captured, Fault> {
+        fetch::live::capture(part, staging, dest, cfg, cancel, progress)
     }
 
     fn download(
@@ -124,6 +156,10 @@ pub struct ServerDeps {
     /// repeated call answers with the same file. The content identity tells
     /// it from another file that took its name later.
     pub saved: Mutex<HashMap<DownloadKey, (PathBuf, ContentId)>>,
+    /// Finished captures of live streams by the path of the snapshot, so that
+    /// every call on the path tells its UTC times. A job writes its entry
+    /// before it settles.
+    pub snapshots: Mutex<HashMap<SourceId, Snapshot>>,
     /// Single-flight admission for transcription, keyed by content ×
     /// transcript recipe: the cache check and the whisper run share one
     /// critical section, so concurrent requests for the same transcript
@@ -196,6 +232,7 @@ impl ServerDeps {
             cache,
             downloads: Tracker::default(),
             saved: Mutex::default(),
+            snapshots: Mutex::default(),
             transcriptions: KeyedGate::default(),
             transcribe_wait: TRANSCRIBE_WAIT,
             prober: Box::new(RealProber),

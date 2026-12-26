@@ -15,8 +15,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::{
-    Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SizeLimit, SourceInfo, check_opens,
-    move_to_free_name,
+    Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SizeLimit, StagingDir, check_opens,
+    move_to_free_name, sync,
 };
 use crate::cache::subtitle_note_name;
 use crate::config::Config;
@@ -207,6 +207,15 @@ fn is_auth_failure(stderr: &str) -> bool {
     .any(|m| lower.contains(m))
 }
 
+/// Whether yt-dlp refused a stream because it is only announced. YouTube has
+/// no formats then, which ends the probe before it writes a document.
+fn is_announcement(stderr: &str) -> bool {
+    let lower = error_lines(stderr).to_lowercase();
+    ["live event will begin", "premieres in"]
+        .iter()
+        .any(|m| lower.contains(m))
+}
+
 /// The actionable way out of an auth failure, appended to its fault.
 const AUTH_HINT: &str = "this source requires a login — export cookies from a logged-in browser \
      session and run `agent-video cookie import <file>`, or set cookies.from_browser in \
@@ -254,13 +263,8 @@ fn set_proxy_env(cmd: &mut Command, relay: &PolicyRelay) {
     }
 }
 
-/// Probe a site page: `yt-dlp -J` reduced through [`site_info`]. `None` = a
-/// live stream.
-pub fn probe(
-    url: &VettedUrl,
-    cfg: &Config,
-    relay: &PolicyRelay,
-) -> Result<Option<SourceInfo>, Fault> {
+/// Probe a site page: the `yt-dlp -J` document, for [`site_info`] to reduce.
+pub fn probe(url: &VettedUrl, cfg: &Config, relay: &PolicyRelay) -> Result<YtdlpJson, Fault> {
     let cookies = acquire_cookies(cfg)?;
     let mut cmd = Command::new("yt-dlp");
     let max_height = cfg.download.analysis_max_height.get();
@@ -294,6 +298,12 @@ pub fn probe(
                 stderr_tail(&stderr)
             )));
         }
+        if is_announcement(&stderr) {
+            return Err(Fault::bad_input(format!(
+                "this live stream has not started. Nothing was captured. {}",
+                stderr_tail(&stderr)
+            )));
+        }
         return Err(Fault::transient(format!(
             "yt-dlp could not read {url} (exit {}): {}",
             status.code().unwrap_or(1),
@@ -306,8 +316,7 @@ pub fn probe(
              metadata is implausibly large; this source cannot be probed"
         )));
     }
-    let doc = parse_probe_doc(&out.stdout.bytes)?;
-    Ok(site_info(&doc, max_height))
+    parse_probe_doc(&out.stdout.bytes)
 }
 
 /// Parse the `-J` document. A parse failure keeps the serde error — the
@@ -577,37 +586,6 @@ fn parse_progress(line: &str) -> Option<Progress<'_>> {
     })
 }
 
-/// A per-writer staging directory in the cache: two jobs on
-/// the same URL would otherwise share yt-dlp's output template and interleave
-/// writes into one `.part`, and a stopped job would leave its pieces. Named
-/// by the cache's staging grammar ([`crate::cache::naming::staging_dir_name`]).
-/// Removed on drop; a crash leaves it for
-/// [`crate::cache::Cache::evict`]'s stale-staging sweep.
-struct StagingDir {
-    path: PathBuf,
-}
-
-impl StagingDir {
-    fn create(parent: &Path, key: &str) -> std::io::Result<Self> {
-        let path = parent.join(crate::cache::naming::staging_dir_name(key));
-        std::fs::create_dir_all(&path)?;
-        Ok(StagingDir { path })
-    }
-}
-
-/// Sync a staged file before its rename: yt-dlp does not, and a crash could
-/// publish a name whose bytes are still in the page cache. Best-effort: a
-/// refused fsync is not worth failing a finished download over.
-fn sync(path: &Path) {
-    let _ = std::fs::File::open(path).and_then(|file| file.sync_all());
-}
-
-impl Drop for StagingDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 /// yt-dlp can fail after `after_move:filepath` confirms the media landed.
 /// Keep the file and report such errors as warnings.
 fn settle_exit(
@@ -737,7 +715,6 @@ impl<'a> Landing<'a> {
             DownloadIo::File { staging, .. } => StagingDir::create(staging, "file"),
         }
         .map(|staging| Landing { staging, io })
-        .map_err(|e| Fault::environment(format!("cannot create a staging directory: {e}")))
     }
 
     /// yt-dlp `-o` output template for the media file.

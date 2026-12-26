@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use super::schema::TimeValue;
-use super::time::{ArgError, resolve_window};
+use super::time::{ArgError, check_window};
 use agent_video_core::config::{DEFAULT_CHUNK_SECONDS, Profile, default_chunk_seconds};
 use agent_video_core::pipeline::parse_range;
 
@@ -274,7 +274,7 @@ pub fn parse_raw(raw: &str) -> Result<RawInvocation, ArgError> {
     }
     let from = seconds(&flags.0, "--from")?.map(TimeValue::Number);
     let until = seconds(&flags.0, "--until")?.map(TimeValue::Number);
-    resolve_window(from.as_ref(), until.as_ref(), f64::INFINITY)?;
+    check_window(from.as_ref(), until.as_ref())?;
 
     Ok(RawInvocation {
         subcommand,

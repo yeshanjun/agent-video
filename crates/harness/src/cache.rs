@@ -222,6 +222,16 @@ impl Cache {
         Some(p)
     }
 
+    /// Refresh the LRU clock of a file that a call names by its path. Returns
+    /// whether the path is one of this directory, present or not.
+    pub fn touch_download(&self, path: &Path) -> bool {
+        let ours = std::path::absolute(path).is_ok_and(|p| p.parent() == Some(&self.downloads_dir));
+        if ours {
+            touch(path);
+        }
+        ours
+    }
+
     /// Why listing or fetching subtitles failed for this download.
     pub fn subtitle_fault(&self, key: &RipKey) -> Option<String> {
         fs::read_to_string(self.downloads_dir.join(subtitle_note_name(key))).ok()

@@ -98,8 +98,9 @@ Protocol — the response always tells you what to do next:
 
 1. The first call can ask for the view itself: \`want\`, \`from\`, \`until\` and
    \`look\` apply to a URL too, which is downloaded on the way.
-2. \`"status": "pending"\` — the download is still running; repeat the same
-   call, and it answers with its view.
+2. \`"status": "pending"\` — the download or the live capture is still running.
+   Make the call in \`call\` if there is one, else repeat the same call; it
+   answers with its view.
 3. \`"status": "plan"\` — the answer to \`want: "plan"\`; copy one argument
    object of \`recommended_calls\` verbatim into the next call.
 4. \`"status": "saved"\` — the answer to \`want: "file"\`; hand \`path\` over to
@@ -126,8 +127,13 @@ Refining parameters:
 
 ## URLs
 
-On the MCP path, pass the URL as \`source\`; the server downloads it. On the
-CLI path, fetch the file yourself first (e.g. yt-dlp) and pass the local path.
+On the MCP path, pass the URL as \`source\`; the server downloads it. A live URL
+captures a part of the stream instead, and a new one on every call. The answer
+names the snapshot path and its UTC times; pass that path as \`source\` to look at
+the same part again.
+
+On the CLI path, fetch the file yourself first (e.g. yt-dlp) and pass the local
+path.
 `
 
 // ── Codex plugin ──
