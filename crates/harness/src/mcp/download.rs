@@ -229,17 +229,19 @@ fn perform_download(
     }
     let relay = deps.relay()?;
     let rip = rip_key(&plan.url, &deps.config);
+    let staging = deps
+        .cache
+        .ensure_downloads_dir()
+        .map_err(|e| Fault::environment(format!("cannot create the downloads directory: {e}")))?;
     let io = match &key.dest {
         Dest::Cache => DownloadIo::Cache {
-            dir: deps.cache.ensure_downloads_dir().map_err(|e| {
-                Fault::environment(format!("cannot create the downloads directory: {e}"))
-            })?,
+            dir: staging,
             key: &rip,
         },
         Dest::File { dir, .. } => {
             std::fs::create_dir_all(dir)
                 .map_err(|e| Fault::environment(format!("cannot create {}: {e}", dir.display())))?;
-            DownloadIo::File { dir }
+            DownloadIo::File { staging, dir }
         }
     };
     let mut fetch = |progress: ProgressFn<'_>| {

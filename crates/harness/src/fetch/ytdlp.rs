@@ -622,11 +622,11 @@ pub fn parse_progress(line: &str) -> Option<(u64, Option<u64>)> {
     Some((downloaded, total.or(estimate)))
 }
 
-/// A per-writer staging directory inside the target directory: two jobs on
+/// A per-writer staging directory in the cache: two jobs on
 /// the same URL would otherwise share yt-dlp's output template and interleave
 /// writes into one `.part`, and a stopped job would leave its pieces. Named
 /// by the cache's staging grammar ([`crate::cache::naming::staging_dir_name`]).
-/// Removed on drop; a crash in the cache leaves it for
+/// Removed on drop; a crash leaves it for
 /// [`crate::cache::Cache::evict`]'s stale-staging sweep.
 struct StagingDir {
     path: PathBuf,
@@ -642,7 +642,6 @@ impl StagingDir {
     /// Move every staged file up into the cache at `dest_dir`; the media named
     /// by `filepath` (yt-dlp's report, inside staging) maps to its final path.
     /// Last writer wins: equal keys mean equal recipes.
-    ///
     fn adopt_into(&self, dest_dir: &Path, filepath: &Path) -> std::io::Result<PathBuf> {
         for entry in std::fs::read_dir(&self.path)? {
             let entry = entry?;
@@ -797,7 +796,7 @@ impl<'a> Landing<'a> {
     fn prepare(io: DownloadIo<'a>) -> Result<Self, Fault> {
         match io {
             DownloadIo::Cache { dir, key } => StagingDir::create(dir, &key.to_string()),
-            DownloadIo::File { dir } => StagingDir::create(dir, "file"),
+            DownloadIo::File { staging, .. } => StagingDir::create(staging, "file"),
         }
         .map(|staging| Landing { staging, io })
         .map_err(|e| Fault::environment(format!("cannot create a staging directory: {e}")))
@@ -835,7 +834,7 @@ impl<'a> Landing<'a> {
         cfg: &Config,
     ) -> Result<Downloaded, Fault> {
         match self.io {
-            DownloadIo::File { dir } => {
+            DownloadIo::File { dir, .. } => {
                 sync(&filepath);
                 let name = filepath.file_name().unwrap_or("video".as_ref());
                 let path = move_to_free_name(&filepath, &dir.join(name))?;
@@ -1207,7 +1206,11 @@ mod tests {
         let cookies = acquire_cookies(&cfg).expect("anonymous cookies stage cleanly");
         let url = crate::netguard::vet("https://example.com/watch", &cfg).expect("well-formed");
         let dir = temp_dir("file-args");
-        let landing = Landing::prepare(DownloadIo::File { dir: &dir }).expect("staging dir");
+        let landing = Landing::prepare(DownloadIo::File {
+            staging: &dir,
+            dir: &dir,
+        })
+        .expect("staging dir");
         let recipe = YtdlpRecipe {
             format: "best".to_string(),
         };
@@ -1533,7 +1536,11 @@ mod tests {
     fn a_file_leaves_staging_only_when_it_is_published() {
         let cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
         let dir = temp_dir("file-landing");
-        let landing = Landing::prepare(DownloadIo::File { dir: &dir }).expect("staging dir");
+        let landing = Landing::prepare(DownloadIo::File {
+            staging: &dir,
+            dir: &dir,
+        })
+        .expect("staging dir");
         let staged = landing.staging.path.join("My Video [id].mp4");
         std::fs::write(&staged, b"new").expect("write media");
         std::fs::write(dir.join("My Video [id].mp4"), b"old").expect("a file of the user");
@@ -1551,7 +1558,11 @@ mod tests {
     #[test]
     fn the_size_limit_counts_both_streams_and_leaves_nothing() {
         let dir = temp_dir("limit");
-        let landing = Landing::prepare(DownloadIo::File { dir: &dir }).expect("staging dir");
+        let landing = Landing::prepare(DownloadIo::File {
+            staging: &dir,
+            dir: &dir,
+        })
+        .expect("staging dir");
         let limit = SizeLimit {
             max_bytes: 1000,
             smaller: String::new(),

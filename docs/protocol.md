@@ -87,7 +87,7 @@ and starts a job. Two calls that wait on one job both get their view.
   passes the limit.
 - **Live streams** are not supported: the probe refuses them as `bad_input`, with
   or without `allow_large`.
-- **Files for the user** land in `paths.keep`. A download is staged there and
+- **Files for the user** land in `paths.keep`. A download is staged in the cache and
   renamed when it is complete; an existing file is never overwritten. The same
   call repeated answers with the same file while it exists, for as long as the
   server runs.

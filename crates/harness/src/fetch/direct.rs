@@ -253,7 +253,7 @@ pub fn direct_info(url: &str, probe: &ProbeSummary) -> SourceInfo {
     }
 }
 
-/// Execute a direct download: stream to a staging file beside the target and
+/// Execute a direct download: stream to a staging file in the cache and
 /// publish it only when every byte arrived. The staging file outlives no
 /// failure, no short body and no refusal. A truncated file must never reach
 /// the cache under the name of a complete one.
@@ -283,9 +283,12 @@ pub fn download(
     let total = res.body().content_length().filter(|&len| len > 0);
     let dest = match io {
         DownloadIo::Cache { dir, key } => dir.join(format!("{key}.{}", recipe.ext)),
-        DownloadIo::File { dir } => dir.join(&recipe.filename),
+        DownloadIo::File { dir, .. } => dir.join(&recipe.filename),
     };
-    let part = crate::cache::naming::part_path(&dest);
+    let part = crate::cache::naming::part_path(&match io {
+        DownloadIo::Cache { .. } => dest.clone(),
+        DownloadIo::File { staging, .. } => staging.join("file"),
+    });
     let mut body = res.body_mut().as_reader();
     let result =
         stream_to_part(&mut body, &part, total, limit, cancel, progress).and_then(|streamed| {
@@ -322,9 +325,7 @@ pub fn download(
                 }
             }
         });
-    if !matches!(result, Ok(Attempt::Complete(_))) {
-        let _ = std::fs::remove_file(&part);
-    }
+    let _ = std::fs::remove_file(&part);
     result
 }
 
@@ -743,7 +744,7 @@ mod tests {
             max_bytes,
             smaller: String::new(),
         });
-        let io = DownloadIo::File { dir };
+        let io = DownloadIo::File { staging: dir, dir };
         download(&url, &recipe, io, limit.as_ref(), &cfg, cancel, progress)
     }
 

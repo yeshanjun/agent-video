@@ -217,7 +217,7 @@ impl UrlFetcher for FakeFetcher {
         }
         let dest = match io {
             DownloadIo::Cache { dir, key } => dir.join(format!("{key}.mp4")),
-            DownloadIo::File { dir } => dir.join("v.mp4"),
+            DownloadIo::File { dir, .. } => dir.join("v.mp4"),
         };
         let short = {
             let mut left = self.short_attempts.lock().expect("short_attempts");

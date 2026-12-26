@@ -381,11 +381,12 @@ fn combine_kinds(ytdlp: FaultKind, direct: FaultKind) -> FaultKind {
 }
 
 /// Filesystem surface handed to a download: cache entries are keyed, files
-/// for the user are named after the video.
+/// for the user are named after the video. Both are staged in the cache, whose
+/// sweep removes what a killed process leaves.
 #[derive(Debug, Clone, Copy)]
 pub enum DownloadIo<'a> {
     Cache { dir: &'a Path, key: &'a RipKey },
-    File { dir: &'a Path },
+    File { staging: &'a Path, dir: &'a Path },
 }
 
 /// Execute a download plan; dispatches on the recipe's source. Returns the
@@ -447,7 +448,8 @@ fn judge_coverage(
 /// (`name.ext`, `name (1).ext`, …): a file of the user is never overwritten.
 ///
 /// The name is claimed with `create_new`, so two downloads cannot both take
-/// it; the rename then replaces the empty claim.
+/// it; the move then replaces the empty claim. A target on
+/// another filesystem gets a copy, and the caller removes `from`.
 pub(crate) fn move_to_free_name(from: &Path, dest: &Path) -> Result<PathBuf, Fault> {
     let refused = |verb: &str, path: &Path, e: std::io::Error| {
         Fault::environment(format!("cannot {verb} {}: {e}", path.display()))
@@ -465,7 +467,11 @@ pub(crate) fn move_to_free_name(from: &Path, dest: &Path) -> Result<PathBuf, Fau
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(refused("create", &candidate, e)),
         }
-        return match std::fs::rename(from, &candidate) {
+        let copy = |_| {
+            std::fs::copy(from, &candidate)?;
+            std::fs::File::open(&candidate)?.sync_all()
+        };
+        return match std::fs::rename(from, &candidate).or_else(copy) {
             Ok(()) => Ok(candidate),
             Err(e) => {
                 let _ = std::fs::remove_file(&candidate);
