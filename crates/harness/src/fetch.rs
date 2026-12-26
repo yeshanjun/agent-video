@@ -18,6 +18,8 @@ pub mod ytdlp;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+use agent_video_core::media::Stop;
+
 use super::cache::source::SourceId;
 use super::config::{Config, CookiesCfg, DownloadCfg, NetworkCfg};
 use super::fault::{Fault, FaultKind};
@@ -264,7 +266,7 @@ pub type ProgressFn<'a> = &'a mut (dyn FnMut(u64, Option<u64>) + Send);
 /// it between reads and inside its stall guard; yt-dlp does not need it — its
 /// watchdog kills the child on its own stall bound.
 #[derive(Debug, Clone, Default)]
-pub struct CancelSignal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct CancelSignal(Stop);
 
 impl CancelSignal {
     pub fn new() -> Self {
@@ -273,12 +275,12 @@ impl CancelSignal {
 
     /// Trip the signal; every clone observes it. Irreversible.
     pub fn cancel(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.0.trip();
     }
 
     /// Whether the job this signal belongs to was given up.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.0.is_tripped()
     }
 }
 

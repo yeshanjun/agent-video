@@ -238,6 +238,7 @@ impl UrlFetcher for FakeFetcher {
         Ok(live::Captured {
             path: move_to_free_name(&staged, dest)?,
             spliced: agent_video_core::media::splice::Spliced {
+                lead: 0.0,
                 duration,
                 picture: spans.clone(),
                 sound: Some(spans),

@@ -142,9 +142,11 @@ on the URL captures anew. A call with the path always reads the same snapshot.
   each view, or in `started_at` and `ended_at` of `saved`. A capture takes whole
   segments, so it can be some seconds longer than the window. In the snapshot
   `from` and `until` count from its start. Every call on the path tells the times
-  again while the server runs.
+  again while the server runs. A view that fails after the capture, such as
+  `want: "audio"` on a stream without sound, names the path and the times too.
 - **Holes.** 00:00 of the file is its UTC start, and a time in the file added to
-  it is the UTC time. A part that is missing stays a hole, so nothing behind it
+  it is the UTC time. The file starts with its first picture; sound before it is
+  left out. A part that is missing stays a hole, so nothing behind it
   moves; the answer names each one of more than a second. A stream without a
   date-time, or with one more than a minute ahead of the local clock or an hour
   behind it, gets its times from the local clock, and the answer says "about".

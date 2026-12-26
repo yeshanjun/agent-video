@@ -109,6 +109,13 @@ fn local(
         return Ok(pending_capture(&pace, args));
     }
     let snapshot = live::known(source, deps);
+    // A failed view does not lose the capture: the past cannot be captured again.
+    let keep = |mut fault: Fault| {
+        for note in snapshot.iter().flat_map(Snapshot::notices) {
+            fault.message += &format!(". Note: {note}");
+        }
+        fault
+    };
     let media = snapshot
         .as_ref()
         .map_or(Path::new(source), |snapshot| &snapshot.path);
@@ -118,7 +125,7 @@ fn local(
         if !window.is_bare() {
             return Err(Fault::bad_input(FILE_IS_WHOLE));
         }
-        return saved(media, &snapshot.faults, Some(snapshot), deps);
+        return saved(media, &snapshot.faults, Some(snapshot), deps).map_err(keep);
     }
     let cached = deps.cache.touch_download(media);
     let origin = |_: &ProbeSummary| snapshot.as_ref().map_or_else(Vec::new, Snapshot::notices);
@@ -127,7 +134,7 @@ fn local(
             "{source} is gone: this snapshot was evicted from the cache, or its capture did not \
              finish. Call with the URL of the stream to capture a new part."
         ))),
-        answer => answer,
+        answer => answer.map_err(keep),
     }
 }
 
@@ -739,6 +746,19 @@ mod tests {
         );
         evict_downloads(&env);
         assert_refused(&call(&env, json!({"source": path})), "evicted");
+    }
+
+    #[test]
+    fn a_failed_view_still_names_the_snapshot_and_its_times() {
+        let env = live_env();
+        let body = body_of(&call(&env, json!({"source": URL, "want": "audio"})));
+        assert_eq!(body["status"], "failed", "{body}");
+        let error = body["error"].as_str().expect("error text");
+        assert!(error.contains("no audio track"), "{error}");
+        let path = snapshot_of(error);
+        let times = format!("{path}: 2026-12-26T11:59:30Z to 2026-12-26T12:00:00Z");
+        assert!(error.contains(&times), "{error}");
+        assert_grids(&call(&env, json!({"source": path})));
     }
 
     #[test]

@@ -189,6 +189,32 @@ fn keeps_separate_sound_in_step_by_timestamps() {
 }
 
 #[test]
+fn leaves_out_sound_before_the_first_picture() {
+    let picture = require_fixture!(live_piece("picture.ts", 5_000.0, "640x360", &["-an"]));
+    // Start at the tone and repeat the first four seconds (4 * 48000 samples).
+    let audio = [
+        "-vn",
+        "-af",
+        "atrim=2:10,asetpts=PTS-STARTPTS,aloop=1:192000",
+    ];
+    let sound = require_fixture!(live_piece("sound.ts", 4_998.0, "64x64", &audio));
+    let tracks = [(&picture, 2.0), (&sound, 0.0)].map(|(fx, at)| Track {
+        pieces: vec![piece(&fx.media, at)],
+    });
+    let (_dir, out, result) = spliced("splice-early-sound", &tracks);
+    let result = result.expect("splices");
+
+    assert_eq!(result.lead, 2.0);
+    assert_spans(&result.picture, &[(0.0, 12.0)]);
+    assert_spans(&result.sound.expect("has sound"), &[(0.0, 10.0)]);
+    assert_times("picture", &flashes(&out).0, &[2.0]);
+    assert_times("sound", &tones(&out), &[2.0]);
+    let duration = agent_video_core::probe::probe_duration(&Source::Local(out), &Stop::new())
+        .expect("container duration");
+    assert_times("duration", &[f64::from(duration)], &[result.duration]);
+}
+
+#[test]
 fn falls_back_to_the_playlist_when_the_clocks_are_not_shared() {
     let picture = require_fixture!(live_piece("picture.ts", 5_000.0, "640x360", &["-an"]));
     let sound = require_fixture!(live_piece("sound.aac", 0.0, "64x64", &["-vn"]));
@@ -283,13 +309,50 @@ fn drops_packets_on_another_clock() {
     };
     let (_dir, out, result) = spliced("splice-corrupt-out", &[track]);
 
-    assert_spans(&result.expect("splices").picture, &[(0.2, 12.2)]);
+    assert_spans(&result.expect("splices").picture, &[(0.0, 12.0)]);
     // Readers count from the first picture.
     assert_times("picture", &flashes(&out).0, &[2.0]);
 }
 
 #[test]
-fn fails_only_without_a_picture_or_an_output() {
+fn refuses_parameter_sets_that_make_the_output_too_large() {
+    let fx = require_fixture!(live_piece("picture.mp4", 0.0, "64x64", &["-an", "-g", "1"]));
+    let mut bytes = std::fs::read(&fx.media).expect("fixture");
+    // Pad the one picture parameter set by 60 KiB. It goes into all 300 keyframes.
+    const PAD: u16 = 60 * 1024;
+    let mut at = 0;
+    for name in [
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1", b"avcC",
+    ] {
+        at += bytes[at..].windows(4).position(|w| w == name).expect("box");
+        let size = &mut bytes[at - 4..at];
+        let old = u32::from_be_bytes(size.try_into().expect("size"));
+        size.copy_from_slice(&(old + u32::from(PAD)).to_be_bytes());
+    }
+    let length = |i| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+    let sps = at + 10;
+    let pps = sps + 2 + usize::from(length(sps)) + 1;
+    let len = length(pps);
+    let end = pps + 2 + usize::from(len);
+    bytes[pps..pps + 2].copy_from_slice(&(len + PAD).to_be_bytes());
+    bytes.splice(end..end, std::iter::repeat_n(0xff, usize::from(PAD)));
+
+    let dir = support::fresh_output_dir("splice-padded");
+    std::fs::create_dir_all(&*dir).expect("scratch dir");
+    let file = dir.join("piece.mp4");
+    std::fs::write(&file, bytes).expect("padded fixture");
+    let track = Track {
+        pieces: vec![piece(&file, 0.0)],
+    };
+    let out = dir.join("out.mp4");
+    let err = splice(&[track], &out, &Stop::new()).expect_err("growth limit");
+    assert_eq!(err.code, ErrorCode::InputCorrupt);
+    assert!(err.reason.contains("grow"), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn fails_without_a_picture_or_an_output() {
     let fx = require_fixture!(live_piece("muxed.ts", 20.0, "640x360", &[]));
     let sound = require_fixture!(live_piece("sound.aac", 0.0, "64x64", &["-vn"]));
     let track = |file: &Path| {

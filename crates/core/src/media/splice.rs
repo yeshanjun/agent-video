@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Joins the staged pieces of a stream into one mp4, by copying packets.
 //!
-//! Second 0 of the file is the start of the snapshot. Each piece goes where the
-//! playlist puts it, so a part that is missing stays a hole in the timestamps.
+//! Second 0 of the file is its first picture, as for every reader of a file. Each
+//! piece goes where the playlist puts it, so a part that is missing stays a hole in
+//! the timestamps.
 //! Picture and sound of two playlists meet through the clock they share, not
 //! through the playlists, whose segments start at different times.
 //!
@@ -32,6 +33,15 @@ const SYNC_SLACK: f64 = 5.0;
 /// Holes up to this many seconds are not reported.
 const CLOSED_HOLE: f64 = 1.0;
 
+/// The output may have this many times the bytes of the pieces, and the slack on
+/// top. Copied packets keep their size, but [`AnnexB`] adds the parameter sets to
+/// each keyframe, and a hostile header can make those a million times larger.
+const LARGEST_GROWTH: u64 = 2;
+const SLACK: u64 = 16 * 1024 * 1024;
+
+/// What the tables of an mp4 take for one packet, in bytes, at most.
+const TABLE_ENTRY: u64 = 48;
+
 /// MPEG timestamps have 33 bits at 90 kHz and start again at 0.
 const CLOCK_WRAP: f64 = (1u64 << 33) as f64 / 90_000.0;
 
@@ -42,7 +52,7 @@ const SOUND: usize = 1;
 /// One unbroken run of segments of one track, staged as one file.
 pub struct Piece {
     pub file: PathBuf,
-    /// Seconds on the output timeline where the playlist puts the start of this piece.
+    /// Seconds from the start of the snapshot to where the playlist puts this piece.
     pub at: f64,
     /// The timestamp of the first sample in seconds, for packed audio, whose container
     /// has none.
@@ -58,12 +68,12 @@ pub struct Track {
 /// What [`splice`] wrote.
 #[derive(Debug)]
 pub struct Spliced {
-    /// End of the last picture or sound, in seconds.
+    /// Seconds from the start of the snapshot to the first picture, which is second
+    /// 0 of the file. Sound before it is left out.
+    pub lead: f64,
+    /// End of the last picture or sound, in seconds of the file.
     pub duration: f64,
     /// Where the file has packets, in seconds; holes of 1 s or less are closed.
-    ///
-    /// The first span can start after 0. Readers of the file count from its first
-    /// picture, as [`Timeline`](super::Timeline) does, so their 0 is that start.
     pub picture: Vec<(f64, f64)>,
     /// `None` = the inputs have no sound at all.
     pub sound: Option<Vec<(f64, f64)>>,
@@ -75,9 +85,12 @@ pub struct Spliced {
 /// not readable as media becomes a hole. So does one whose codec, sound rate or
 /// channel count is not that of the longest piece, because an mp4 track has one.
 ///
-/// Fails when no picture is written, when `out` cannot be written, and when `stop`
-/// trips; `out` is removed then.
+/// Fails when no picture is written, when `out` cannot be written or grows far past
+/// the size of the pieces, and when `stop` trips; `out` is removed then.
 pub fn splice(tracks: &[Track], out: &Path, stop: &Stop) -> Result<Spliced> {
+    let pieces = tracks.iter().flat_map(|track| &track.pieces);
+    let sizes = pieces.filter_map(|p| std::fs::metadata(&p.file).ok());
+    let limit = sizes.map(|m| m.len()).sum::<u64>() * LARGEST_GROWTH + SLACK;
     let mut tracks = tracks
         .iter()
         .map(|track| track.pieces.iter().map(|p| Part::scan(p, stop)).collect())
@@ -93,7 +106,7 @@ pub fn splice(tracks: &[Track], out: &Path, stop: &Stop) -> Result<Spliced> {
     let sound = keep_alike(&mut tracks, SOUND);
     place(&mut tracks);
 
-    let written = Output::create(out, picture, sound).and_then(|mut output| {
+    let written = Output::create(out, picture, sound, limit).and_then(|mut output| {
         copy(tracks, &mut output, stop)?;
         output.finish()
     });
@@ -402,11 +415,11 @@ fn place(tracks: &mut [Vec<Part>]) {
         let at = part.at + lane.run.before;
         let overlap = |p: &Placed| (p.at + p.seconds).min(at + lane.run.seconds()) - p.at.max(at);
         let own = pictures.iter().find(|p| muxed && p.part == i);
-        let nearest = pictures
-            .iter()
-            .filter(|p| overlap(p) > 0.0)
-            .max_by(|a, b| overlap(a).total_cmp(&overlap(b)));
-        let start = own.or(nearest).map_or(at, |picture| {
+        let nearest = || {
+            let near = pictures.iter().filter(|p| overlap(p) > 0.0);
+            near.max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+        };
+        let start = own.or_else(nearest).map_or(at, |picture| {
             let at = at + picture.late;
             // Sound in the file of its picture can start anywhere in it. A sound
             // file starts where its playlist says.
@@ -483,9 +496,6 @@ impl Open {
         stamp.pts += lane.shift;
         // Pictures are never decoded after they are shown; mp4 refuses it.
         stamp.dts = (stamp.dts + lane.shift).min(stamp.pts);
-        if stamp.pts < 0.0 {
-            return None;
-        }
         if kind == PICTURE {
             // Pictures shown before the first keyframe refer to pictures that are
             // not in the piece.
@@ -513,6 +523,10 @@ struct Output {
     path: PathBuf,
     context: ffmpeg::format::context::Output,
     lanes: Vec<OutputLane>,
+    /// Where the first picture went: second 0 of the file.
+    zero: Option<f64>,
+    /// How many more bytes may be written.
+    left: u64,
 }
 
 struct OutputLane {
@@ -524,7 +538,12 @@ struct OutputLane {
 }
 
 impl Output {
-    fn create(out: &Path, picture: Parameters, sound: Option<Parameters>) -> Result<Output> {
+    fn create(
+        out: &Path,
+        picture: Parameters,
+        sound: Option<Parameters>,
+        limit: u64,
+    ) -> Result<Output> {
         super::init();
         let source = Source::Local(out.to_path_buf());
         // The wrapper panics on a path that is no C string.
@@ -560,6 +579,8 @@ impl Output {
             path: out.to_path_buf(),
             context,
             lanes,
+            zero: None,
+            left: limit,
         })
     }
 
@@ -567,8 +588,26 @@ impl Output {
         let Copied {
             mut packet,
             kind,
-            stamp,
+            mut stamp,
         } = copied;
+        // Packets come in decode order, so sound that comes before the first
+        // picture is also heard before it.
+        let zero = match self.zero {
+            None if kind == SOUND => return Ok(()),
+            zero => zero.unwrap_or(stamp.pts),
+        };
+        stamp.pts -= zero;
+        stamp.dts -= zero;
+        if stamp.pts < 0.0 {
+            return Ok(());
+        }
+        let bytes = packet.size() as u64 + TABLE_ENTRY;
+        self.left = self.left.checked_sub(bytes).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InputCorrupt,
+                "the pieces of the stream grow far past their size when they are joined",
+            )
+        })?;
         let lane = &mut self.lanes[kind];
         // Sound of a piece that starts inside the sound before it.
         let sound_end = lane.spans.last().map_or(0.0, |span| span.1);
@@ -589,6 +628,7 @@ impl Output {
             Err(ffmpeg::Error::InvalidData | ffmpeg::Error::PatchWelcome) => return Ok(()),
             Err(e) => return Err(output_error(&self.path, e)),
         }
+        self.zero = Some(zero);
         lane.last = dts;
         let start = pts as f64 * lane.time_base;
         let end = start + stamp.duration;
@@ -610,6 +650,7 @@ impl Output {
         let duration = ends.map(|span| span.1).fold(0.0, f64::max);
         let mut lanes = self.lanes.into_iter().map(|lane| lane.spans);
         Ok(Spliced {
+            lead: self.zero.unwrap_or_default(),
             duration,
             picture: lanes.next().unwrap_or_default(),
             sound: lanes.next(),

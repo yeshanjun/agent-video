@@ -8,7 +8,8 @@
 //!
 //! All places are seconds from now, the end of the newest segment of the first
 //! reading ([`Edge`]). A window becomes a [`Part`] before the first segment is
-//! fetched, and its start is 00:00 of the file.
+//! fetched. 00:00 of the file is the start of the part, or its first picture if
+//! that comes later.
 
 mod playlist;
 
@@ -18,15 +19,15 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_video_core::media::Stop;
 use agent_video_core::media::splice::{Piece, Spliced, Track, splice};
 use chrono::{DateTime, TimeDelta, Utc};
 use ureq::ResponseExt;
 use url::Url;
 
-use self::playlist::{Clock, Placed, Playlist, Resource, newest_date};
+use self::playlist::{ByteRange, Clock, Placed, Playlist, Resource, newest_date};
 use super::direct::{agent, request_fault};
 use super::{CancelSignal, ProgressFn, Rendition, StagingDir, move_to_free_name, sync};
 use crate::config::Config;
@@ -41,7 +42,7 @@ pub const DEFAULT_SECONDS: f64 = 30.0;
 pub const MAX_SECONDS: f64 = 30.0 * 60.0;
 
 /// A stream that sends no new segment for this long is over for the capture.
-const SILENCE: Duration = Duration::from_secs(60);
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 /// What a capture may take beyond the future it waits for. Real streams stop
 /// on [`SILENCE`]; this ends one that sends segments without a length.
@@ -59,8 +60,15 @@ const PLAYLIST_LIMIT: u64 = 16 * 1024 * 1024;
 const LIST_PER_POLL: f64 = 8.0;
 const LONGEST_POLL: f64 = 20.0;
 
+/// The tag in front of packed audio is some dozen bytes, unless it has a picture.
+const TAG_LIMIT: u64 = 64 * 1024;
+
 /// Segments that miss each other by more start a new piece.
 const JOIN_TOLERANCE: f64 = 1.0;
+
+/// Sound and picture frames have different lengths, so two playlists of one moment
+/// end up to this far apart. The sound may lack that much at the end of the window.
+const FRAME: f64 = 0.1;
 
 /// Durations are written in milliseconds at best.
 const ROUNDING: f64 = 0.01;
@@ -110,11 +118,13 @@ impl LiveInfo {
 
 // ── requests ──
 
-/// The client of one capture. It counts what arrives against the limit.
+/// The client of one capture. It counts what arrives against the limit, and no
+/// request goes on past the moment when the stream counts as silent.
 struct Client<'a> {
     cfg: &'a Config,
     agent: ureq::Agent,
     received: u64,
+    silent_at: Instant,
 }
 
 /// A body that reports its bytes, and ends in an error past the limit.
@@ -141,43 +151,57 @@ impl<'a> Client<'a> {
             cfg,
             agent: agent(cfg, cancel),
             received: 0,
+            silent_at: Instant::now() + SILENCE,
         }
+    }
+
+    /// The stream sent something new.
+    fn heard(&mut self) {
+        self.silent_at = Instant::now() + SILENCE;
+    }
+
+    fn silent(&self) -> bool {
+        Instant::now() >= self.silent_at
     }
 
     fn full(&self) -> bool {
         self.received > self.cfg.download.max_bytes.get()
     }
 
-    /// Ask for `resource` and hand its body to `take`, with the address that
+    /// Ask for `url` and hand its body to `take`, with the address that
     /// answered.
     fn get<T>(
         &mut self,
         feed: &Feed,
-        resource: &Resource,
+        url: &Url,
+        range: Option<ByteRange>,
         take: impl FnOnce(&mut dyn Read, &Url) -> Result<T, Fault>,
     ) -> Result<T, Fault> {
-        let vetted = vet(resource.url.as_str(), self.cfg)?;
+        let vetted = vet(url.as_str(), self.cfg)?;
         let mut request = self.agent.get(vetted.as_str());
         for (name, value) in &feed.headers {
-            if goes_along(name, &feed.url, &resource.url) {
+            if goes_along(name, &feed.url, url) {
                 request = request.header(name, value);
             }
         }
-        if let Some((start, length)) = resource.range {
+        if let Some((start, length)) = range {
             let end = start.saturating_add(length).saturating_sub(1);
             request = request.header("Range", format!("bytes={start}-{end}"));
         }
-        let request = request.config().timeout_global(Some(SILENCE)).build();
+        let left = self.silent_at.saturating_duration_since(Instant::now());
+        // Zero would mean no limit.
+        let left = left.max(Duration::from_millis(1));
+        let request = request.config().timeout_global(Some(left)).build();
         // The path of a signed address can have a thousand characters.
-        let host = resource.url.host_str().unwrap_or_default();
+        let host = url.host_str().unwrap_or_default();
         let mut response = request
             .call()
             .map_err(|e| request_fault(&format!("a part of the stream from {host}"), e))?;
-        if resource.range.is_some() && response.status() != 206 {
+        if range.is_some() && response.status() != 206 {
             return Err(Fault::transient(format!("{host} ignores byte ranges")));
         }
         let answered = response.get_uri().to_string();
-        let answered = Url::parse(&answered).unwrap_or_else(|_| resource.url.clone());
+        let answered = Url::parse(&answered).unwrap_or_else(|_| url.clone());
         let mut body = Metered {
             inner: response.body_mut().as_reader(),
             received: &mut self.received,
@@ -189,11 +213,8 @@ impl<'a> Client<'a> {
     fn playlist(&mut self, feed: &Feed) -> Result<Playlist, Fault> {
         let unreadable =
             |why: &str| Fault::transient(format!("cannot read the playlist of the stream: {why}"));
-        let resource = Resource {
-            url: Url::parse(&feed.url).map_err(|e| unreadable(&e.to_string()))?,
-            range: None,
-        };
-        self.get(feed, &resource, |body, base| {
+        let url = Url::parse(&feed.url).map_err(|e| unreadable(&e.to_string()))?;
+        self.get(feed, &url, None, |body, base| {
             let mut text = Vec::new();
             body.take(PLAYLIST_LIMIT + 1)
                 .read_to_end(&mut text)
@@ -214,10 +235,14 @@ impl<'a> Client<'a> {
         file: &mut File,
         cancel: &CancelSignal,
     ) -> Result<Option<f64>, Fault> {
+        let url = resource.url().map_err(|e| {
+            Fault::transient(format!("the playlist names an address that is none ({e})"))
+        })?;
         let before = file.stream_position().map_err(unwritable)?;
         let mut attempt = 1;
         loop {
-            let fault = match self.get(feed, resource, |body, _| copy_media(body, file)) {
+            let fault = match self.get(feed, &url, resource.range, |body, _| copy_media(body, file))
+            {
                 Ok(timestamp) => return Ok(timestamp),
                 Err(fault) => fault,
             };
@@ -227,6 +252,7 @@ impl<'a> Client<'a> {
             if attempt == ATTEMPTS
                 || fault.kind == FaultKind::Environment
                 || self.full()
+                || self.silent()
                 || cancel.is_cancelled()
             {
                 return Err(fault);
@@ -264,8 +290,10 @@ fn copy_media(body: &mut dyn Read, file: &mut File) -> Result<Option<f64>, Fault
     {
         // Seven bits of each byte count, so the tag has 256 MiB at most.
         let size = size.iter().fold(0, |n, b| n << 7 | u64::from(b & 0x7f));
+        let kept = size.min(TAG_LIMIT);
         let mut tag = Vec::new();
-        body.take(size).read_to_end(&mut tag).map_err(broken)?;
+        body.take(kept).read_to_end(&mut tag).map_err(broken)?;
+        std::io::copy(&mut body.take(size - kept), &mut std::io::sink()).map_err(broken)?;
         timestamp = tag_timestamp(&tag);
         head.clear();
     }
@@ -447,18 +475,19 @@ fn overlaps(placed: &Placed, from: f64, until: f64) -> bool {
 /// A part of a stream, fixed before its first segment is fetched.
 #[derive(Debug)]
 pub struct Part {
-    /// The UTC time of 00:00 in the file.
+    /// The UTC time of `zero`.
     pub start: DateTime<Utc>,
     pub about: bool,
     sound: bool,
-    /// Where the file starts and where the window ends, in seconds from now.
+    /// Where the first segment starts and where the window ends, in seconds from
+    /// now.
     zero: f64,
     end: f64,
     reels: Vec<Reel>,
 }
 
 impl Part {
-    /// Seconds from the start of the file to the end of the window.
+    /// Seconds from the start of the part to the end of the window.
     pub fn seconds(&self) -> f64 {
         self.end - self.zero
     }
@@ -492,13 +521,14 @@ pub fn capture(
     let sound = part.sound;
     let (tracks, cut, ads) = fetch(part, &dir.path, cfg, cancel, progress)?;
     let out = dir.path.join("snapshot.mp4");
-    let mut spliced = splice(&tracks, &out, &Stop::new())?;
+    let spliced = splice(&tracks, &out, &cancel.0);
+    if cancel.is_cancelled() {
+        return Err(gone());
+    }
+    let mut spliced = spliced?;
     if sound {
         // Nothing of the sound arrived, or none of it can be read: one hole.
         spliced.sound.get_or_insert_default();
-    }
-    if cancel.is_cancelled() {
-        return Err(gone());
     }
     sync(&out);
     Ok(Captured {
@@ -530,10 +560,12 @@ fn fetch(
         .reels
         .into_iter()
         .enumerate()
-        .map(|(n, reel)| Run::new(reel, dir.join(format!("{n}")), zero, end))
+        .map(|(n, reel)| {
+            let end = if n == 0 { end } else { end - FRAME };
+            Run::new(reel, dir.join(format!("{n}")), zero, end)
+        })
         .collect();
-    let mut landed = Instant::now();
-    let deadline = landed + GRACE + Duration::from_secs_f64(end.max(0.0));
+    let deadline = Instant::now() + GRACE + Duration::from_secs_f64(end.max(0.0));
     let mut last_fault = None;
     let cut = loop {
         if cancel.is_cancelled() {
@@ -542,7 +574,7 @@ fn fetch(
         for run in &mut runs {
             if !run.complete && Instant::now() >= run.next_reading {
                 match run.read_on(&mut client) {
-                    Ok(true) => landed = Instant::now(),
+                    Ok(true) => client.heard(),
                     Ok(false) => {}
                     Err(fault) => last_fault = Some(fault),
                 }
@@ -553,7 +585,7 @@ fn fetch(
         let waiting = runs.iter_mut().filter(|run| !run.reel.queue.is_empty());
         match waiting.min_by(|a, b| a.reel.queue[0].at.total_cmp(&b.reel.queue[0].at)) {
             Some(run) => match run.store_next(&mut client, cancel) {
-                Ok(true) => landed = Instant::now(),
+                Ok(true) => client.heard(),
                 Ok(false) => {}
                 Err(fault) if fault.kind == FaultKind::Environment => return Err(fault),
                 Err(fault) => last_fault = Some(fault),
@@ -563,7 +595,7 @@ fn fetch(
                 let Some(at) = next.map(|run| run.next_reading).min() else {
                     let over = runs
                         .iter()
-                        .any(|run| run.reel.ended && run.newest < end - ROUNDING);
+                        .any(|run| run.reel.ended && run.newest() < run.end - ROUNDING);
                     break over.then(|| "the stream ended".to_string());
                 };
                 let wait = at - Instant::now();
@@ -576,7 +608,7 @@ fn fetch(
                 format_bytes(cfg.download.max_bytes.get())
             ));
         }
-        if landed.elapsed() >= SILENCE {
+        if client.silent() {
             break Some(format!(
                 "the stream sent nothing new for {} s",
                 SILENCE.as_secs()
@@ -611,8 +643,7 @@ fn fetch(
 struct Run {
     reel: Reel,
     next_reading: Instant,
-    /// The end of the newest segment listed, and of the last one stored.
-    newest: f64,
+    /// The end of the last segment stored.
     stored: f64,
     /// No segment that is still to come belongs to the window.
     complete: bool,
@@ -629,7 +660,7 @@ struct Run {
 
 struct Open {
     file: File,
-    init: Option<Resource>,
+    init: Option<Arc<Resource>>,
     sequence: u64,
     end: f64,
 }
@@ -639,7 +670,6 @@ impl Run {
         let mut run = Run {
             reel,
             next_reading: Instant::now(),
-            newest: 0.0,
             stored: zero,
             complete: false,
             ads: false,
@@ -653,12 +683,18 @@ impl Run {
         run
     }
 
+    /// The end of the newest segment listed.
+    fn newest(&self) -> f64 {
+        self.reel.clock.newest().unwrap_or(self.zero)
+    }
+
     /// Schedule the next poll even after a failed reading.
     fn settle(&mut self) {
-        self.complete = self.reel.ended || self.newest >= self.end - ROUNDING;
+        let newest = self.newest();
+        self.complete = self.reel.ended || newest >= self.end - ROUNDING;
         let relaxed = (self.reel.listed / LIST_PER_POLL)
             .min(LONGEST_POLL)
-            .min(self.end - self.newest);
+            .min(self.end - newest);
         let wait = relaxed.max(self.reel.target / 2.0).max(0.5);
         self.next_reading = Instant::now() + Duration::from_secs_f64(wait);
     }
@@ -669,9 +705,6 @@ impl Run {
         let result = client.playlist(&self.reel.feed).map(|playlist| {
             let news = self.reel.take_in(playlist);
             let ad = news.iter().any(|p| p.segment.ad);
-            if let Some(last) = news.last() {
-                self.newest = last.end();
-            }
             self.reel.queue.extend(
                 news.into_iter()
                     .filter(|p| overlaps(p, self.zero, self.end)),
@@ -1001,6 +1034,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_long_audio_tag_is_skipped_but_its_front_still_tells_the_time() {
+        let dir = TempDir::new("av-live");
+        let path = dir.join("sound");
+        for (offset, expected) in [(0, Some(10.0)), (TAG_LIMIT as usize, None)] {
+            // ID3 sizes use seven bits per byte: 8 << 14 = 128 KiB.
+            let mut segment = b"ID3\x04\0\0\0\x08\0\0".to_vec();
+            segment.resize(10 + offset, 0);
+            segment.extend(b"PRIV\0\0\0\x35\0\0com.apple.streaming.transportStreamTimestamp\0");
+            segment.extend(900_000_u64.to_be_bytes());
+            segment.resize(10 + 128 * 1024, 0);
+            segment.extend(b"media");
+            let mut file = File::create(&path).expect("piece");
+            let timestamp = copy_media(&mut &segment[..], &mut file).expect("copied");
+            assert_eq!(timestamp, expected);
+            assert_eq!(std::fs::read(&path).expect("piece"), b"media");
+        }
+    }
+
+    #[test]
     fn the_future_is_polled_for_both_playlists() {
         let dir = TempDir::new("av-live");
         let cfg = config(&dir);
@@ -1036,6 +1088,43 @@ pub(crate) mod tests {
     }
 
     const TWO: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na\n#EXTINF:1,\nb\n";
+
+    #[test]
+    fn sound_catches_up_to_the_last_picture_even_when_until_is_zero() {
+        let dir = TempDir::new("av-live");
+        let first = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:00Z\n\
+                     #EXTINF:1,\na\n";
+        let mut sound = first;
+        let host = serve(move |path| match path {
+            "/picture" => Some(format!("{first}#EXTINF:1,\nb\n").into()),
+            "/sound" => Some(std::mem::replace(&mut sound, TWO).into()),
+            path => Some(path.trim_start_matches('/').into()),
+        });
+        let names = ["picture", "sound"];
+        let (tracks, cut) =
+            fetch_from(&host, &names, (-2.0, 0.0), &config(&dir), &dir).expect("captured");
+        assert_eq!(cut, None);
+        assert_eq!(staged(&tracks[1]), [(0.0, "ab".to_string(), None)]);
+    }
+
+    #[test]
+    fn a_stalled_segment_gets_one_silence_and_keeps_the_earlier_segment() {
+        let dir = TempDir::new("av-live");
+        let (release, wait) = std::sync::mpsc::channel();
+        let host = serve(move |path| match path {
+            "/live" => Some(TWO.into()),
+            "/a" => Some(b"a".to_vec()),
+            _ => wait.recv().ok(),
+        });
+        let start = Instant::now();
+        let (tracks, cut) =
+            fetch_from(&host, &["live"], (-2.0, 0.0), &config(&dir), &dir).expect("captured");
+        let elapsed = start.elapsed();
+        drop(release);
+        assert!((SILENCE / 2..SILENCE * 2).contains(&elapsed), "{elapsed:?}");
+        assert!(cut.expect("cut").contains("nothing new"));
+        assert_eq!(staged(&tracks[0]), [(0.0, "a".to_string(), None)]);
+    }
 
     #[test]
     fn the_byte_limit_keeps_what_there_is() {

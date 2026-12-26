@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A media playlist reduced to its segments, and the clock that places them.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use std::sync::Arc;
+
+use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use m3u8_rs::{KeyMethod, MediaSegment};
 use url::Url;
 
@@ -12,10 +14,32 @@ const LONGEST_SEGMENT: f64 = 3600.0;
 /// A part of a file: its first byte and its length.
 pub type ByteRange = (u64, u64);
 
-#[derive(Debug, Clone, PartialEq)]
+/// A list of this many lines has a day of short segments. The parser takes some
+/// hundred bytes for each line, however short it is.
+const MOST_LINES: usize = 200_000;
+
+/// Each segment is compared with every advertisement. Twitch lists a few.
+const MOST_ADS: usize = 100;
+
+/// Something that a playlist names, as it is written there. The address of the
+/// playlist can be long and the segments many, so they share it.
+#[derive(Debug)]
 pub struct Resource {
-    pub url: Url,
+    base: Arc<Url>,
+    uri: String,
     pub range: Option<ByteRange>,
+}
+
+impl Resource {
+    pub fn url(&self) -> Result<Url, url::ParseError> {
+        self.base.join(&self.uri)
+    }
+}
+
+impl PartialEq for Resource {
+    fn eq(&self, other: &Self) -> bool {
+        self.range == other.range && self.url() == other.url()
+    }
 }
 
 #[derive(Debug)]
@@ -23,7 +47,7 @@ pub struct Segment {
     pub sequence: u64,
     pub media: Resource,
     /// The header that the segments of a fragmented mp4 share.
-    pub init: Option<Resource>,
+    pub init: Option<Arc<Resource>>,
     pub duration: f64,
     pub date: Option<DateTime<Utc>>,
     /// Its timestamps do not continue those of the segment before it.
@@ -48,7 +72,12 @@ pub struct Playlist {
 /// Parse a media playlist that was read from `base`.
 pub fn parse(text: &[u8], base: &Url) -> Result<Playlist, String> {
     let text = plain_lines(text);
-    let ads: Vec<_> = text.lines().filter_map(advertisement).collect();
+    if text.lines().nth(MOST_LINES).is_some() {
+        return Err("it is too long".to_string());
+    }
+    let base = Arc::new(base.clone());
+    let ads = text.lines().filter_map(advertisement);
+    let ads: Vec<_> = ads.take(MOST_ADS).collect();
     let ad_at = |date: Option<DateTime<Utc>>| {
         let date = date?;
         ads.iter()
@@ -67,7 +96,9 @@ pub fn parse(text: &[u8], base: &Url) -> Result<Playlist, String> {
     let mut encrypted = false;
     let mut init = None;
     let mut segments: Vec<Segment> = Vec::with_capacity(parsed.segments.len());
-    for (sequence, segment) in (parsed.media_sequence..).zip(parsed.segments) {
+    // Far from the end of the range, so that a number can be added.
+    let first = parsed.media_sequence.min(u64::MAX / 2);
+    for (sequence, segment) in (first..).zip(parsed.segments) {
         if let Some(key) = &segment.key {
             encrypted = key.method != KeyMethod::None;
         } else if let Some(key) = unknown_tag(&segment, "X-KEY") {
@@ -76,34 +107,40 @@ pub fn parse(text: &[u8], base: &Url) -> Result<Playlist, String> {
             encrypted = !key.contains("METHOD=NONE");
         }
         if let Some(map) = &segment.map {
-            init = Some(Resource {
-                url: join(base, &map.uri)?,
+            init = Some(Arc::new(Resource {
+                base: Arc::clone(&base),
+                uri: map.uri.clone(),
                 range: map
                     .byte_range
                     .as_ref()
                     .map(|r| (r.offset.unwrap_or(0), r.length)),
-            });
+            }));
         }
-        let url = join(base, &segment.uri)?;
         let range = segment.byte_range.as_ref().map(|r| {
             let follows = || match segments.last().map(|s| &s.media) {
                 Some(Resource {
-                    url: last,
+                    uri,
                     range: Some((start, length)),
-                }) if *last == url => start.saturating_add(*length),
+                    ..
+                }) if *uri == segment.uri => start.saturating_add(*length),
                 _ => 0,
             };
             (r.offset.unwrap_or_else(follows), r.length)
         });
         let date = date_of(&segment);
+        let gap = unknown_tag(&segment, "X-GAP").is_some();
         segments.push(Segment {
             sequence,
-            media: Resource { url, range },
+            media: Resource {
+                base: Arc::clone(&base),
+                uri: segment.uri,
+                range,
+            },
             init: init.clone(),
             duration: f64::from(segment.duration).clamp(0.0, LONGEST_SEGMENT),
             date,
             discontinuity: segment.discontinuity,
-            gap: unknown_tag(&segment, "X-GAP").is_some(),
+            gap,
             encrypted,
             ad: ad_at(date).is_some(),
         });
@@ -128,7 +165,7 @@ fn advertisement(line: &str) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         let (_, rest) = range.split_once(name)?;
         rest.split(['"', ',']).next()
     };
-    let start: DateTime<Utc> = value("START-DATE=\"")?.parse().ok()?;
+    let start = calendar(value("START-DATE=\"")?.parse().ok()?)?;
     let length: f64 = value(",DURATION=")?.parse().ok()?;
     Some((start, start + seconds(length.clamp(0.0, LONGEST_SEGMENT))))
 }
@@ -147,11 +184,6 @@ fn plain_lines(text: &[u8]) -> String {
     plain
 }
 
-fn join(base: &Url, uri: &str) -> Result<Url, String> {
-    base.join(uri)
-        .map_err(|e| format!("it names an address that is none ({e})"))
-}
-
 /// The value of a tag that the parser left as it was.
 fn unknown_tag<'a>(segment: &'a MediaSegment, name: &str) -> Option<&'a str> {
     let tag = segment.unknown_tags.iter().find(|tag| tag.tag == name)?;
@@ -166,7 +198,13 @@ fn date_of(segment: &MediaSegment) -> Option<DateTime<Utc>> {
         DateTime::parse_from_str(date.trim(), "%Y-%m-%dT%H:%M:%S%.f%z").ok()
     };
     let date = segment.program_date_time.or_else(loose)?;
-    Some(date.to_utc())
+    calendar(date.to_utc())
+}
+
+/// A date whose year has four digits, as RFC 3339 wants it. The parsers also take
+/// years where adding a duration overflows, which panics.
+fn calendar(date: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    (0..=9999).contains(&date.year()).then_some(date)
 }
 
 /// A segment and where it starts, in seconds from now: from the end of the
@@ -196,6 +234,11 @@ impl Clock {
     /// `zero` = the date-time of now by the playlist that leads.
     pub fn new(zero: Option<DateTime<Utc>>) -> Self {
         Clock { zero, newest: None }
+    }
+
+    /// The end of the newest segment listed.
+    pub fn newest(&self) -> Option<f64> {
+        self.newest.map(|(_, end)| end)
     }
 
     /// Place the segments that no earlier reading had.
@@ -297,11 +340,11 @@ pub(crate) mod tests {
             assert_eq!(first.date, meant, "{written}");
             assert_eq!((first.sequence, second.sequence), (7, 8));
             assert_eq!(
-                first.media.url.as_str(),
+                first.media.url().expect("url").as_str(),
                 "https://cdn.example.com/live/a/ts/7.ts"
             );
             assert_eq!(
-                second.media.url.as_str(),
+                second.media.url().expect("url").as_str(),
                 "https://cdn.example.com/8.ts?t=2"
             );
             assert!(!list.ended);
@@ -324,7 +367,15 @@ pub(crate) mod tests {
         let inits: Vec<_> = list
             .segments
             .iter()
-            .map(|s| s.init.as_ref().expect("a map").url.path())
+            .map(|s| {
+                s.init
+                    .as_ref()
+                    .expect("a map")
+                    .url()
+                    .expect("url")
+                    .path()
+                    .to_string()
+            })
             .collect();
         assert_eq!(inits[1], "/live/a/h1.m4s");
         assert_eq!(inits[2..], ["/live/a/h2.m4s"; 3]);
@@ -342,11 +393,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_master_playlist_and_a_page_are_refused() {
+    fn refuses_master_playlists_pages_and_overlong_lists() {
         let base = Url::parse("https://e.com/").expect("url");
         let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n";
         assert!(parse(master, &base).is_err());
         assert!(parse(b"<html></html>", &base).is_err());
+        let long = format!("#EXTM3U\n#EXTINF:1,\na.ts\n{}", "\n".repeat(MOST_LINES));
+        assert!(parse(long.as_bytes(), &base).is_err());
     }
 
     /// Segments of two seconds, numbered from `first`; a body line goes in
@@ -361,6 +414,19 @@ pub(crate) mod tests {
 
     fn places(placed: &[Placed]) -> Vec<(u64, f64)> {
         placed.iter().map(|p| (p.segment.sequence, p.at)).collect()
+    }
+
+    #[test]
+    fn extreme_dates_and_sequence_numbers_still_leave_the_segments_in_order() {
+        let date = "#EXT-X-PROGRAM-DATE-TIME:+262142-12-31T23:59:59.0+0000";
+        let ad = "#EXT-X-DATERANGE:ID=\"a\",CLASS=\"twitch-stitched-ad\",\
+                  START-DATE=\"+262142-12-31T23:59:59Z\",DURATION=30";
+        for (first, tag) in [(1, date), (1, ad), (u64::MAX, "")] {
+            let playlist = list(first, &[tag, ""]);
+            assert_eq!(newest_date(&playlist), None);
+            let placed = Clock::new(None).place(playlist);
+            assert_eq!([placed[0].at, placed[1].at], [-4.0, -2.0]);
+        }
     }
 
     #[test]

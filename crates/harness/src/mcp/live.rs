@@ -55,31 +55,32 @@ impl Snapshot {
             cut,
             ads,
         } = captured;
-        // Every reader of the file counts from its first picture.
-        let lead = spliced.picture.first().map_or(0.0, |&(from, _)| from);
-        let time = |at: f64| part.start + seconds(at);
+        // 00:00 of the file, and what of the part is behind it.
+        let start = part.start + seconds(spliced.lead);
+        let length = part.seconds - spliced.lead;
+        let time = |at: f64| start + seconds(at);
         // Past a cut everything is missing, which the cut says once.
         let end = match cut {
             Some(_) => spliced.duration,
-            None => part.seconds,
+            None => length,
         };
         let missing = |what: &'static str, spans: &[(f64, f64)]| {
-            holes(spans, lead, end).into_iter().map(move |(from, to)| {
+            holes(spans, end).into_iter().map(move |(from, to)| {
                 format!(
                     "no {what} from {} to {} ({} to {} in the file)",
                     rfc3339(time(from)),
                     rfc3339(time(to)),
-                    format_ts((from - lead) as f32),
-                    format_ts((to - lead) as f32)
+                    format_ts(from as f32),
+                    format_ts(to as f32)
                 )
             })
         };
         let mut faults = Vec::new();
-        if lead > SMALLEST_HOLE {
+        if spliced.lead > SMALLEST_HOLE {
             faults.push(format!(
                 "nothing from {} to {}: the file starts after it",
                 rfc3339(part.start),
-                rfc3339(time(lead))
+                rfc3339(start)
             ));
         }
         faults.extend(missing("picture", &spliced.picture));
@@ -96,12 +97,12 @@ impl Snapshot {
             format!(
                 "the capture stopped early, after {} of {}: {why}",
                 format_ts(spliced.duration as f32),
-                format_ts(part.seconds as f32)
+                format_ts(length as f32)
             )
         }));
         Snapshot {
             path,
-            start: time(lead),
+            start,
             end: time(spliced.duration),
             about: part.about,
             faults,
@@ -141,9 +142,9 @@ impl Snapshot {
     }
 }
 
-/// The holes in `spans` between `start` and `end`.
-fn holes(spans: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
-    let mut covered = start;
+/// The holes in `spans` before `end`.
+fn holes(spans: &[(f64, f64)], end: f64) -> Vec<(f64, f64)> {
+    let mut covered = 0.0;
     let mut holes = Vec::new();
     for &(from, to) in spans.iter().chain(&[(end, end)]) {
         if from - covered > SMALLEST_HOLE {
@@ -346,9 +347,10 @@ mod tests {
     #[test]
     fn holes_keep_their_utc_times_but_file_time_counts_from_the_first_picture() {
         let late = Spliced {
-            duration: 30.0,
-            picture: vec![(4.0, 9.0), (12.0, 30.0)],
-            sound: Some(vec![(5.0, 25.0)]), // exactly one second late: no hole
+            lead: 4.0,
+            duration: 26.0,
+            picture: vec![(0.0, 5.0), (8.0, 26.0)],
+            sound: Some(vec![(1.0, 21.0)]), // exactly one second late: no hole
         };
         let notes = snapshot(late, None, false).notices();
         assert!(notes[0].contains("2026-12-26T12:31:45Z to 2026-12-26T12:32:11Z"));
@@ -368,6 +370,7 @@ mod tests {
     #[test]
     fn a_cut_capture_says_so_once() {
         let short = Spliced {
+            lead: 0.0,
             duration: 12.0,
             picture: vec![(0.0, 12.0)],
             sound: None,
