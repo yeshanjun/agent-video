@@ -13,9 +13,14 @@
 //! Current staging names:
 //! `<dest>.<pid>-<seq>.part` for files, `.staging-<key>-<pid>-<seq>` for
 //! directories.
+//!
+//! One published name is made here too, because it needs the same writer id:
+//! `live-<YYYYMMDDTHHMMSSZ>-<pid>-<seq>.mp4`, the snapshot of a live stream.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::{DateTime, Utc};
 
 /// Suffix of every staging file. Never a published extension: finished
 /// downloads carry a media extension and transcripts `.srt`, so the
@@ -49,6 +54,17 @@ pub fn staging_dir_name(key: &str) -> String {
     format!("{STAGING_PREFIX}{key}-{}", writer_id())
 }
 
+/// The name of a live stream's snapshot, which starts at `start`. Two captures
+/// of the same second are two snapshots.
+pub fn snapshot_name(start: DateTime<Utc>) -> String {
+    format!("live-{}-{}.mp4", utc_stamp(start), writer_id())
+}
+
+/// A clock time without the characters that file names cannot have.
+pub fn utc_stamp(time: DateTime<Utc>) -> String {
+    time.format("%Y%m%dT%H%M%SZ").to_string()
+}
+
 /// Sweeper predicate: `name` is a staging file — in flight or crashed —
 /// and never an LRU entry. Matches every [`part_path`] product and no
 /// published cache name.
@@ -70,7 +86,16 @@ mod tests {
     fn published_names_match_no_staging_predicate() {
         // The names writers actually publish: media rips, sidecars,
         // transcripts, probe documents.
-        for name in ["k.mp4", "k.mkv", "k.srt", "fp.large-v3.srt", "fp.json"] {
+        let snapshot = snapshot_name(DateTime::UNIX_EPOCH);
+        assert!(snapshot.starts_with("live-19700101T000000Z-"), "{snapshot}");
+        for name in [
+            "k.mp4",
+            "k.mkv",
+            "k.srt",
+            "fp.large-v3.srt",
+            "fp.json",
+            &snapshot,
+        ] {
             assert!(!is_part_file(name), "{name} must stay an LRU entry");
             assert!(!is_staging_dir(name), "{name} must stay an LRU entry");
         }

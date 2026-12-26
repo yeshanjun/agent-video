@@ -173,11 +173,12 @@ enum Command {
         /// Output directory for the grid JPEGs and `metadata.json`.
         #[arg(short, long, value_hint = ValueHint::DirPath)]
         out: PathBuf,
-        /// Window start, seconds or `MM:SS`; omit to start at the beginning.
-        #[arg(long)]
+        /// Window start, seconds or `MM:SS`; a negative time counts from the
+        /// end. Omit to start at the beginning.
+        #[arg(long, allow_hyphen_values = true)]
         from: Option<String>,
         /// Window end, same formats; omit to run to the end.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         until: Option<String>,
         /// How to look; omit for a balanced default.
         #[arg(long, value_enum)]
@@ -192,11 +193,12 @@ enum Command {
         /// Local video file path.
         #[arg(value_hint = ValueHint::FilePath)]
         source: String,
-        /// Window start, seconds or `MM:SS`; omit to start at the beginning.
-        #[arg(long)]
+        /// Window start, seconds or `MM:SS`; a negative time counts from the
+        /// end. Omit to start at the beginning.
+        #[arg(long, allow_hyphen_values = true)]
         from: Option<String>,
         /// Window end, same formats; omit to run to the end.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         until: Option<String>,
     },
     /// Write the original sound of a video, or of one window of it, as an AAC
@@ -208,11 +210,12 @@ enum Command {
         /// Output file, AAC in ADTS framing (`.aac`).
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         out: PathBuf,
-        /// Window start, seconds or `MM:SS`; omit to start at the beginning.
-        #[arg(long)]
+        /// Window start, seconds or `MM:SS`; a negative time counts from the
+        /// end. Omit to start at the beginning.
+        #[arg(long, allow_hyphen_values = true)]
         from: Option<String>,
         /// Window end, same formats; omit to run to the end.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         until: Option<String>,
     },
     /// Probe a video and print what the `video` tool would answer for
@@ -810,6 +813,26 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_negative_time_is_a_value_and_no_flag() {
+        for command in ["watch", "audio", "transcript"] {
+            let mut args = vec!["agent-video", command, "v.mp4"];
+            if command != "transcript" {
+                args.extend(["-o", "out"]);
+            }
+            args.extend(["--from", "-5:00", "--until", "-60"]);
+            let cli = Cli::try_parse_from(args).expect("parses");
+            let (Command::Watch { from, until, .. }
+            | Command::Audio { from, until, .. }
+            | Command::Transcript { from, until, .. }) = cli.command
+            else {
+                panic!("{command} parsed as another command");
+            };
+            assert_eq!(from.as_deref(), Some("-5:00"));
+            assert_eq!(until.as_deref(), Some("-60"));
+        }
     }
 
     /// Pins the cross-crate assumption behind the harness's `raw` vetting

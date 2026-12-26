@@ -78,7 +78,7 @@ const CANCELLED_NOTE: &str = "download cancelled: its tracker slot was abandoned
 /// body, and a configured `recv_response` leaks a stale deadline into the
 /// body phase (verified against ureq 3.3.0). The `StallGuard` owns stall
 /// detection instead: no receive wait outlives `IDLE_LIMIT` of silence.
-fn agent(cfg: &Config, cancel: &CancelSignal) -> ureq::Agent {
+pub(super) fn agent(cfg: &Config, cancel: &CancelSignal) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(BODY_CEILING))
@@ -253,6 +253,21 @@ pub fn direct_info(url: &str, probe: &ProbeSummary) -> SourceInfo {
     }
 }
 
+/// Class a failed GET of `what`.
+pub(super) fn request_fault(what: &str, e: ureq::Error) -> Fault {
+    match e {
+        // A definitive 4xx is the URL's fault; everything else — 5xx,
+        // transport, DNS — may pass.
+        ureq::Error::StatusCode(code) if (400..500).contains(&code) => {
+            Fault::bad_input(format!("download failed: GET {what} → HTTP {code}"))
+        }
+        ureq::Error::StatusCode(code) => {
+            Fault::transient(format!("download failed: GET {what} → HTTP {code}"))
+        }
+        other => Fault::transient(format!("download failed: GET {what} → {other}")),
+    }
+}
+
 /// Execute a direct download: stream to a staging file in the cache and
 /// publish it only when every byte arrived. The staging file outlives no
 /// failure, no short body and no refusal. A truncated file must never reach
@@ -269,17 +284,7 @@ pub fn download(
     let mut res = agent(cfg, cancel)
         .get(url.as_str())
         .call()
-        .map_err(|e| match e {
-            // A definitive 4xx is the URL's fault; everything else — 5xx,
-            // transport, DNS — may pass.
-            ureq::Error::StatusCode(code) if (400..500).contains(&code) => {
-                Fault::bad_input(format!("download failed: GET {url} → HTTP {code}"))
-            }
-            ureq::Error::StatusCode(code) => {
-                Fault::transient(format!("download failed: GET {url} → HTTP {code}"))
-            }
-            other => Fault::transient(format!("download failed: GET {url} → {other}")),
-        })?;
+        .map_err(|e| request_fault(url.as_str(), e))?;
     let total = res.body().content_length().filter(|&len| len > 0);
     let dest = match io {
         DownloadIo::Cache { dir, key } => dir.join(format!("{key}.{}", recipe.ext)),
@@ -375,7 +380,7 @@ fn url_basename(url: &str) -> Option<String> {
 }
 
 /// Strip path separators, reserved punctuation, and control characters.
-fn sanitize_filename(name: &str) -> String {
+pub(crate) fn sanitize_filename(name: &str) -> String {
     name.chars()
         .filter(|c| !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
         .filter(|c| !c.is_control())

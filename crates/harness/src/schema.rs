@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::raw::{RawInvocation, parse_raw};
-use super::time::{ArgError, resolve_window};
+use super::time::{ArgError, check_window};
 
 /// Which view of the source a call asks for. The discriminant of the
 /// argument sum type: `from`/`until` window every view, `look`/`strategy`
@@ -170,7 +170,8 @@ pub enum TimeValue {
 pub struct VideoArgs {
     /// Local file path or URL.
     pub source: String,
-    /// Window start; omit = start of video.
+    /// Window start, negative = from the end; omit = start of video. For a
+    /// live stream 0 is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<TimeValue>,
     /// Window end; omit = end of video.
@@ -220,24 +221,26 @@ impl VideoArgs {
             from: self.from.as_ref(),
             until: self.until.as_ref(),
         };
-        let shaped = !window.is_bare() || self.look.is_some() || self.strategy.is_some();
+        let shaped = self.look.is_some() || self.strategy.is_some();
         if let Some(raw) = &self.raw {
-            if self.want.is_some() || self.quality.is_some() || shaped {
+            if self.want.is_some() || self.quality.is_some() || shaped || !window.is_bare() {
                 return Err(ArgError(RAW_EXCLUSIVE.to_string()));
             }
             return parse_raw(raw).map(Intent::Raw);
         }
+        // The real end is not known yet; every other fault of a window is.
+        check_window(window.from, window.until)?;
         let want = self.want.unwrap_or_default();
         if want == Want::File {
             if shaped {
                 return Err(ArgError(
-                    "want: \"file\" saves the whole video, so it takes no from, until, look or \
-                     strategy; leave them out"
+                    "want: \"file\" saves the video as it is, so it takes no look or strategy; \
+                     leave them out"
                         .to_string(),
                 ));
             }
-            let quality = self.quality.as_deref().unwrap_or("best");
-            return Quality::parse(quality).map(Intent::File);
+            let quality = Quality::parse(self.quality.as_deref().unwrap_or("best"))?;
+            return Ok(Intent::File { quality, window });
         }
         if self.quality.is_some() {
             return Err(ArgError(
@@ -245,8 +248,6 @@ impl VideoArgs {
                     .to_string(),
             ));
         }
-        // The real end is not known yet; every other fault of a window is.
-        resolve_window(window.from, window.until, f64::INFINITY)?;
         Ok(match want {
             Want::Transcript => Intent::Transcript(window),
             Want::Audio => Intent::Audio(window),
@@ -264,6 +265,10 @@ impl VideoArgs {
 pub const RAW_EXCLUSIVE: &str = "raw is mutually exclusive with want/from/until/look/strategy/quality: \
                                  raw callers own core's arguments entirely";
 
+/// Rejection for a window on the file of a recording.
+pub const FILE_IS_WHOLE: &str = "want: \"file\" saves the whole video, so it takes no from, until, \
+                                 look or strategy; leave them out";
+
 /// The one valid reading of a `video` call, refined from [`VideoArgs`] by
 /// [`VideoArgs::intent`] — a combination that mixes views is not
 /// constructible here.
@@ -277,8 +282,12 @@ pub enum Intent<'a> {
     Audio(WindowSpec<'a>),
     /// Metadata only; decodes nothing.
     Plan,
-    /// The video file, for the user.
-    File(Quality),
+    /// The video file, for the user. Only a live stream takes a window, and
+    /// only the probe knows what is live.
+    File {
+        quality: Quality,
+        window: WindowSpec<'a>,
+    },
     /// Verbatim core CLI passthrough.
     Raw(RawInvocation),
 }
@@ -306,7 +315,7 @@ pub struct GridSpec<'a> {
 }
 
 /// Single-line tool description shown in the tool list.
-pub const VIDEO_TOOL_DESCRIPTION: &str = "Watch a video (local path or URL): `want` picks the view \u{2014} grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; `want: \"file\"` saves the video for the user instead.";
+pub const VIDEO_TOOL_DESCRIPTION: &str = "Watch a video or a live stream (local path or URL): `want` picks the view \u{2014} grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; a live URL captures a new part on every call, by default the last 30 seconds. `want: \"file\"` saves the video for the user instead.";
 
 /// JSON Schema for MCP `tools/list`, kept in sync with [`VideoArgs`].
 pub fn video_input_schema() -> Value {
@@ -315,15 +324,15 @@ pub fn video_input_schema() -> Value {
         "properties": {
             "source": {
                 "type": "string",
-                "description": "Local video file path or URL."
+                "description": "Local video file path or URL. A live URL always captures anew; to look at the same part again, pass the snapshot path from the answer."
             },
             "from": {
                 "anyOf": [{ "type": "string" }, { "type": "number" }],
-                "description": "Window start: seconds (83) or timestamp (\"1:23\", \"1:02:03\"). Omit to start from the beginning."
+                "description": "Window start: seconds (83) or timestamp (\"1:23\", \"1:02:03\"). A negative time counts from the end: \"-5:00\" is the last 5 minutes. Omit to start from the beginning. Live stream: 0 is now, negative is the past that the stream still keeps; without from and until, the last 30 seconds."
             },
             "until": {
                 "anyOf": [{ "type": "string" }, { "type": "number" }],
-                "description": "Window end, same formats. Omit to go to the end of the video."
+                "description": "Window end, same formats. Omit to go to the end of the video. Live stream: `from: 0, until: 60` records the next minute."
             },
             "look": {
                 "type": "string",
@@ -338,7 +347,7 @@ pub fn video_input_schema() -> Value {
             "want": {
                 "type": "string",
                 "enum": Want::ALL,
-                "description": "Which view to return over the window: grids (default \u{2014} frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (metadata and follow-up calls, decoding nothing; for a URL, the qualities a file can have with their sizes, downloading nothing), file (save the video file for the user and return its path; URL only, no window; never hand the user the analysis copy). For a long video, transcript first is the cheapest way to find what is worth looking at."
+                "description": "Which view to return over the window: grids (default \u{2014} frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (metadata and follow-up calls, decoding nothing; for a URL, the qualities a file can have with their sizes, downloading nothing), file (save the video file for the user and return its path; URL only; the whole video, or of a live stream the part that from/until name; never hand the user the analysis copy). For a long video, transcript first is the cheapest way to find what is worth looking at."
             },
             "quality": {
                 "type": "string",
@@ -346,7 +355,7 @@ pub fn video_input_schema() -> Value {
             },
             "allow_large": {
                 "type": "boolean",
-                "description": "Download a file past the size limit. Set it only after an answer named the size."
+                "description": "Download a file past the size limit. Set it only after an answer named the size. Not for a live stream."
             },
             "raw": {
                 "type": "string",
@@ -416,13 +425,23 @@ pub enum VideoBody {
     Saved {
         path: String,
         probe: ProbeSummary,
+        /// When the first and the last picture of a live stream were sent:
+        /// RFC 3339, UTC, whole seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<String>,
         guidance: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
     },
-    /// A download continues in the background; repeat the same call.
+    /// A download or a capture continues in the background.
     Pending {
         message: String,
+        /// The call that gets this capture, to copy verbatim; absent for a
+        /// download, where the same call repeated gets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<VideoArgs>,
     },
     /// The call failed; `error` is the prose, `kind` the machine-readable
     /// class (`bad_input`: fix the arguments; `environment`: this
@@ -512,16 +531,18 @@ mod tests {
             (Some("720p"), at_most(720)),
             (Some("720"), at_most(720)),
         ] {
-            assert_eq!(file(text).intent(), Ok(Intent::File(quality)), "{text:?}");
+            let window = WindowSpec::default();
+            let intent = Intent::File { quality, window };
+            assert_eq!(file(text).intent(), Ok(intent), "{text:?}");
         }
         for junk in ["", "0p", "hd", "720pp"] {
             assert!(file(Some(junk)).intent().is_err(), "{junk:?}");
         }
-        let windowed = VideoArgs {
-            from: Some(TimeValue::Number(60.0)),
+        let shaped = VideoArgs {
+            look: Some(Look::Overview),
             ..file(None)
         };
-        assert!(windowed.intent().is_err(), "it would save the whole video");
+        assert!(shaped.intent().is_err(), "nothing is rendered");
         let view = VideoArgs {
             want: Some(Want::Grids),
             ..file(Some("720p"))
@@ -564,6 +585,7 @@ mod tests {
     fn serializes_status_tags_snake_case() {
         let body = VideoBody::Pending {
             message: "downloading".into(),
+            call: None,
         };
         let v = serde_json::to_value(&body).expect("serializable");
         assert_eq!(v["status"], "pending");

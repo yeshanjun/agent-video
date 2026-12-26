@@ -7,6 +7,7 @@
 
 use super::config::Config;
 use super::fault::Fault;
+use super::fetch::live::LiveInfo;
 use super::fetch::{Dest, DownloadPlan, Rendition, SizeLimit, SourceInfo};
 use super::look::{LookKnobs, preset_for};
 use super::raw::{RawInvocation, RawSubcommand, SanitizedFlags};
@@ -310,26 +311,8 @@ pub fn plan_download(
     let rendition = match dest {
         Dest::Cache => info.analysis,
         Dest::File { quality, .. } => {
-            let fits = |r: &Rendition| match *quality {
-                Quality::Best => true,
-                Quality::AtMost(max) => r.height.is_some_and(|h| h <= max.get()),
-            };
-            let Some(at) = info.files.iter().position(fits) else {
-                let available = match info.files.as_slice() {
-                    [] => "no video formats".to_string(),
-                    files => list(files),
-                };
-                return Err(Fault::bad_input(format!(
-                    "no rendition fits this quality. The source has: {available}. Nothing was \
-                     downloaded."
-                )));
-            };
-            if at + 1 < info.files.len() {
-                smaller = format!(
-                    " A lower quality is smaller: {}.",
-                    list(&info.files[at + 1..])
-                );
-            }
+            let at = pick_file(&info.files, *quality)?;
+            smaller = lower_qualities(&info.files[at + 1..]);
             info.files[at].clone()
         }
     };
@@ -348,7 +331,33 @@ pub fn plan_download(
     })
 }
 
-fn list(files: &[Rendition]) -> String {
+/// The first of `files`, best first, that `quality` allows, or a refusal with
+/// the choices there are.
+pub fn pick_file<R>(files: &[Rendition<R>], quality: Quality) -> Result<usize, Fault> {
+    let fits = |r: &Rendition<R>| match quality {
+        Quality::Best => true,
+        Quality::AtMost(max) => r.height.is_some_and(|h| h <= max.get()),
+    };
+    files.iter().position(fits).ok_or_else(|| {
+        let available = match files {
+            [] => "no video formats".to_string(),
+            files => list(files),
+        };
+        Fault::bad_input(format!(
+            "no rendition fits this quality. The source has: {available}. Nothing was downloaded."
+        ))
+    })
+}
+
+/// The end of a refusal for the size: the renditions below the refused one.
+pub fn lower_qualities<R>(files: &[Rendition<R>]) -> String {
+    match files {
+        [] => String::new(),
+        files => format!(" A lower quality is smaller: {}.", list(files)),
+    }
+}
+
+fn list<R>(files: &[Rendition<R>]) -> String {
     let each: Vec<String> = files
         .iter()
         .map(|r| format!("{} ({})", r.quality(), size_label(r.bytes)))
@@ -392,6 +401,42 @@ pub fn url_plan(source: &str, info: &SourceInfo, cfg: &Config) -> Plan {
         guidance: format!(
             "{}. Nothing was downloaded. Pick a call below (copy the args verbatim).",
             info.headline
+        ),
+        recommended_calls: std::iter::once(watch).chain(files).collect(),
+    }
+}
+
+/// The plan of a live URL: how much of the past there is, and the qualities.
+/// The renditions of `info` are sized for the default part.
+pub fn live_plan(source: &str, info: &LiveInfo, kept: f64) -> Plan {
+    let watch = RecommendedCall {
+        call: VideoArgs::bare(source),
+        note: format!(
+            "watch the last 30 seconds ({}); add want, from, until or look for another part or \
+             view",
+            size_label(info.analysis.bytes)
+        ),
+    };
+    let files = info.files.iter().map(|file| RecommendedCall {
+        call: VideoArgs {
+            want: Some(Want::File),
+            quality: Some(file.quality()),
+            ..VideoArgs::bare(source)
+        },
+        note: format!(
+            "save the last 30 seconds for the user ({}), or the part that from and until name",
+            size_label(file.bytes)
+        ),
+    });
+    Plan {
+        probe: None,
+        guidance: format!(
+            "\"{}\" is live now, and the stream keeps the last {} s of its past. Nothing was \
+             captured. In from and until 0 is now and a negative time is the past: from: 0, \
+             until: 60 records the next minute. One call captures at most 30 minutes, and each \
+             call on the URL captures anew. Pick a call below (copy the args verbatim).",
+            info.title,
+            kept.floor()
         ),
         recommended_calls: std::iter::once(watch).chain(files).collect(),
     }
@@ -702,7 +747,7 @@ mod tests {
             quality: Some(quality.to_string()),
             ..VideoArgs::bare("https://ex.com/v")
         };
-        let Ok(Intent::File(quality)) = args.intent() else {
+        let Ok(Intent::File { quality, .. }) = args.intent() else {
             panic!("a file call");
         };
         let dir = "/keep".into();

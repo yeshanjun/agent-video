@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //! URL sources: report what a URL holds and execute the chosen recipe.
 //!
-//! Two sources exist — direct http(s) media links and yt-dlp site pages —
+//! Two sources of recordings exist — direct http(s) media links and yt-dlp site pages —
 //! walked in that order; the first probe claim wins. [`crate::plan`] chooses,
 //! the server owns paths and cache; a source only knows how to probe and how
-//! to fetch exactly what its recipe describes.
+//! to fetch exactly what its recipe describes. What the probe finds to be live
+//! goes to [`live`].
 //!
 //! Every entry point that touches the network takes a
 //! [`VettedUrl`]: the egress policy has run
 //! before any byte leaves, by construction.
 
 pub mod direct;
+pub mod live;
 pub mod ytdlp;
 
 use std::num::NonZeroU32;
@@ -170,22 +172,29 @@ pub enum Recipe {
     Ytdlp(ytdlp::YtdlpRecipe),
 }
 
-/// One thing a source can deliver.
+/// One thing a source can deliver, and the recipe `R` that gets it.
 #[derive(Debug, Clone)]
-pub struct Rendition {
+pub struct Rendition<R = Recipe> {
     /// `None` = the source reports no height.
     pub height: Option<u32>,
     /// Best-effort size; `None` = unknown.
     pub bytes: Option<u64>,
-    pub recipe: Recipe,
+    pub recipe: R,
 }
 
-impl Rendition {
+impl<R> Rendition<R> {
     /// The `quality` argument that picks this file.
     pub fn quality(&self) -> String {
         self.height
             .map_or_else(|| "best".to_string(), |h| format!("{h}p"))
     }
+}
+
+/// What a URL is.
+#[derive(Debug, Clone)]
+pub enum Probed {
+    Recording(SourceInfo),
+    Live(live::LiveInfo),
 }
 
 /// Probe outcome of one source.
@@ -341,26 +350,26 @@ pub enum Attempt {
 /// error on a real media link must not be misdiagnosed as "install yt-dlp".
 /// The combined kind is the join of both faults (`combine_kinds`).
 ///
-/// A source answers `None` for a live stream, which is refused here: its
-/// download never ends by itself, and a cached copy would serve old pictures.
-pub fn probe_url(url: &VettedUrl, cfg: &Config, relay: &PolicyRelay) -> Result<SourceInfo, Fault> {
-    direct::probe(url, cfg, relay)
-        .or_else(|direct| {
-            ytdlp::probe(url, cfg, relay).map_err(|yt| {
-                Fault::new(
-                    combine_kinds(yt.kind, direct.kind),
-                    format!("{yt}\nProbing it as a direct media link also failed: {direct}"),
-                )
-            })
-        })?
-        .ok_or_else(live_stream)
-}
-
-pub(crate) fn live_stream() -> Fault {
-    Fault::bad_input(
-        "this source is a live stream, and live streams are not supported now. Nothing was \
-         downloaded.",
-    )
+/// A refusal of [`ytdlp::site_info`] is the answer about the source, so the
+/// failure of the direct probe does not blur it.
+pub fn probe_url(url: &VettedUrl, cfg: &Config, relay: &PolicyRelay) -> Result<Probed, Fault> {
+    let direct = match direct::probe(url, cfg, relay) {
+        Ok(Some(info)) => return Ok(Probed::Recording(info)),
+        Ok(None) => {
+            return Err(Fault::bad_input(
+                "this link is one endless stream of bytes. Live streams are supported only as HLS \
+                 (an .m3u8 playlist). Nothing was downloaded.",
+            ));
+        }
+        Err(direct) => direct,
+    };
+    let doc = ytdlp::probe(url, cfg, relay).map_err(|yt| {
+        Fault::new(
+            combine_kinds(yt.kind, direct.kind),
+            format!("{yt}\nProbing it as a direct media link also failed: {direct}"),
+        )
+    })?;
+    ytdlp::site_info(&doc, cfg.download.analysis_max_height.get())
 }
 
 /// When both sources fail, pick the class of the cheapest fruitful next
@@ -460,8 +469,52 @@ fn check_opens(staged: &Path) -> Result<(), Fault> {
         })
 }
 
+/// A per-writer staging directory in the cache: two jobs on
+/// the same URL would otherwise share yt-dlp's output template and interleave
+/// writes into one `.part`, and a stopped job would leave its pieces. Named
+/// by the cache's staging grammar ([`crate::cache::naming::staging_dir_name`]).
+/// Removed on drop; a crash leaves it for
+/// [`crate::cache::Cache::evict`]'s stale-staging sweep.
+struct StagingDir {
+    path: PathBuf,
+}
+
+impl StagingDir {
+    fn create(parent: &Path, key: &str) -> Result<Self, Fault> {
+        let path = parent.join(super::cache::naming::staging_dir_name(key));
+        std::fs::create_dir_all(&path)
+            .map_err(|e| Fault::environment(format!("cannot create a staging directory: {e}")))?;
+        Ok(StagingDir { path })
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Sync a staged file before its rename: neither yt-dlp nor libav does, and a
+/// crash could publish a name whose bytes are still in the page cache.
+/// Best-effort: a refused fsync is not worth failing a finished download over.
+fn sync(path: &Path) {
+    let _ = std::fs::File::open(path).and_then(|file| file.sync_all());
+}
+
+/// `dest` and its variants (`name.ext`, `name (1).ext`, …), to take the first
+/// free one of.
+pub(crate) fn free_names(dest: &Path) -> impl Iterator<Item = PathBuf> {
+    let ext = dest.extension().and_then(|e| e.to_str());
+    let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+    (0..100).map(move |n| match (n, ext) {
+        (0, _) => dest.to_path_buf(),
+        (n, Some(ext)) => dest.with_file_name(format!("{stem} ({n}).{ext}")),
+        (n, None) => dest.with_file_name(format!("{stem} ({n})")),
+    })
+}
+
 /// Move a finished download to `dest`, or to the first free variant of it
-/// (`name.ext`, `name (1).ext`, …): a file of the user is never overwritten.
+/// ([`free_names`]): a file of the user is never overwritten.
 ///
 /// The name is claimed with `create_new`, so two downloads cannot both take
 /// it; the move then replaces the empty claim. A target on
@@ -470,14 +523,7 @@ pub(crate) fn move_to_free_name(from: &Path, dest: &Path) -> Result<PathBuf, Fau
     let refused = |verb: &str, path: &Path, e: std::io::Error| {
         Fault::environment(format!("cannot {verb} {}: {e}", path.display()))
     };
-    let ext = dest.extension().and_then(|e| e.to_str());
-    let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-    for n in 0..100 {
-        let candidate = match (n, ext) {
-            (0, _) => dest.to_path_buf(),
-            (n, Some(ext)) => dest.with_file_name(format!("{stem} ({n}).{ext}")),
-            (n, None) => dest.with_file_name(format!("{stem} ({n})")),
-        };
+    for candidate in free_names(dest) {
         match std::fs::File::create_new(&candidate) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
