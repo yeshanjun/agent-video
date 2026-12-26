@@ -9,7 +9,7 @@
 mod support;
 
 use agent_video_core::config::Overrides;
-use agent_video_core::event::Discard;
+use agent_video_core::event::{Discard, Event, EventSink};
 use agent_video_core::media::Stop;
 use agent_video_core::media::audio::{AudioChunk, AudioSamples, WHISPER_SAMPLE_RATE};
 use agent_video_core::media::clip::{Recording, record_clip};
@@ -76,6 +76,7 @@ fn run_process(
     overrides: Overrides,
     subs: SubtitleSource<'_>,
     window: Option<Window>,
+    events: &dyn EventSink,
 ) -> wire::Metadata {
     let dir = support::fresh_output_dir(tag);
     let cfg = support::config(2048, overrides);
@@ -89,7 +90,7 @@ fn run_process(
             subs,
             window,
             stop: Stop::new(),
-            events: &Discard,
+            events,
         },
     )
     .expect("process succeeds on the synthesized fixture");
@@ -181,6 +182,7 @@ fn bounds_every_key_frame_timestamp_by_the_duration() {
         Overrides::default(),
         SubtitleSource::Auto,
         None,
+        &Discard,
     );
     for grid in &meta.grids {
         for kf in &grid.key_frames {
@@ -206,6 +208,7 @@ fn window_bounds_every_timestamp() {
         Overrides::default(),
         SubtitleSource::Auto,
         Some(window),
+        &Discard,
     );
     assert!(!meta.grids.is_empty(), "windowed run still produces grids");
     let inside = |ts: f32| (1.0 - ROUNDING..=4.0 + ROUNDING).contains(&ts);
@@ -225,6 +228,39 @@ fn window_bounds_every_timestamp() {
 }
 
 #[test]
+fn long_chunks_keep_seven_second_keyframes_without_fixed_fps_fallback() {
+    #[derive(Default)]
+    struct AdaptiveGap(std::sync::OnceLock<f32>);
+
+    impl EventSink for AdaptiveGap {
+        fn event(&self, event: Event<'_>) {
+            match event {
+                Event::AdaptiveMode { max_gap, .. } => {
+                    self.0.get_or_init(|| max_gap);
+                }
+                Event::AdaptiveFallbackFixedFps { .. } => panic!("unexpected {event:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    let fx = require_fixture!(support::fixtures::fixed_gop(70.0, 1, 7));
+    let events = AdaptiveGap::default();
+    run_process(
+        &fx.media,
+        "long-chunk",
+        Overrides {
+            chunk_seconds: Some(686.0),
+            ..Default::default()
+        },
+        SubtitleSource::Auto,
+        None,
+        &events,
+    );
+    assert_eq!(events.0.into_inner(), Some(7.0));
+}
+
+#[test]
 fn fills_grid_from_keyframe_poor_source() {
     let fx = require_fixture!(support::fixtures::keyframe_poor(4.0));
     // Default (adaptive) strategy on a one-keyframe file: the sparse-
@@ -235,6 +271,7 @@ fn fills_grid_from_keyframe_poor_source() {
         Overrides::default(),
         SubtitleSource::Auto,
         None,
+        &Discard,
     );
     assert!(
         !meta.grids.is_empty(),
@@ -252,6 +289,7 @@ fn carries_sidecar_subtitles_into_grids() {
         Overrides::default(),
         SubtitleSource::File(sidecar),
         None,
+        &Discard,
     );
     assert!(
         meta.grids.iter().any(|g| g
@@ -282,6 +320,7 @@ fn both_pipelines(fx: &support::fixtures::Fixture, tag: &str) -> [wire::Metadata
         Overrides::default(),
         SubtitleSource::Auto,
         None,
+        &Discard,
     );
     [support::read_metadata(&dir), processed]
 }
@@ -382,6 +421,7 @@ fn survives_mid_stream_audio_param_change_in_process() {
         Overrides::default(),
         SubtitleSource::Auto,
         None,
+        &Discard,
     );
     let total = meta.total_duration().expect("process document");
     assert!(

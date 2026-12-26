@@ -55,12 +55,17 @@ pub fn h264_talk(duration: f32) -> Option<Fixture> {
 /// `-g 9999 -keyint_min 9999 -sc_threshold 0`: one keyframe in the whole
 /// file, so keyframe-driven strategies have nothing to work with.
 pub fn keyframe_poor(duration: f32) -> Option<Fixture> {
+    fixed_gop(duration, 30, 9999)
+}
+
+/// Video only, with one keyframe every `gop` frames and no scene cuts.
+pub fn fixed_gop(duration: f32, fps: u32, gop: u32) -> Option<Fixture> {
     require_ffmpeg()?;
-    let args: Vec<String> = [
+    let args = strings(&[
         "-f",
         "lavfi",
         "-i",
-        &format!("testsrc2=duration={duration}:size=640x360:rate=30,rotate=t"),
+        &format!("testsrc2=duration={duration}:size=640x360:rate={fps},rotate=t"),
         "-c:v",
         "libx264",
         "-preset",
@@ -68,21 +73,18 @@ pub fn keyframe_poor(duration: f32) -> Option<Fixture> {
         "-pix_fmt",
         "yuv420p",
         "-g",
-        "9999",
+        &gop.to_string(),
         "-keyint_min",
-        "9999",
+        &gop.to_string(),
         "-sc_threshold",
         "0",
-        "poor.mp4",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let dir = cached("keyframe-poor", &args, &["poor.mp4"], |scratch| {
+        "gop.mp4",
+    ]);
+    let dir = cached("fixed-gop", &args, &["gop.mp4"], |scratch| {
         run_ffmpeg(scratch, &args);
     });
     Some(Fixture {
-        media: dir.join("poor.mp4"),
+        media: dir.join("gop.mp4"),
         sidecar: None,
         duration,
     })
