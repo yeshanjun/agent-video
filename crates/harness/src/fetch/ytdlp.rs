@@ -813,13 +813,13 @@ impl<'a> Landing<'a> {
 
     /// Subtitle output template, outside the media's sidecar namespace
     /// (see [`SUBS_INFIX`]); only the analysis copy takes subtitles along.
+    /// yt-dlp puts the language before the extension by itself; its template
+    /// has no field for it.
     fn subtitle_template(&self) -> Option<PathBuf> {
         match self.io {
-            DownloadIo::Cache { key, .. } => Some(
-                self.staging
-                    .path
-                    .join(format!("{key}{SUBS_INFIX}.%(lang)s.%(ext)s")),
-            ),
+            DownloadIo::Cache { key, .. } => {
+                Some(self.staging.path.join(format!("{key}{SUBS_INFIX}.%(ext)s")))
+            }
             DownloadIo::File { .. } => None,
         }
     }
