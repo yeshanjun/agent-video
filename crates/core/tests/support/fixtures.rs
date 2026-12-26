@@ -649,6 +649,60 @@ pub fn repacked(duration: f32, name: &str, tracks: &[&str]) -> Option<Fixture> {
     })
 }
 
+/// Twelve seconds of a live stream as one segment file, whose first picture has the
+/// timestamp `start`. Between seconds 2 and 3 the picture is white and a tone
+/// sounds. Pieces with another `start` show other pictures, which the pipeline does
+/// not take for repeats. The extension of `name` picks the container; `tracks` has
+/// more output options, such as `&["-an"]`.
+pub fn live_piece(name: &str, start: f64, size: &str, tracks: &[&str]) -> Option<Fixture> {
+    require_ffmpeg()?;
+    let mut args = strings(&[
+        "-f",
+        "lavfi",
+        "-i",
+        &format!(
+            "testsrc2=duration=12:size={size}:rate=25,rotate=t+{start},\
+             drawbox=c=white:t=fill:enable='gte(t,2)*lt(t,3)'"
+        ),
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='0.5*sin(2*PI*1000*t)*gte(t,2)*lt(t,3)':s=48000:d=12",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "50",
+        "-c:a",
+        "aac",
+        "-output_ts_offset",
+        &start.to_string(),
+        "-muxdelay",
+        "0",
+        "-muxpreload",
+        "0",
+    ]);
+    if name.ends_with(".mp4") {
+        args.extend(strings(&[
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof+frag_discont",
+        ]));
+    }
+    args.extend(strings(tracks));
+    args.push(name.to_string());
+    let dir = cached("live-piece", &args, &[name], |scratch| {
+        run_ffmpeg(scratch, &args)
+    });
+    Some(Fixture {
+        media: dir.join(name),
+        sidecar: None,
+        duration: 12.0,
+    })
+}
+
 /// The [`h264_talk`] tracks as a DASH manifest, one segment file per track
 /// beside it. `media` is the manifest.
 pub fn dash_manifest(duration: f32) -> Option<Fixture> {

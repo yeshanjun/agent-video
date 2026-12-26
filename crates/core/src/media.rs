@@ -18,6 +18,7 @@ pub mod decode;
 pub mod embedded_subtitle;
 mod orientation;
 mod scale;
+pub mod splice;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
