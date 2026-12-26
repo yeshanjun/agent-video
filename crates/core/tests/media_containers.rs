@@ -40,13 +40,17 @@ fn open_file(path: &Path) -> Result<(), Error> {
     open(path.to_str().expect("test path is utf-8"))
 }
 
-/// Assert `result` is the refusal of a playlist of `kind`, with the way out.
-fn assert_refused_as(result: Result<(), Error>, kind: &str, what: &str) {
+/// Assert `result` is the refusal of an input that is not a media file,
+/// with the way out.
+fn assert_refused(result: Result<(), Error>, what: &str) {
     let err = result.expect_err(&format!("{what} must not open"));
     assert_eq!(err.code, ErrorCode::InputCorrupt, "{what}: {err}");
-    assert!(err.reason.contains(kind), "{what}: names the kind: {err}");
     assert!(
-        err.reason.contains("Save the stream as one media file"),
+        err.reason.contains("playlists and still images do not"),
+        "{what}: says what does not open: {err}"
+    );
+    assert!(
+        err.reason.contains("Save a stream as one file first"),
         "{what}: says what to do instead: {err}"
     );
 }
@@ -72,14 +76,14 @@ fn an_hls_playlist_does_not_open_the_file_it_names() {
     ] {
         let playlist = dir.join(name);
         std::fs::write(&playlist, hls_playlist(&segment)).expect("writing the playlist");
-        assert_refused_as(open_file(&playlist), "an HLS playlist", name);
+        assert_refused(open_file(&playlist), name);
     }
 }
 
 #[test]
 fn a_dash_manifest_does_not_open_its_segments() {
     let fx = require_fixture!(support::fixtures::dash_manifest(6.0));
-    assert_refused_as(open_file(&fx.media), "a DASH manifest", "manifest.mpd");
+    assert_refused(open_file(&fx.media), "manifest.mpd");
 }
 
 #[test]
@@ -90,7 +94,7 @@ fn a_concat_script_does_not_open_the_file_beside_it() {
     std::fs::copy(&fx.media, dir.join("talk.mp4")).expect("copying the fixture");
     let script = dir.join("list.mp4");
     std::fs::write(&script, "ffconcat version 1.0\nfile 'talk.mp4'\n").expect("writing the script");
-    assert_refused_as(open_file(&script), "an ffmpeg concat script", "list.mp4");
+    assert_refused(open_file(&script), "list.mp4");
 }
 
 #[test]
@@ -104,7 +108,7 @@ fn a_session_description_does_not_open() {
          m=video 5004 RTP/AVP 96\na=rtpmap:96 H264/90000\n",
     )
     .expect("writing the description");
-    assert_refused_as(open_file(&sdp), "an SDP session description", "cam.sdp");
+    assert_refused(open_file(&sdp), "cam.sdp");
 }
 
 /// A loopback HTTP server that answers every request with `body` and
@@ -171,7 +175,7 @@ fn a_playlist_url_is_read_and_nothing_it_names_is_fetched() {
     let origin =
         Origin::serve(|port| hls_playlist(&format!("http://127.0.0.1:{port}/segment0.ts")));
     let url = format!("http://127.0.0.1:{}/live.m3u8", origin.port);
-    assert_refused_as(open(&url), "an HLS playlist", "live.m3u8");
+    assert_refused(open(&url), "live.m3u8");
     let requests = origin.requests();
     assert!(
         requests.iter().any(|line| line.contains("/live.m3u8")),
@@ -190,7 +194,7 @@ fn an_rtsp_url_is_refused_without_a_connection() {
     let err = open(&url).expect_err("an RTSP URL must not open");
     // A build without RTSP has no such protocol to refuse a format of.
     if err.code != ErrorCode::ProtocolUnsupported {
-        assert_refused_as(Err(err), "an RTSP stream", "rtsp url");
+        assert_refused(Err(err), "rtsp url");
     }
     let requests = origin.requests();
     assert!(requests.is_empty(), "nothing was sent: {requests:?}");

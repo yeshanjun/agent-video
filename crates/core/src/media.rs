@@ -138,8 +138,7 @@ impl Default for Stop {
 ///
 /// Only the formats in [`MEDIA_CONTAINERS`] open. Anything else — a
 /// playlist, a manifest, a still image — fails with
-/// [`ErrorCode::InputCorrupt`], and a playlist is named as one in the
-/// message.
+/// [`ErrorCode::InputCorrupt`].
 ///
 /// The returned [`InterruptibleInput`] derefs to the plain input context
 /// and owns its clone of the token — nothing leaks per open.
@@ -340,7 +339,12 @@ fn open_error(source: &Source, e: ffmpeg::Error) -> Error {
         // says what opens and does not claim to know the format.
         ffmpeg::Error::Other { errno } if errno == ffmpeg::error::EINVAL => Error::new(
             ErrorCode::InputCorrupt,
-            refusal(source, playlist_kind(source), e),
+            format!(
+                "cannot open {source} as a media container: {e}. Only media files open (mp4, \
+                 mkv, webm, mov, ts, mp3, wav and the like); playlists and still images do \
+                 not. Save a stream as one file first, with yt-dlp or `ffmpeg -i <input> -c \
+                 copy video.mkv`"
+            ),
         ),
         _ => Error::new(
             ErrorCode::InputCorrupt,
@@ -348,80 +352,6 @@ fn open_error(source: &Source, e: ffmpeg::Error) -> Error {
         ),
     };
     err.with_context(ErrorContext::default().with_input(source.as_path()))
-}
-
-/// The message for an input libav turned away with `EINVAL`: a playlist is
-/// named as one and told what to do instead.
-fn refusal(source: &Source, playlist: Option<&str>, e: ffmpeg::Error) -> String {
-    match playlist {
-        Some(kind) => format!(
-            "cannot open {source}: it is {kind}, not a media file, and only files that hold \
-             the media themselves are opened. Save the stream as one media file first (with \
-             yt-dlp, or `ffmpeg -i <input> -c copy video.mkv`) and open that file"
-        ),
-        None => format!(
-            "cannot open {source} as a media container: {e}. Video and audio files open (mp4, \
-             mkv, webm, mov, ts, avi, flv, ogg, mp3, wav and the like); playlists, manifests \
-             and still images do not"
-        ),
-    }
-}
-
-/// How much of a refused local file is read to name its kind.
-const SNIFF_BYTES: u64 = 4096;
-
-/// What kind of playlist a refused input is, for the error message only:
-/// [`MEDIA_CONTAINERS`] has already kept it shut. A local file is judged by
-/// its first bytes, a URL by its spelling.
-fn playlist_kind(source: &Source) -> Option<&'static str> {
-    use std::io::Read;
-    match source {
-        Source::Local(path) => {
-            let mut head = Vec::new();
-            std::fs::File::open(path)
-                .ok()?
-                .take(SNIFF_BYTES)
-                .read_to_end(&mut head)
-                .ok()?;
-            playlist_in(&head)
-        }
-        Source::Remote(url) => playlist_at(url.as_str()),
-    }
-}
-
-/// The playlist kind the first bytes of a file spell, if any.
-fn playlist_in(head: &[u8]) -> Option<&'static str> {
-    let text = String::from_utf8_lossy(head);
-    let text = text.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
-    if text.starts_with("#EXTM3U") {
-        Some("an HLS playlist")
-    } else if text.starts_with("ffconcat version") {
-        Some("an ffmpeg concat script")
-    } else if text.starts_with("v=0\n") || text.starts_with("v=0\r") {
-        Some("an SDP session description")
-    } else if text.contains("<MPD") {
-        Some("a DASH manifest")
-    } else if text.contains("<CompositionPlaylist") {
-        Some("an IMF composition playlist")
-    } else {
-        None
-    }
-}
-
-/// The playlist kind a URL's scheme or file extension spells, if any.
-fn playlist_at(url: &str) -> Option<&'static str> {
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("rtsp:") || lower.starts_with("rtsps:") {
-        return Some("an RTSP stream");
-    }
-    let path = lower.split(['?', '#']).next().unwrap_or("");
-    if path.ends_with(".m3u8") || path.ends_with(".m3u") {
-        Some("an HLS playlist")
-    } else if path.ends_with(".mpd") {
-        Some("a DASH manifest")
-    } else {
-        None
-    }
 }
 
 /// The presentation clock of one opened container: origin at the best video
@@ -838,67 +768,6 @@ mod tests {
             timeline.seek_target(5.0).as_av_time(),
             5 * ffmpeg::ffi::AV_TIME_BASE as i64
         );
-    }
-
-    #[test]
-    fn names_a_playlist_by_its_first_bytes() {
-        for (head, kind) in [
-            (&b"#EXTM3U\n#EXT-X-VERSION:3\n"[..], "an HLS playlist"),
-            (b"\xef\xbb\xbf\r\n#EXTM3U\n", "an HLS playlist"),
-            (
-                b"ffconcat version 1.0\nfile 'a.mp4'\n",
-                "an ffmpeg concat script",
-            ),
-            (
-                b"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n",
-                "an SDP session description",
-            ),
-            (
-                b"<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\">",
-                "a DASH manifest",
-            ),
-            (
-                b"<?xml version=\"1.0\"?><CompositionPlaylist>",
-                "an IMF composition playlist",
-            ),
-        ] {
-            assert_eq!(
-                playlist_in(head),
-                Some(kind),
-                "{}",
-                String::from_utf8_lossy(head)
-            );
-        }
-        for head in [
-            &b"\x00\x00\x00\x20ftypisom"[..],
-            b"\x1a\x45\xdf\xa3",
-            b"v=0.5 notes",
-            b"",
-        ] {
-            assert_eq!(playlist_in(head), None, "{head:?} is not a playlist");
-        }
-    }
-
-    #[test]
-    fn names_a_playlist_url_by_scheme_or_extension() {
-        for (url, kind) in [
-            (
-                "https://cdn.example.com/live/index.m3u8?token=a.mp4",
-                "an HLS playlist",
-            ),
-            ("HTTP://example.com/radio.M3U#top", "an HLS playlist"),
-            ("https://example.com/v/manifest.mpd", "a DASH manifest"),
-            ("rtsp://cam.example.com/1", "an RTSP stream"),
-            ("rtsps://cam.example.com/1.mp4", "an RTSP stream"),
-        ] {
-            assert_eq!(playlist_at(url), Some(kind), "{url}");
-        }
-        for url in [
-            "https://example.com/talk.mp4",
-            "https://example.com/watch?list=a.m3u8",
-        ] {
-            assert_eq!(playlist_at(url), None, "{url}");
-        }
     }
 
     #[test]
