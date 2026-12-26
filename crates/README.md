@@ -96,8 +96,8 @@ plus a `metadata.json` describing each grid, its time range, and its key frames.
 
 The input may be a local media file or the URL of one, over any protocol the
 linked FFmpeg has. It has to hold the media itself: a playlist or manifest (HLS,
-DASH), an RTSP address and a still image do not open, so save such a stream as
-one file first (`yt-dlp -o talk.mp4 <url>`). `--from`/
+DASH), an RTSP address and a still image such as a jpg or png do not open. Save
+a stream as one file first (`yt-dlp -o talk.mp4 <url>`). `--from`/
 `--until`/`--range` seek by timestamp; over `http(s)://` this needs server Range
 support, else it falls back to a sequential read.
 

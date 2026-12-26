@@ -94,7 +94,8 @@ timestamp. Run `agent-video process --help` for the full override set.
 
 The input has to hold the media itself: mp4, mkv, webm, mov, ts and the like.
 A playlist or manifest (HLS `.m3u8`, DASH `.mpd`), an RTSP address and a still
-image do not open. Save such a stream as one file first and pass that file:
+image such as a jpg or png do not open. Save a stream as one file first and
+pass that file:
 
 ```bash
 yt-dlp -o talk.mp4 https://example.com/live/index.m3u8

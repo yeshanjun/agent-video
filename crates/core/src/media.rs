@@ -137,7 +137,7 @@ impl Default for Stop {
 /// pass `&[]` for a plain open.
 ///
 /// Only the formats in [`MEDIA_CONTAINERS`] open. Anything else — a
-/// playlist, a manifest, a still image — fails with
+/// playlist, a manifest, a still image such as a jpg or png — fails with
 /// [`ErrorCode::InputCorrupt`].
 ///
 /// The returned [`InterruptibleInput`] derefs to the plain input context
@@ -341,9 +341,9 @@ fn open_error(source: &Source, e: ffmpeg::Error) -> Error {
             ErrorCode::InputCorrupt,
             format!(
                 "cannot open {source} as a media container: {e}. Only media files open (mp4, \
-                 mkv, webm, mov, ts, mp3, wav and the like); playlists and still images do \
-                 not. Save a stream as one file first, with yt-dlp or `ffmpeg -i <input> -c \
-                 copy video.mkv`"
+                 mkv, webm, mov, ts, mp3, wav and the like); playlists, and still images \
+                 such as jpg and png, do not. Save a stream as one file first, with yt-dlp \
+                 or `ffmpeg -i <input> -c copy video.mkv`"
             ),
         ),
         _ => Error::new(

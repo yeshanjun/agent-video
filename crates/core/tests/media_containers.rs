@@ -46,7 +46,8 @@ fn assert_refused(result: Result<(), Error>, what: &str) {
     let err = result.expect_err(&format!("{what} must not open"));
     assert_eq!(err.code, ErrorCode::InputCorrupt, "{what}: {err}");
     assert!(
-        err.reason.contains("playlists and still images do not"),
+        err.reason
+            .contains("still images such as jpg and png, do not"),
         "{what}: says what does not open: {err}"
     );
     assert!(
@@ -83,7 +84,10 @@ fn an_hls_playlist_does_not_open_the_file_it_names() {
 #[test]
 fn a_dash_manifest_does_not_open_its_segments() {
     let fx = require_fixture!(support::fixtures::dash_manifest(6.0));
-    assert_refused(open_file(&fx.media), "manifest.mpd");
+    // Only the code: a libav built without libxml2 has no DASH demuxer, and
+    // there the manifest fails as an unknown format, with another message.
+    let err = open_file(&fx.media).expect_err("manifest.mpd must not open");
+    assert_eq!(err.code, ErrorCode::InputCorrupt, "manifest.mpd: {err}");
 }
 
 #[test]
