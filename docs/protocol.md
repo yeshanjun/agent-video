@@ -48,8 +48,12 @@ frames, subtitles, and any notices — followed by one image block per grid.
 A view of a URL says that it comes from the analysis copy, and how large that
 copy is. Grids and audio carry that as a notice; `transcript` carries it in
 `guidance`. So does what is wrong with the download: a truncated track is read
-from the file, so every call says it; a problem of the transfer alone (a
-subtitle, the cookie jar) is told once.
+from the file, and missing subtitles are noted beside it, so every call says
+them; a problem of the transfer alone (the cookie jar) is told once.
+
+The subtitles of a site come in a yt-dlp run of their own, after the video:
+one language, picked by `subtitles.preferred_langs`. When that run fails, the
+video is served without them.
 
 Grids over a window, with `strategy: "uniform"`, or of a video with few
 keyframes decode every second they cover, so one call covers at most an hour.

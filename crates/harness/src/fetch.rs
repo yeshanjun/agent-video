@@ -111,10 +111,8 @@ impl RipId {
                     from_browser: _,
                     jar: _,
                 },
-            // Sidecar election among already-downloaded subtitles; the
-            // media bytes — the rip's identity — are untouched, and
-            // sidecars are best-effort decoration that may be absent
-            // entirely ([`Downloaded::warning`]).
+            // The subtitle language changes only the sidecar, not the
+            // media bytes that identify the rip.
             subtitles: _,
         } = cfg;
         // Both cookie fields feed `mode`: any credential source flips the
