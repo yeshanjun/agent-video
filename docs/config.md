@@ -41,7 +41,7 @@ platform-derived.
 
 | Key | Type | Default | Controls |
 |-----|------|---------|----------|
-| `cache` | path | `<cache_dir>/agent-video` | Evictable analysis artifacts: download rips (`downloads/`), probe documents (`probe/`), whisper transcripts (`transcripts/`). Subject to the `[cache]` LRU budget and age sweeps. |
+| `cache` | path | `<cache_dir>/agent-video` | Evictable analysis artifacts: download rips and live snapshots (`downloads/`), probe documents (`probe/`), whisper transcripts (`transcripts/`). Subject to the `[cache]` LRU budget and age sweeps. |
 | `models` | path | `<data_dir>/agent-video/models` | Local ASR weights (SenseVoice + tokens + Silero VAD) provisioned by `install-asr`. Persistent and LRU-exempt — never evicted. |
 | `keep` | path | `<download_dir>` | Landing directory for `want: "file"`, unless the host names another one ([protocol](protocol.md#the-hosts-directory)). Files here belong to the user; the harness never evicts or rewrites them. |
 
@@ -65,8 +65,8 @@ platform-derived.
 | Key | Type | Default | Validation | Controls |
 |-----|------|---------|-----------|----------|
 | `analysis_max_height` | integer | `480` | must be > 0 | Frame-height ceiling for analysis rips (the grid-quality ceiling). A source with nothing at or under it gives its smallest rendition. Part of the rip's cache key, so changing it produces a distinct cache entry rather than serving stale bytes. |
-| `max_bytes` | integer | `1073741824` (1 GiB) | must be > 0 | Size past which a download is refused, or stopped when the size was not known, with the size named. The call repeated with `allow_large: true` goes past it. |
-| `sync_wait_seconds` | integer | `300` | must be > 0 | How long a download may block the `video` call before detaching into the background tracker. Generous by design: for an agent one blocked call is cheaper than a chain of pending polls, each of which costs a full model round trip. |
+| `max_bytes` | integer | `1073741824` (1 GiB) | must be > 0 | Size past which a download is refused, or stopped when the size was not known, with the size named. The call repeated with `allow_large: true` goes past it. For a part of a live stream it always holds: the capture is refused when the bit rate says that it will not fit, and else stops at the limit and keeps what it has. |
+| `sync_wait_seconds` | integer | `300` | must be > 0 | How long a download or a live capture may block the `video` call before detaching into the background tracker. Generous by design: for an agent one blocked call is cheaper than a chain of pending polls, each of which costs a full model round trip. |
 
 ### `[budget]`
 
