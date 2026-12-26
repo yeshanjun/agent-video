@@ -2,12 +2,14 @@
 //! `raw` escape hatch parsing: a strategy bypass, not a safety bypass.
 //!
 //! Enforces the subcommand and plumbing ban, and extracts what budgeting
-//! needs (the implied chunk length).
+//! needs (the implied chunk length and window).
 
 use std::path::PathBuf;
 
-use super::time::ArgError;
+use super::schema::TimeValue;
+use super::time::{ArgError, resolve_window};
 use agent_video_core::config::{DEFAULT_CHUNK_SECONDS, Profile, default_chunk_seconds};
+use agent_video_core::pipeline::parse_range;
 
 /// Server-owned long flags; rejected exact or in clap's `--flag=value`
 /// form. The short `-o` is handled separately ([`forbidden_flag`]) because
@@ -126,9 +128,7 @@ fn find_flag(flags: &[String], name: &str) -> Option<FlagOccurrence> {
 /// The sole occurrence of `name`, or an error when it repeats.
 ///
 /// Core's clap rejects a duplicated flag at spawn, so a repeat must never
-/// feed the budget prediction a value the run would not use — the
-/// cross-crate contract is declared here instead of discovered when core
-/// exits. Only used for flags that stay in the stream and reach core.
+/// feed the budget prediction a value the run would not use.
 fn sole_flag(flags: &[String], name: &str) -> Result<Option<FlagOccurrence>, ArgError> {
     let Some(first) = find_flag(flags, name) else {
         return Ok(None);
@@ -139,6 +139,20 @@ fn sole_flag(flags: &[String], name: &str) -> Result<Option<FlagOccurrence>, Arg
         )));
     }
     Ok(Some(first))
+}
+
+/// The value of a flag that core reads as seconds.
+fn seconds(flags: &[String], name: &str) -> Result<Option<f64>, ArgError> {
+    let Some(occurrence) = sole_flag(flags, name)? else {
+        return Ok(None);
+    };
+    let value = occurrence.value.unwrap_or_default();
+    match value.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(Some(v)),
+        _ => Err(ArgError(format!(
+            "{name} must be a number of seconds, e.g. {name} 90 — got \"{value}\""
+        ))),
+    }
 }
 
 /// The core subcommand a raw string may start with.
@@ -169,6 +183,9 @@ pub struct RawInvocation {
     pub subtitle: Option<PathBuf>,
     /// Chunk length implied by the raw args — the grid-count denominator.
     pub chunk_seconds: f64,
+    /// The window implied by the raw args, not yet held against a duration.
+    pub from: Option<TimeValue>,
+    pub until: Option<TimeValue>,
 }
 
 /// Tokenize a command string: split on whitespace, quotes group.
@@ -236,24 +253,36 @@ pub fn parse_raw(raw: &str) -> Result<RawInvocation, ArgError> {
     // unknown name dies here, with core's own message, instead of running
     // core just to watch it reject the flag.
     let mut chunk_seconds = f64::from(DEFAULT_CHUNK_SECONDS);
-    if let Some(name) = sole_flag(&flags.0, "--profile")?.and_then(|o| o.value) {
+    if let Some(occurrence) = sole_flag(&flags.0, "--profile")? {
+        let name = occurrence.value.unwrap_or_default();
         let profile = name.parse::<Profile>().map_err(|e| ArgError(e.reason))?;
         chunk_seconds = f64::from(default_chunk_seconds(Some(profile)));
     }
-    if let Some(v) = sole_flag(&flags.0, "--chunk-seconds")?
-        .and_then(|o| o.value)
-        .and_then(|s| s.parse::<f64>().ok())
-        && v.is_finite()
-        && v > 0.0
-    {
+    if let Some(v) = seconds(&flags.0, "--chunk-seconds")? {
+        if v == 0.0 {
+            return Err(ArgError("--chunk-seconds must be more than 0".to_string()));
+        }
         chunk_seconds = v;
     }
+    if subcommand == RawSubcommand::Extract {
+        let range = sole_flag(&flags.0, "--range")?.and_then(|o| o.value);
+        parse_range(&range.unwrap_or_default()).map_err(|e| {
+            ArgError(format!(
+                "extract needs --range, e.g. --range 01:23-01:35: {e}"
+            ))
+        })?;
+    }
+    let from = seconds(&flags.0, "--from")?.map(TimeValue::Number);
+    let until = seconds(&flags.0, "--until")?.map(TimeValue::Number);
+    resolve_window(from.as_ref(), until.as_ref(), f64::INFINITY)?;
 
     Ok(RawInvocation {
         subcommand,
         flags,
         subtitle,
         chunk_seconds,
+        from,
+        until,
     })
 }
 
@@ -344,9 +373,21 @@ mod tests {
     }
 
     #[test]
-    fn ignores_invalid_chunk_seconds_value() {
-        let inv = parse_raw("process --chunk-seconds nope").expect("valid");
-        assert_eq!(inv.chunk_seconds, f64::from(DEFAULT_CHUNK_SECONDS));
+    fn rejects_invalid_process_and_extract_arguments() {
+        for raw in [
+            "extract",
+            "extract --range 10-5",
+            "process --profile",
+            "process --chunk-seconds nope",
+            "process --chunk-seconds=",
+            "process --chunk-seconds 0",
+            "process --from 1:23",
+            "process --until -5",
+            "process --from 90 --until 60",
+            "process --from 10 --from=20",
+        ] {
+            assert!(parse_raw(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]
@@ -423,12 +464,6 @@ mod tests {
             "no residue: {:?}",
             inv.flags
         );
-    }
-
-    #[test]
-    fn ignores_equals_form_chunk_seconds_with_empty_value() {
-        let inv = parse_raw("process --chunk-seconds=").expect("valid");
-        assert_eq!(inv.chunk_seconds, f64::from(DEFAULT_CHUNK_SECONDS));
     }
 
     #[test]

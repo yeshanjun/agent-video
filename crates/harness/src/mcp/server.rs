@@ -11,19 +11,22 @@ use std::time::SystemTime;
 
 use rmcp::ErrorData as McpError;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
+    CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
     PaginatedRequestParams, ProgressNotificationParam, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler};
 
 use super::deps::{Notifier, ServerDeps, null_notifier};
-use super::handler::{handle_confirm_call, handle_video_call};
+use super::handler::handle_video_call;
 use super::wire::failed;
 use crate::config::{BaseDirs, load_config};
-use crate::schema::{
-    CONFIRM_TOOL_DESCRIPTION, VIDEO_TOOL_DESCRIPTION, confirm_input_schema, video_input_schema,
-};
+use crate::schema::{VIDEO_TOOL_DESCRIPTION, video_input_schema};
+
+/// Request `_meta` key by which a host names the directory for the file of
+/// this one call. It is not in the tool schema, so a model cannot set it: one
+/// server process can serve many conversations.
+const KEEP_DIR_META: &str = "agent-video/keep_dir";
 
 /// The MCP server: one `video` tool over injected deps.
 pub struct VideoServer {
@@ -48,14 +51,14 @@ impl ServerHandler for VideoServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(vec![
-            tool("video", VIDEO_TOOL_DESCRIPTION, video_input_schema()),
-            tool(
-                "video_confirm",
-                CONFIRM_TOOL_DESCRIPTION,
-                confirm_input_schema(),
-            ),
-        ]))
+        let serde_json::Value::Object(schema) = video_input_schema() else {
+            unreachable!("the input schema is an object by construction");
+        };
+        Ok(ListToolsResult::with_all_items(vec![Tool::new(
+            "video",
+            VIDEO_TOOL_DESCRIPTION,
+            schema,
+        )]))
     }
 
     async fn call_tool(
@@ -63,17 +66,13 @@ impl ServerHandler for VideoServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let handler: Handler = match request.name.as_ref() {
-            "video" => handle_video_call,
-            "video_confirm" => handle_confirm_call,
-            other => {
-                return Ok(failed(&crate::fault::Fault::bad_input(format!(
-                    "unknown tool \"{other}\"; this server exposes \"video\" and \
-                     \"video_confirm\""
-                )))
-                .into());
-            }
-        };
+        if request.name != "video" {
+            return Ok(failed(&crate::fault::Fault::bad_input(format!(
+                "unknown tool \"{}\"; this server exposes \"video\"",
+                request.name
+            )))
+            .into());
+        }
         let args = request.arguments.unwrap_or_default();
 
         // Progress is best-effort; a dead transport must not kill the call.
@@ -100,25 +99,15 @@ impl ServerHandler for VideoServer {
             None => null_notifier(),
         };
 
+        let keep_dir = context.meta.get(KEEP_DIR_META).cloned();
         let deps = Arc::clone(&self.deps);
-        tokio::task::spawn_blocking(move || handler(&args, &deps, &notify))
-            .await
-            .map(CallToolResponse::from)
-            .map_err(|e| McpError::internal_error(format!("handler task failed: {e}"), None))
+        tokio::task::spawn_blocking(move || {
+            handle_video_call(&args, keep_dir.as_ref(), &deps, &notify)
+        })
+        .await
+        .map(CallToolResponse::from)
+        .map_err(|e| McpError::internal_error(format!("handler task failed: {e}"), None))
     }
-}
-
-/// One tool's entry point. Both tools share the shape, so dispatch picks a
-/// function rather than branching through the call path twice.
-type Handler =
-    fn(&serde_json::Map<String, serde_json::Value>, &Arc<ServerDeps>, &Notifier) -> CallToolResult;
-
-/// Build one advertised tool from its published schema.
-fn tool(name: &'static str, description: &'static str, schema: serde_json::Value) -> Tool {
-    let serde_json::Value::Object(schema) = schema else {
-        unreachable!("input schemas are objects by construction");
-    };
-    Tool::new(name, description, schema)
 }
 
 /// Boot the stdio MCP server with production deps; blocks until the client

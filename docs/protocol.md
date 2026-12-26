@@ -1,12 +1,10 @@
 # The `video` tool wire contract
 
-The MCP server exposes two tools: `video`, and `video_confirm`, which redeems a
-consent token. This document is the contract
-its maintainer owns: the argument shape, the response states, the consent-token
-lifecycle, and the fault taxonomy. The source of truth is `crate::schema`
-(argument and body types), `crate::tokens` (consent registry), `crate::plan`
-(decision engine), `crate::mcp::wire` (body → `CallToolResult`), and
-`crate::fault` (fault kinds).
+The MCP server exposes one tool, `video`. This document is the contract its
+maintainer owns: the argument shape, the response states, downloads, and the
+fault taxonomy. The source of truth is `crate::schema` (argument and body
+types), `crate::plan` (decision engine), `crate::mcp::wire` (body →
+`CallToolResult`), and `crate::fault` (fault kinds).
 
 ## Arguments
 
@@ -20,10 +18,10 @@ optional and, when omitted, lets the server pick a lenient default.
 | `until` | same as `from` | Window end; omit = end of video. |
 | `look` | `overview` \| `detailed` \| `read_text` \| `track_motion` | How to look at the window (frame size/density); omit = balanced default. |
 | `strategy` | `adaptive` \| `keyframes` \| `uniform` | Which moments become frames; omit = lenient adaptive. Orthogonal to `look`. |
-| `raw` | string | Expert escape hatch: verbatim core CLI arguments (`process ...` / `extract ...`). Mutually exclusive with every other argument. |
-| `want` | `grids` \| `transcript` \| `audio` \| `plan` | Which view of the window to return; omit = grids. |
-
-`video_confirm` takes `source` and one `token`, both required.
+| `raw` | string | Expert escape hatch: verbatim core CLI arguments (`process ...` / `extract ...`). Mutually exclusive with every other argument except `allow_large`. |
+| `want` | `grids` \| `transcript` \| `audio` \| `plan` \| `file` | Which view of the window to return; omit = grids. `file` saves the video of a URL for the user instead, and takes no window, `look` or `strategy`. |
+| `quality` | `"best"` or a height such as `"720p"` / `"720"` | For `want: "file"` alone: the best rendition, or the best one at or under this height; omit = best. |
+| `allow_large` | boolean | Download past `download.max_bytes`. |
 
 The published JSON Schema advertises `additionalProperties: false`, but clients
 do not reliably enforce it, so the server re-checks the argument whitelist
@@ -38,14 +36,24 @@ return a text block followed by media blocks, not a tagged body.
 
 | `status` | Shape | Meaning | What the caller does |
 |----------|-------|---------|----------------------|
-| `plan` | `probe`, `guidance`, `recommended_calls` | Probe-only summary plus ready-to-paste follow-up calls. Returned after an analysis download completes — never in front of a local file, which is decoded on the spot. | Pick a recommended call and copy its args verbatim, or answer from the metadata alone. |
+| `plan` | `probe`, `guidance`, `recommended_calls` | The product of `want: "plan"`: metadata plus ready-to-paste follow-up calls. For a URL, `probe` is absent, nothing is downloaded, and the calls are the watch call and one `want: "file"` call for each rendition, with its size in the note. | Pick a recommended call and copy its args verbatim, or answer from the metadata alone. |
 | `transcript` | `transcript`, `guidance`, `recommended_calls` | The product of `want: "transcript"`: the whole transcript as `MM:SS text` cue lines. It is also cached and rides along with every grid afterwards, sliced per grid. | Read the text; render grids to pair it with frames. |
-| `confirm_required` | `consequence`, `tokens` | The request needs explicit consent: an over-budget render, a large download. Each token carries an `effect` line spelling out what redeeming it does. | Call `video_confirm` with the same `source` and one token. |
-| `pending` | `message` | A download continues in the background after the sync grace window elapsed. | Call again with just the same source to poll; the result is served once it finishes. |
+| `saved` | `path`, `probe`, `guidance`, `warning` | The product of `want: "file"`: a video file that belongs to the user. `warning` is there when something is wrong with it. | Hand the path over. |
+| `pending` | `message` | A download continues in the background after the sync grace window elapsed. | Repeat the same call; it answers with its own view once the download is there. |
 | `failed` | `error`, `kind` | The call failed. `error` is model-presentable prose; `kind` is the machine-readable class (see fault taxonomy). This is the one body rendered as an MCP *error* result. | Branch on `kind`: fix arguments, tell the user, retry, or report a bug. |
 
 A ready grid response (not a `VideoBody`) carries one text block — ranges, key
 frames, subtitles, and any notices — followed by one image block per grid.
+
+A view of a URL says that it comes from the analysis copy, and how large that
+copy is. Grids and audio carry that as a notice; `transcript` carries it in
+`guidance`. So does what is wrong with the download: a truncated track is read
+from the file, so every call says it; a problem of the transfer alone (a
+subtitle, the cookie jar) is told once.
+
+Grids over a window, with `strategy: "uniform"`, or of a video with few
+keyframes decode every second they cover, so one call covers at most an hour.
+A longer one is `bad_input` and names that limit.
 
 ### The audio clip
 
@@ -65,45 +73,46 @@ sound, not a rendering of the transcript.
 
 ### The probe summary
 
-`plan` and the download follow-ups embed a `ProbeSummary`. Its
+`plan` (of a local file) and `saved` embed a `ProbeSummary`. Its
 field names are the wire contract and stay camelCase where the TS harness set
 the precedent (`sizeBytes`). An unknown size is *absent* on the wire, never a
 fake `0`. `subtitles` lists human-readable descriptions (e.g.
 `embedded #0 (eng, subrip)`, or `transcript (whisper)` once one is cached).
 
-## Consent-token lifecycle
+## Downloads
 
-Consent tokens live in an in-memory registry (`crate::tokens::Tokens`) scoped
-to one MCP stdio session. The design is three invariants:
+The first call on a URL downloads what it needs and answers with the view of its
+own arguments. A call waits on the job that already runs for the same source and
+destination, else it takes the copy an earlier one left, else it probes the URL
+and starts a job. Two calls that wait on one job both get their view.
 
-1. **Commit on offer.** When policy decides a call needs consent, it emits
-   token-less offer drafts; committing them to the registry mints each token
-   and returns the completed offers that render into the `confirm_required`
-   body — "the model saw it" and "it is redeemable" are one event, from one
-   commit, so the wire rendering and the registry entry cannot drift apart.
-   Offers are keyed by `source`; one live offer set per source.
+- **Size.** `download.max_bytes` says when an answer stops to name the size. An
+  estimate over it starts nothing; an unknown or wrong estimate is caught while
+  the bytes arrive, all streams counted together, and every partial file is
+  removed. Both refusals are `bad_input` and name `allow_large: true`, which
+  passes the limit.
+- **Live streams** are not supported: the probe refuses them as `bad_input`, with
+  or without `allow_large`.
+- **Files for the user** land in `paths.keep`. A download is staged in the cache and
+  renamed when it is complete; an existing file is never overwritten. The same
+  call repeated answers with the same file while it exists unchanged, for as
+  long as the server runs.
+- **A file that does not open as a video**, such as an error page behind a media
+  link, is `bad_input`, and nothing is kept.
 
-2. **Idempotent redemption.** Redeeming a token returns the authorized action
-   but does not consume the offer. A token stays valid until a newer plan for
-   the same source replaces it, so a failed or repeated confirmation never strands
-   the model with a stale token, and sibling tokens in the same offer set
-   survive when one is picked. This is safe because the executed actions are
-   themselves idempotent: a re-confirmed analysis download serves the rip that
-   already landed instead of fetching it again.
+### The host's directory
 
-3. **A new plan supersedes.** Committing a fresh offer set for a source
-   wholesale replaces the prior one. A token from the superseded plan is then
-   unknown, and redeeming it is rejected with a hint to call `video` again for
-   the current plan and its tokens.
+A host whose one server process serves many conversations can name another
+directory for one call, in the `_meta` of the `tools/call` request:
 
-A token authorizes exactly the plan and source it was issued for. Redeeming a
-token against a different source fails. Tokens are opaque: the registry mints
-them from a session-local counter (so distinct plans can never alias), it keys
-on them, and nothing parses them.
+```json
+{ "name": "video", "arguments": { "source": "https://…", "want": "file" },
+  "_meta": { "agent-video/keep_dir": "/srv/conversations/42/media" } }
+```
 
-Consent is a tool of its own because redeeming a token is a different act from
-asking for a view: the tool name carries the difference, so no combination of
-arguments can mix the two.
+It must be an absolute path, else the call is `bad_input`. It is not in the tool
+schema, so a model cannot set it. Two directories, like two qualities, are two
+downloads.
 
 ## Fault classification
 
@@ -114,15 +123,15 @@ deliberately coarser than core's `ErrorCode`: anything finer is prose in the
 
 | `kind` | Who fixes it | Semantics | Caller's move |
 |--------|--------------|-----------|---------------|
-| `bad_input` | the caller | The source or arguments are wrong — a missing file, a bad range, a stale token, corrupt or out-of-bounds input. Retrying the identical call cannot succeed. | Fix the arguments or the source and call again. |
+| `bad_input` | the caller | The source or arguments are wrong — a missing file, a bad range, a download past the size limit, corrupt or out-of-bounds input. Retrying the identical call cannot succeed. | Fix the arguments or the source and call again. |
 | `environment` | the user | This installation lacks a capability (a protocol not compiled in, a missing decoder, absent yt-dlp or whisper weights) or the machine refuses (permissions, disk). | Tell the user; do not blindly retry. |
 | `transient` | nobody | Plausibly a passing condition — network, a remote server, a stalled child. Retrying may succeed. This is the only retriable kind. | Retry, possibly after a delay. A download reports this only after retrying itself (see below), so the delay it names is the advice, not a formality. |
 | `internal` | us | A bug in agent-video: the harness built core's arguments wrong, core output failed to parse, an uncoded child exit or a signal. | Report it; retrying is unlikely to help. |
 
 ### Downloads retry themselves before they fail
 
-A retry that costs the model a fresh `video_confirm` costs a full consent round-trip,
-so downloads spend their own retries first. A flaky CDN backend that serves a
+A retry that the model makes costs a full round trip, so downloads spend their
+own retries first. A flaky CDN backend that serves a
 truncated object is the motivating case: the shortfall — whether the transfer
 stopped before its advertised length or the landed container's tracks stop
 early — is the same fact under one type, and its only cure is re-running
@@ -134,8 +143,8 @@ heartbeats the tracker while it waits, so a caller that has detached keeps
 seeing honest `pending` bodies. What reaches the caller is the *outcome of the
 ladder*: a complete rip, or a `transient` fault naming how many attempts were
 spent over how long and what the shortfall was. An incomplete rip that landed
-anyway is served with a warning rather than withheld — and a `keep` download is
-never silently re-fetched, since that file belongs to the user.
+anyway is served with a warning rather than withheld — and a file for the user
+is not fetched a second time, which would put another one beside it.
 
 ### How core errors cross the boundary
 

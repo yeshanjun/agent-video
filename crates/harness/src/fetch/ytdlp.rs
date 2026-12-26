@@ -7,24 +7,28 @@
 //! `--progress-template` for progress, `--print after_move:filepath` for the
 //! final path; the human progress bar is never parsed.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::{Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SourceInfo};
+use super::{
+    Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SizeLimit, SourceInfo, check_opens,
+    move_to_free_name,
+};
 use crate::config::Config;
 use crate::cookies::CookieHandle;
 use crate::fault::Fault;
 use crate::netguard::VettedUrl;
 use crate::relay::PolicyRelay;
 
+use document::analysis_recipe;
+
 mod document;
 
-pub use document::{
-    KEEP_TIER_LIMIT, KeepTier, SiteUrlInfo, YtdlpFormat, YtdlpJson, site_info, site_source_info,
-};
+pub use document::{YtdlpFormat, YtdlpJson, site_info};
 
 const INSTALL_HINT: &str = "yt-dlp not found on PATH — install it (https://github.com/yt-dlp/yt-dlp) to handle \
      site URLs, or download the video manually and pass the local file path as source";
@@ -32,10 +36,22 @@ const INSTALL_HINT: &str = "yt-dlp not found on PATH — install it (https://git
 /// Recipe carried by yt-dlp download plans.
 #[derive(Debug, Clone, PartialEq)]
 pub struct YtdlpRecipe {
-    /// yt-dlp `-f` format selector, decided at offer time.
+    /// yt-dlp `-f` format selector.
     pub format: String,
-    /// Also fetch subtitle sidecars (analysis copy only).
-    pub subs: bool,
+    /// yt-dlp `-S` order that `format` picks by, ahead of the preferences of
+    /// the site; `None` = its own.
+    pub sort: Option<String>,
+}
+
+impl YtdlpRecipe {
+    fn args(&self) -> impl Iterator<Item = String> {
+        let format = ["-f".to_string(), self.format.clone()];
+        let sort = self
+            .sort
+            .clone()
+            .map(|by| ["--format-sort-force".to_string(), "-S".to_string(), by]);
+        format.into_iter().chain(sort.into_iter().flatten())
+    }
 }
 
 // ── sidecar promotion ──
@@ -290,12 +306,17 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(60);
 /// Assemble the `yt-dlp -J` probe arguments, routing every connection
 /// through the relay with `--proxy`. Extracted so a test can assert the
 /// proxy is wired without spawning yt-dlp.
-fn probe_args(url: &VettedUrl, relay: &PolicyRelay, cookies: &CookieHandle) -> Vec<String> {
-    let mut args: Vec<String> = ["-J", "--no-playlist", "--proxy"]
+fn probe_args(
+    url: &VettedUrl,
+    analysis: &YtdlpRecipe,
+    relay: &PolicyRelay,
+    cookies: &CookieHandle,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-J", "--no-playlist", "--proxy", &relay.url()]
         .into_iter()
         .map(String::from)
         .collect();
-    args.push(relay.url());
+    args.extend(analysis.args());
     args.extend(cookies.args());
     args.push(url.as_str().to_string());
     args
@@ -319,11 +340,22 @@ fn set_proxy_env(cmd: &mut Command, relay: &PolicyRelay) {
     }
 }
 
-/// Probe a site page: `yt-dlp -J` reduced through [`site_info`].
-pub fn probe(url: &VettedUrl, cfg: &Config, relay: &PolicyRelay) -> Result<SourceInfo, Fault> {
+/// Probe a site page: `yt-dlp -J` reduced through [`site_info`]. `None` = a
+/// live stream.
+pub fn probe(
+    url: &VettedUrl,
+    cfg: &Config,
+    relay: &PolicyRelay,
+) -> Result<Option<SourceInfo>, Fault> {
     let cookies = acquire_cookies(cfg)?;
     let mut cmd = Command::new("yt-dlp");
-    cmd.args(probe_args(url, relay, &cookies));
+    let max_height = cfg.download.analysis_max_height.get();
+    cmd.args(probe_args(
+        url,
+        &analysis_recipe(max_height),
+        relay,
+        &cookies,
+    ));
     set_proxy_env(&mut cmd, relay);
     let out = crate::proc::output_with_deadline(&mut cmd, PROBE_DEADLINE).map_err(spawn_error)?;
     // Even a probe rotates cookies on some sites; adopt them whatever the
@@ -361,10 +393,7 @@ pub fn probe(url: &VettedUrl, cfg: &Config, relay: &PolicyRelay) -> Result<Sourc
         )));
     }
     let doc = parse_probe_doc(&out.stdout.bytes)?;
-    Ok(site_source_info(
-        &site_info(&doc, cfg.download.analysis_max_height.get()),
-        cfg,
-    ))
+    Ok(site_info(&doc, max_height))
 }
 
 /// Parse the `-J` document. A parse failure keeps the serde error — the
@@ -406,8 +435,8 @@ enum Pulse {
     Bytes,
     /// Any other output line. Resets only the silence clock.
     Chatter,
-    /// The downloader is unwinding: kill the child now. Sent only by
-    /// [`WatchdogGuard`]'s `Drop`.
+    /// Kill the child now: the size limit is passed, or the downloader is
+    /// unwinding ([`WatchdogGuard`]).
     Abort,
 }
 
@@ -457,7 +486,7 @@ enum ChildOutcome {
     Expired,
     /// Closed both pipes but did not exit within [`REAP_GRACE`]; killed.
     Unreaped,
-    /// Killed on [`Pulse::Abort`]: the downloader unwound mid-flight.
+    /// Killed on [`Pulse::Abort`].
     Aborted,
 }
 
@@ -520,8 +549,8 @@ fn watch_child(
 
 /// Pins the child's lifetime to the download call. The tracker
 /// (`crate::mcp::tracker`) re-admits a URL's slot the moment this thread's
-/// reporter drops, so a child that outlives its call would race the retry
-/// on the same output paths — the keep directory has no per-job staging.
+/// reporter drops, so a child that outlives its call would run beside the
+/// retry, writing into a staging directory that is already gone.
 /// A normal path takes the watchdog's verdict through [`Self::join`]; an
 /// unwind (a panicking progress callback) reaches `Drop`, which orders the
 /// kill and waits for it before the unwinding continues.
@@ -571,7 +600,7 @@ impl Drop for WatchdogGuard {
 }
 
 const PROGRESS_PREFIX: &str = "AVDL ";
-const PROGRESS_TEMPLATE: &str = "download:AVDL %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s";
+const PROGRESS_TEMPLATE: &str = "download:AVDL %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(info.format_id)s";
 
 /// Sentinel marking the one stdout line that names the media's final path.
 /// stdout mixes progress, this, and yt-dlp's chatter; each is recognized by
@@ -583,8 +612,7 @@ const FILEPATH_PREFIX: &str = "AVFP ";
 /// channel means adding a variant, not widening a default.
 #[derive(Debug, PartialEq)]
 enum Line<'a> {
-    /// A `--progress-template` line: bytes moved, total when known.
-    Progress(u64, Option<u64>),
+    Progress(Progress<'a>),
     /// The `--print after_move:` line: the media's final path.
     Filepath(&'a str),
     /// Anything else yt-dlp says. Never a path, always a diagnostic.
@@ -593,8 +621,8 @@ enum Line<'a> {
 
 /// Classify one stdout line by its sentinel.
 fn classify(line: &str) -> Line<'_> {
-    if let Some((downloaded, total)) = parse_progress(line) {
-        return Line::Progress(downloaded, total);
+    if let Some(progress) = parse_progress(line) {
+        return Line::Progress(progress);
     }
     match line.strip_prefix(FILEPATH_PREFIX) {
         Some(path) => Line::Filepath(path.trim()),
@@ -602,8 +630,18 @@ fn classify(line: &str) -> Line<'_> {
     }
 }
 
+/// A `--progress-template` line: how far one stream of the download is.
+#[derive(Debug, PartialEq)]
+struct Progress<'a> {
+    downloaded: u64,
+    /// `None` = the source tells no size.
+    total: Option<u64>,
+    /// yt-dlp's format id.
+    stream: &'a str,
+}
+
 /// Parse one `--progress-template` line; `None` for foreign lines.
-pub fn parse_progress(line: &str) -> Option<(u64, Option<u64>)> {
+fn parse_progress(line: &str) -> Option<Progress<'_>> {
     let rest = line.strip_prefix(PROGRESS_PREFIX)?;
     let mut fields = rest.split_whitespace();
     let num = |s: Option<&str>| -> Option<u64> {
@@ -618,41 +656,37 @@ pub fn parse_progress(line: &str) -> Option<(u64, Option<u64>)> {
     let downloaded = num(fields.next())?;
     let total = num(fields.next());
     let estimate = num(fields.next());
-    Some((downloaded, total.or(estimate)))
+    Some(Progress {
+        downloaded,
+        total: total.or(estimate),
+        stream: fields.next().unwrap_or_default(),
+    })
 }
 
-/// A per-writer staging directory inside the shared cache: two jobs on the
-/// same URL would otherwise share yt-dlp's output template and interleave
-/// writes into one `.part`. Named by the cache's staging grammar
-/// ([`crate::cache::naming::staging_dir_name`]); results are adopted into
-/// the cache by per-file renames, last writer winning (equal keys mean
-/// equal recipes). Removed on drop; a crash leaves it for
+/// A per-writer staging directory in the cache: two jobs on
+/// the same URL would otherwise share yt-dlp's output template and interleave
+/// writes into one `.part`, and a stopped job would leave its pieces. Named
+/// by the cache's staging grammar ([`crate::cache::naming::staging_dir_name`]).
+/// Removed on drop; a crash leaves it for
 /// [`crate::cache::Cache::evict`]'s stale-staging sweep.
 struct StagingDir {
     path: PathBuf,
 }
 
 impl StagingDir {
-    fn create(parent: &Path, key: &super::RipKey) -> std::io::Result<Self> {
+    fn create(parent: &Path, key: &str) -> std::io::Result<Self> {
         let path = parent.join(crate::cache::naming::staging_dir_name(key));
         std::fs::create_dir_all(&path)?;
         Ok(StagingDir { path })
     }
 
-    /// Move every staged file up into `dest_dir`; the media named by
-    /// `filepath` (yt-dlp's report, inside staging) maps to its final path.
-    ///
-    /// Each file is fsynced before its rename — yt-dlp does not sync, so
-    /// without this a crash after adoption could publish a cache name whose
-    /// bytes are still in the page cache. Best-effort: a platform refusing
-    /// fsync on a read-only handle degrades to plain rename durability,
-    /// which is not worth failing a finished download over.
+    /// Move every staged file up into the cache at `dest_dir`; the media named
+    /// by `filepath` (yt-dlp's report, inside staging) maps to its final path.
+    /// Last writer wins: equal keys mean equal recipes.
     fn adopt_into(&self, dest_dir: &Path, filepath: &Path) -> std::io::Result<PathBuf> {
         for entry in std::fs::read_dir(&self.path)? {
             let entry = entry?;
-            if let Ok(file) = std::fs::File::open(entry.path()) {
-                let _ = file.sync_all();
-            }
+            sync(&entry.path());
             std::fs::rename(entry.path(), dest_dir.join(entry.file_name()))?;
         }
         let name = filepath
@@ -660,6 +694,13 @@ impl StagingDir {
             .ok_or_else(|| std::io::Error::other("yt-dlp reported a nameless filepath"))?;
         Ok(dest_dir.join(name))
     }
+}
+
+/// Sync a staged file before its rename: yt-dlp does not, and a crash could
+/// publish a name whose bytes are still in the page cache. Best-effort: a
+/// refused fsync is not worth failing a finished download over.
+fn sync(path: &Path) {
+    let _ = std::fs::File::open(path).and_then(|file| file.sync_all());
 }
 
 impl Drop for StagingDir {
@@ -709,25 +750,32 @@ fn settle_exit(
 ///
 /// One straight pipeline, destination-blind between its ends: prepare the
 /// `Landing`, assemble `download_args`, pump the child (`run_child`),
-/// judge its verdict (`settle_outcome`), publish (`Landing::publish`).
+/// judge its verdict (`settle_outcome`), publish (`Landing::publish`). A run
+/// that does not get to the end drops the landing, and its files with it.
 pub fn download(
     url: &VettedUrl,
     recipe: &YtdlpRecipe,
     io: DownloadIo<'_>,
+    limit: Option<&SizeLimit>,
     cfg: &Config,
     relay: &PolicyRelay,
     progress: ProgressFn<'_>,
 ) -> Result<Attempt, Fault> {
-    let landing = Landing::prepare(io, recipe.subs)?;
+    let landing = Landing::prepare(io)?;
     let cookies = acquire_cookies(cfg)?;
-    let args = download_args(url, recipe, &landing, relay, &cookies);
-    let run = run_child(&args, relay, progress)?;
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args(download_args(url, recipe, &landing, relay, &cookies));
+    set_proxy_env(&mut cmd, relay);
+    let run = run_child(&mut cmd, limit, progress)?;
     // Whatever the verdict: a normal exit and a graceful abort both saved
     // the staged jar, a hard-killed child left an empty delta. A failed
     // write-back rides the warning channel — the remote session may have
     // rotated past the jar, and the model must hear it from this call, not
     // from the next download's auth failure.
     let jar_warning = commit_cookies(cookies);
+    if let Some(fault) = run.over_limit {
+        return short_or(None, jar_warning, fault);
+    }
     // yt-dlp's own completeness verdict outranks its exit code: a child
     // that never finished the transfer served a short rip, whatever it
     // exited with, and a short rip is the retry loop's business — the
@@ -778,105 +826,67 @@ fn short_or(
 }
 
 /// Where a yt-dlp run's files land and how they are published once the
-/// child settles. Constructed before the spawn and consumed by
-/// `Landing::publish`, so the whole Cache/Keep divergence — staging vs
-/// direct write, subtitle side work, sidecar promotion, adoption — lives
-/// at this type's two ends; the pipeline between (argument assembly,
-/// spawn, watchdog, verdict) is destination-blind.
-enum Landing {
-    /// Per-writer staging inside the shared cache, adopted into `dest_dir`
-    /// once complete, with the preferred subtitle promoted to the rip's
-    /// one sidecar. `subs` mirrors the recipe: it turns on both the
-    /// subtitle templates and the promotion step.
-    Cache {
-        staging: StagingDir,
-        dest_dir: PathBuf,
-        key: super::RipKey,
-        subs: bool,
-    },
-    /// Straight into the keep directory; yt-dlp names the file and no side
-    /// work follows — the file belongs to the user.
-    Keep { dir: PathBuf },
+/// child settles. The whole Cache/File divergence lives at this type's two
+/// ends; the pipeline between is destination-blind.
+struct Landing<'a> {
+    staging: StagingDir,
+    io: DownloadIo<'a>,
 }
 
-impl Landing {
-    fn prepare(io: DownloadIo<'_>, subs: bool) -> Result<Self, Fault> {
+impl<'a> Landing<'a> {
+    fn prepare(io: DownloadIo<'a>) -> Result<Self, Fault> {
         match io {
-            DownloadIo::Cache { dir, key } => {
-                let staging = StagingDir::create(dir, key).map_err(|e| {
-                    Fault::environment(format!("cannot create a staging directory in cache: {e}"))
-                })?;
-                Ok(Landing::Cache {
-                    staging,
-                    dest_dir: dir.to_path_buf(),
-                    key: key.clone(),
-                    subs,
-                })
-            }
-            DownloadIo::Keep { dir } => Ok(Landing::Keep {
-                dir: dir.to_path_buf(),
-            }),
+            DownloadIo::Cache { dir, key } => StagingDir::create(dir, &key.to_string()),
+            DownloadIo::File { staging, .. } => StagingDir::create(staging, "file"),
         }
+        .map(|staging| Landing { staging, io })
+        .map_err(|e| Fault::environment(format!("cannot create a staging directory: {e}")))
     }
 
     /// yt-dlp `-o` output template for the media file.
     fn media_template(&self) -> PathBuf {
-        match self {
-            Landing::Cache { staging, key, .. } => staging.path.join(format!("{key}.%(ext)s")),
-            // The format id keeps renditions apart: yt-dlp treats an
-            // existing file of the same name as already downloaded.
-            Landing::Keep { dir } => dir.join("%(title)s [%(id)s] [%(format_id)s].%(ext)s"),
-        }
+        self.staging.path.join(match self.io {
+            DownloadIo::Cache { key, .. } => format!("{key}.%(ext)s"),
+            // The format id tells two renditions of one video apart.
+            DownloadIo::File { .. } => "%(title)s [%(id)s] [%(format_id)s].%(ext)s".to_string(),
+        })
     }
 
     /// Subtitle output template, outside the media's sidecar namespace
-    /// (see [`SUBS_INFIX`]); cache rips only, and only when asked.
+    /// (see [`SUBS_INFIX`]); only the analysis copy takes subtitles along.
+    /// yt-dlp puts the language before the extension by itself; its template
+    /// has no field for it.
     fn subtitle_template(&self) -> Option<PathBuf> {
-        match self {
-            Landing::Cache {
-                staging,
-                key,
-                subs: true,
-                ..
-            } => Some(
-                staging
-                    .path
-                    .join(format!("{key}{SUBS_INFIX}.%(lang)s.%(ext)s")),
-            ),
-            _ => None,
+        match self.io {
+            DownloadIo::Cache { key, .. } => {
+                Some(self.staging.path.join(format!("{key}{SUBS_INFIX}.%(ext)s")))
+            }
+            DownloadIo::File { .. } => None,
         }
     }
 
-    /// Publish a finished download. Keep files are already final; cache
-    /// rips elect their one sidecar first — adoption must publish a
-    /// complete entry, and a failed election degrades to a warning since
-    /// the media is already on disk — then adopt out of staging.
+    /// Publish a finished download out of staging. The analysis copy elects
+    /// its one sidecar first, so that a complete entry is adopted; a failed
+    /// election is a warning, since the media is already on disk.
     fn publish(
         self,
         filepath: PathBuf,
         warning: Option<String>,
         cfg: &Config,
     ) -> Result<Downloaded, Fault> {
-        match self {
-            Landing::Keep { .. } => Ok(Downloaded {
-                path: filepath,
-                warning,
-            }),
-            Landing::Cache {
-                staging,
-                dest_dir,
-                key,
-                subs,
-            } => {
-                let warning = if subs {
-                    promotion_warning(
-                        promote_subtitle(&staging.path, &key, &cfg.subtitles.preferred_langs),
-                        warning,
-                    )
-                } else {
-                    warning
-                };
-                let path = staging.adopt_into(&dest_dir, &filepath).map_err(|e| {
+        check_opens(&filepath)?;
+        match self.io {
+            DownloadIo::File { dir, .. } => {
+                sync(&filepath);
+                let name = filepath.file_name().unwrap_or("video".as_ref());
+                let path = move_to_free_name(&filepath, &dir.join(name))?;
+                Ok(Downloaded { path, warning })
+            }
+            DownloadIo::Cache { dir, key } => {
+                let promoted =
+                    promote_subtitle(&self.staging.path, key, &cfg.subtitles.preferred_langs);
+                let warning = promotion_warning(promoted, warning);
+                let path = self.staging.adopt_into(dir, &filepath).map_err(|e| {
                     Fault::environment(format!("cannot move the download into the cache: {e}"))
                 })?;
                 Ok(Downloaded { path, warning })
@@ -892,7 +902,7 @@ impl Landing {
 fn download_args(
     url: &VettedUrl,
     recipe: &YtdlpRecipe,
-    landing: &Landing,
+    landing: &Landing<'_>,
     relay: &PolicyRelay,
     cookies: &CookieHandle,
 ) -> Vec<String> {
@@ -914,8 +924,12 @@ fn download_args(
         "1",
         "--progress-template",
         PROGRESS_TEMPLATE,
-        "-f",
-        &recipe.format,
+        // A configuration file of the user can name another downloader. Those
+        // report no progress before the end, which the size limit and the
+        // watchdog live on. A source that yt-dlp's own one cannot take still
+        // goes to ffmpeg.
+        "--downloader",
+        "http,ftp,m3u8,dash:native",
         // Every yt-dlp connection (and its ffmpeg children, via the env
         // set at spawn) routes through the policy relay.
         "--proxy",
@@ -924,6 +938,7 @@ fn download_args(
     .into_iter()
     .map(String::from)
     .collect();
+    args.extend(recipe.args());
     args.push("--print".to_string());
     args.push(format!("after_move:{FILEPATH_PREFIX}%(filepath)s"));
     args.push("-o".to_string());
@@ -962,6 +977,8 @@ struct ChildRun {
     /// yt-dlp's `after_move:` line: the media's final path, ground truth
     /// that the file landed.
     filepath: Option<PathBuf>,
+    /// The refusal that made the watchdog kill the child.
+    over_limit: Option<Fault>,
     /// A failed stdout read — not EOF: a lost filepath line must not be
     /// misdiagnosed as "no file produced".
     read_error: Option<std::io::Error>,
@@ -971,17 +988,14 @@ struct ChildRun {
 /// feed `progress` and the watchdog's byte clock — one parse, one
 /// definition of "moving" — everything else is chatter; stderr drains into
 /// a bounded tail on a helper thread. The watchdog owns the child and
-/// kills it on stall, no-progress, lifetime, or an unwind of this thread
-/// ([`WatchdogGuard`]).
+/// kills it on stall, no-progress, lifetime, `limit`, or an unwind of this
+/// thread ([`WatchdogGuard`]).
 fn run_child(
-    args: &[String],
-    relay: &PolicyRelay,
+    cmd: &mut Command,
+    limit: Option<&SizeLimit>,
     progress: ProgressFn<'_>,
 ) -> Result<ChildRun, Fault> {
-    let mut cmd = Command::new("yt-dlp");
-    set_proxy_env(&mut cmd, relay);
-    let mut child = crate::proc::isolate_group(&mut cmd)
-        .args(args)
+    let mut child = crate::proc::isolate_group(cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1015,6 +1029,9 @@ fn run_child(
     let mut filepath: Option<PathBuf> = None;
     let mut chatter = TailBuf::new(LOG_TAIL_LIMIT);
     let mut read_error: Option<std::io::Error> = None;
+    // yt-dlp counts each stream (video, then audio) from zero.
+    let mut received: HashMap<String, u64> = HashMap::new();
+    let mut over_limit: Option<Fault> = None;
     for line in BufReader::new(stdout_pipe).lines() {
         let line = match line {
             Ok(line) => line,
@@ -1026,9 +1043,23 @@ fn run_child(
         match classify(&line) {
             // The one site that claims byte progress — the same parse feeds
             // the tracker, so both stall clocks agree on what "moving" means.
-            Line::Progress(downloaded, total) => {
+            Line::Progress(line) => {
                 let _ = activity.send(Pulse::Bytes);
-                progress(downloaded, total);
+                let others: u64 = received
+                    .iter()
+                    .filter(|(stream, _)| *stream != line.stream)
+                    .map(|(_, bytes)| bytes)
+                    .sum();
+                received.insert(line.stream.to_string(), line.downloaded);
+                let bytes = others + line.downloaded;
+                progress(bytes, line.total.map(|t| others + t));
+                if let Some(limit) = limit
+                    && over_limit.is_none()
+                    && let Err(fault) = limit.check(bytes, "received")
+                {
+                    let _ = activity.send(Pulse::Abort);
+                    over_limit = Some(fault);
+                }
             }
             Line::Filepath(path) => {
                 let _ = activity.send(Pulse::Chatter);
@@ -1053,6 +1084,7 @@ fn run_child(
         stderr,
         chatter: chatter.into_string(),
         filepath,
+        over_limit,
         read_error,
     })
 }
@@ -1064,24 +1096,22 @@ fn settle_outcome(run: &ChildRun) -> Result<Option<String>, Fault> {
     match &run.outcome {
         ChildOutcome::Stalled => Err(Fault::transient(format!(
             "the download stalled — no output from yt-dlp for {}s — and was aborted; \
-             confirm again to retry",
+             call again to retry",
             STALL_LIMIT.as_secs()
         ))),
         ChildOutcome::NoProgress => Err(Fault::transient(format!(
             "yt-dlp kept producing output but moved no bytes for {}s — likely wedged \
-             in a retry loop — and was aborted; confirm again to retry",
+             in a retry loop — and was aborted; call again to retry",
             NO_PROGRESS_LIMIT.as_secs()
         ))),
         ChildOutcome::Expired => Err(Fault::transient(format!(
             "the download exceeded the {}h lifetime ceiling and was aborted — the \
-             source may be serving impossibly slowly; confirm again to retry",
+             source may be serving impossibly slowly; call again to retry",
             LIFETIME_CEILING.as_secs() / 3600
         ))),
         ChildOutcome::Unreaped => Err(Fault::transient(
             "yt-dlp did not exit after its output closed and was killed",
         )),
-        // Only the guard's Drop sends Abort, and that path discards the
-        // outcome while unwinding — but the type cannot promise it.
         ChildOutcome::Aborted => Err(Fault::transient("the download was aborted mid-flight")),
         ChildOutcome::Exited(status) => {
             let media_landed = run.filepath.as_deref().is_some_and(Path::is_file);
@@ -1093,6 +1123,7 @@ fn settle_outcome(run: &ChildRun) -> Result<Option<String>, Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::tests::VIDEO;
 
     #[cfg(unix)]
     fn exit_status(code: i32) -> ExitStatus {
@@ -1197,10 +1228,6 @@ mod tests {
             classify(&format!("{FILEPATH_PREFIX}/tmp/rip.mp4")),
             Line::Filepath("/tmp/rip.mp4")
         );
-        assert_eq!(
-            classify("AVDL 1024 4096 NA"),
-            Line::Progress(1024, Some(4096))
-        );
     }
 
     #[test]
@@ -1211,16 +1238,15 @@ mod tests {
         cfg.network.allow_private_hosts = true;
         let cookies = acquire_cookies(&cfg).expect("anonymous cookies stage cleanly");
         let url = crate::netguard::vet("https://example.com/watch", &cfg).expect("well-formed");
-        let landing = Landing::prepare(
-            DownloadIo::Keep {
-                dir: Path::new("/keep"),
-            },
-            false,
-        )
-        .expect("keep landing");
+        let dir = temp_dir("file-args");
+        let landing = Landing::prepare(DownloadIo::File {
+            staging: &dir,
+            dir: &dir,
+        })
+        .expect("staging dir");
         let recipe = YtdlpRecipe {
             format: "best".to_string(),
-            subs: false,
+            sort: None,
         };
 
         let args = download_args(&url, &recipe, &landing, &relay, &cookies);
@@ -1237,6 +1263,10 @@ mod tests {
              tell a short transfer from a dead host: {args:?}"
         );
         assert!(!args.iter().any(|a| a == "--quiet"), "{args:?}");
+        assert!(
+            !args.iter().any(|a| a == "--write-subs"),
+            "a file for the user is the video alone: {args:?}"
+        );
     }
 
     #[test]
@@ -1254,31 +1284,6 @@ mod tests {
             is_auth_failure("Traceback: use --cookies for authentication"),
             "no ERROR lines falls back to the full text"
         );
-    }
-
-    #[test]
-    fn probe_args_route_through_the_relay() {
-        let relay = crate::relay::PolicyRelay::start(false).expect("relay starts");
-        let mut cfg =
-            crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        // Skip DNS in `vet` so the test never depends on how a public
-        // hostname resolves on the runner (offline CI, or a resolver that
-        // maps example.com into a non-global range); the arg wiring under
-        // test is independent of the address policy.
-        cfg.network.allow_private_hosts = true;
-        let cookies = acquire_cookies(&cfg).expect("anonymous cookies stage cleanly");
-        let url = crate::netguard::vet("https://example.com/watch", &cfg).expect("well-formed url");
-        let args = probe_args(&url, &relay, &cookies);
-        let proxy_at = args
-            .iter()
-            .position(|a| a == "--proxy")
-            .expect("probe passes --proxy");
-        assert_eq!(
-            args[proxy_at + 1],
-            relay.url(),
-            "--proxy points at the policy relay"
-        );
-        assert_eq!(args.last().expect("url is last"), url.as_str());
     }
 
     #[test]
@@ -1308,40 +1313,21 @@ mod tests {
 
     #[test]
     fn parses_progress_template_lines() {
-        assert_eq!(
-            parse_progress("AVDL 1024 2048 NA"),
-            Some((1024, Some(2048)))
-        );
-        assert_eq!(
-            parse_progress("AVDL 1024 NA 4096"),
-            Some((1024, Some(4096)))
-        );
-        assert_eq!(parse_progress("AVDL 1024 NA NA"), Some((1024, None)));
-        assert_eq!(parse_progress("AVDL 1536.0 NA NA"), Some((1536, None)));
-        assert_eq!(parse_progress("/some/file/path.mp4"), None);
-        assert_eq!(parse_progress("AVDL NA NA NA"), None);
-    }
-
-    #[test]
-    fn keep_template_names_the_rendition() {
-        // yt-dlp skips a download whose output name already exists, so a
-        // name shared across tiers would serve an earlier 360p rip for a
-        // later 1080p request.
-        let landing = Landing::prepare(
-            DownloadIo::Keep {
-                dir: Path::new("/keep"),
-            },
-            false,
-        )
-        .expect("keep landing");
-
-        let template = landing.media_template();
-
-        assert!(
-            template.to_string_lossy().contains("%(format_id)s"),
-            "{}",
-            template.display()
-        );
+        for (line, total) in [
+            ("AVDL 1024 2048 4096 137", Some(2048)),
+            ("AVDL 1024 NA 4096 137", Some(4096)),
+            ("AVDL 1024.0 NA NA 137", None),
+        ] {
+            assert_eq!(
+                classify(line),
+                Line::Progress(Progress {
+                    downloaded: 1024,
+                    total,
+                    stream: "137",
+                })
+            );
+        }
+        assert_eq!(parse_progress("AVDL NA NA NA 137"), None);
     }
 
     fn temp_dir(tag: &str) -> crate::tempdir::TempDir {
@@ -1494,31 +1480,34 @@ mod tests {
     }
 
     #[test]
-    fn download_args_bind_the_output_template_to_dash_o() {
+    fn probe_and_download_share_the_relay_and_analysis_recipe() {
         // Regression: the --proxy pair was once inserted between `-o` and
         // its value, so yt-dlp's parser took "--proxy" as the output
         // template and the relay URL became a positional download target.
         let relay = crate::relay::PolicyRelay::start(false).expect("relay starts");
         let mut cfg =
             crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        cfg.network.allow_private_hosts = true; // skip DNS in `vet`; see probe_args test
+        cfg.network.allow_private_hosts = true; // skip DNS in `vet`
         let cookies = acquire_cookies(&cfg).expect("anonymous cookies stage cleanly");
         let url = crate::netguard::vet("https://example.com/watch", &cfg).expect("well-formed");
         let dir = temp_dir("args");
-        let landing = Landing::prepare(
-            DownloadIo::Cache {
-                dir: &dir,
-                key: &crate::fetch::RipKey::fixture("k"),
-            },
-            true,
-        )
+        let key = crate::fetch::RipKey::fixture("k");
+        let landing = Landing::prepare(DownloadIo::Cache {
+            dir: &dir,
+            key: &key,
+        })
         .expect("staging dir");
-        let recipe = YtdlpRecipe {
-            format: "best".to_string(),
-            subs: true,
-        };
-
+        let recipe = analysis_recipe(480);
+        let probe = probe_args(&url, &recipe, &relay, &cookies);
         let args = download_args(&url, &recipe, &landing, &relay, &cookies);
+        for argv in [&probe, &args] {
+            let proxy = argv.iter().position(|a| a == "--proxy").expect("--proxy");
+            assert_eq!(argv[proxy + 1], relay.url());
+            assert!(argv.windows(2).any(|w| w == ["-f", "bv*+ba/b"]));
+            let sort = ["--format-sort-force", "-S", "height:480"];
+            assert!(argv.windows(3).any(|w| w == sort));
+            assert_eq!(argv.last().expect("url is last"), url.as_str());
+        }
 
         let o = args.iter().position(|a| a == "-o").expect("-o present");
         assert_eq!(
@@ -1526,8 +1515,6 @@ mod tests {
             landing.media_template().to_string_lossy(),
             "-o must be immediately followed by the media template"
         );
-        let proxy = args.iter().position(|a| a == "--proxy").expect("--proxy");
-        assert_eq!(args[proxy + 1], relay.url(), "--proxy names the relay");
         let sub_o = args.iter().rposition(|a| a == "-o").expect("subtitle -o");
         assert_ne!(sub_o, o, "subtitle output gets its own -o");
         assert!(
@@ -1535,59 +1522,20 @@ mod tests {
             "{}",
             args[sub_o + 1]
         );
-        assert_eq!(args.last().expect("url is last"), url.as_str());
-    }
-
-    #[test]
-    fn keep_download_args_skip_subtitle_work() {
-        let relay = crate::relay::PolicyRelay::start(false).expect("relay starts");
-        let mut cfg =
-            crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        cfg.network.allow_private_hosts = true;
-        let cookies = acquire_cookies(&cfg).expect("anonymous cookies stage cleanly");
-        let url = crate::netguard::vet("https://example.com/watch", &cfg).expect("well-formed");
-        let landing = Landing::prepare(
-            DownloadIo::Keep {
-                dir: Path::new("/keep"),
-            },
-            // The recipe never asks for subs on keep downloads; even if it
-            // did, the keep landing has no subtitle template.
-            true,
-        )
-        .expect("keep landing");
-        let recipe = YtdlpRecipe {
-            format: "best".to_string(),
-            subs: true,
-        };
-
-        let args = download_args(&url, &recipe, &landing, &relay, &cookies);
-
-        assert!(!args.iter().any(|a| a == "--write-subs"), "{args:?}");
-        let o = args.iter().position(|a| a == "-o").expect("-o present");
-        assert_eq!(
-            args[o + 1],
-            landing.media_template().to_string_lossy(),
-            "keep template rides -o"
-        );
     }
 
     #[test]
     fn cache_landing_publishes_media_with_promoted_sidecar() {
         let cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
         let dir = temp_dir("landing");
-        let landing = Landing::prepare(
-            DownloadIo::Cache {
-                dir: &dir,
-                key: &crate::fetch::RipKey::fixture("k"),
-            },
-            true,
-        )
+        let key = crate::fetch::RipKey::fixture("k");
+        let landing = Landing::prepare(DownloadIo::Cache {
+            dir: &dir,
+            key: &key,
+        })
         .expect("staging dir");
-        let staging_path = match &landing {
-            Landing::Cache { staging, .. } => staging.path.clone(),
-            Landing::Keep { .. } => unreachable!("cache io prepares a cache landing"),
-        };
-        std::fs::write(staging_path.join("k.mp4"), b"v").expect("write media");
+        let staging_path = landing.staging.path.clone();
+        std::fs::write(staging_path.join("k.mp4"), VIDEO).expect("write media");
         std::fs::write(staging_path.join("k_subs.en.srt"), b"en").expect("write subs");
 
         let downloaded = landing
@@ -1600,44 +1548,67 @@ mod tests {
     }
 
     #[test]
-    fn keep_landing_publishes_the_reported_path_verbatim() {
+    fn a_file_leaves_staging_only_when_it_is_published() {
         let cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        let landing = Landing::prepare(
-            DownloadIo::Keep {
-                dir: Path::new("/keep"),
-            },
-            false,
-        )
-        .expect("keep landing");
+        let dir = temp_dir("file-landing");
+        let landing = Landing::prepare(DownloadIo::File {
+            staging: &dir,
+            dir: &dir,
+        })
+        .expect("staging dir");
+        let staged = landing.staging.path.join("My Video [id].mp4");
+        std::fs::write(&staged, VIDEO).expect("write media");
+        std::fs::write(dir.join("My Video [id].mp4"), b"old").expect("a file of the user");
 
         let downloaded = landing
-            .publish(
-                PathBuf::from("/keep/My Video [id].mp4"),
-                Some("degraded".to_string()),
-                &cfg,
-            )
+            .publish(staged, Some("degraded".to_string()), &cfg)
             .expect("publish");
 
-        assert_eq!(downloaded.path, Path::new("/keep/My Video [id].mp4"));
+        assert_eq!(downloaded.path, dir.join("My Video [id] (1).mp4"));
         assert_eq!(downloaded.warning.as_deref(), Some("degraded"));
+        assert_eq!(std::fs::read_dir(&*dir).expect("dir").count(), 2);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn staging_adoption_publishes_every_file_and_cleans_up() {
-        let dir = temp_dir("adopt");
-        let staging =
-            StagingDir::create(&dir, &crate::fetch::RipKey::fixture("k")).expect("staging");
-        let staging_path = staging.path.clone();
-        std::fs::write(staging_path.join("k.mp4"), b"v").expect("write");
-        std::fs::write(staging_path.join("k.srt"), b"s").expect("write");
+    fn the_size_limit_counts_both_streams_and_leaves_nothing() {
+        let dir = temp_dir("limit");
+        let landing = Landing::prepare(DownloadIo::File {
+            staging: &dir,
+            dir: &dir,
+        })
+        .expect("staging dir");
+        let limit = SizeLimit {
+            max_bytes: 1000,
+            smaller: String::new(),
+        };
+        let mut reports = Vec::new();
+        let started = Instant::now();
+        // The background sleep stands for ffmpeg: it holds the pipes too.
+        let run = run_child(
+            Command::new("sh").current_dir(&landing.staging.path).args([
+                "-c",
+                "echo x > v.part; sleep 60 & echo 'AVDL 400 400 NA v'; echo 'AVDL 500 700 NA a'; \
+                     echo 'AVDL 700 700 NA a'; wait",
+            ]),
+            Some(&limit),
+            &mut |bytes, total| reports.push((bytes, total)),
+        )
+        .expect("spawn sh");
 
-        let reported = staging_path.join("k.mp4");
-        let final_path = staging.adopt_into(&dir, &reported).expect("adopt");
-        assert_eq!(final_path, dir.join("k.mp4"), "reported path maps to dest");
-        assert!(dir.join("k.srt").exists(), "sidecar adopted alongside");
-
-        drop(staging);
-        assert!(!staging_path.exists(), "staging removed once adopted");
+        let fault = run.over_limit.expect("700 + 400 bytes are past 1000");
+        assert_eq!(fault.kind, crate::fault::FaultKind::BadInput);
+        assert!(matches!(run.outcome, ChildOutcome::Aborted));
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "the whole process tree is killed, not waited for"
+        );
+        assert_eq!(
+            reports,
+            [(400, Some(400)), (900, Some(1100)), (1100, Some(1100))]
+        );
+        drop(landing);
+        assert_eq!(std::fs::read_dir(&*dir).expect("dir").count(), 0);
     }
 
     #[test]

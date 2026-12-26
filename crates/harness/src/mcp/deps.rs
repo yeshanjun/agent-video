@@ -2,10 +2,11 @@
 //! Injectable capabilities and the shared per-server state.
 //!
 //! [`ServerDeps`] bundles everything one `video` call needs — config, cache,
-//! token registry, download tracker — behind capability traits so tests swap
+//! download tracker — behind capability traits so tests swap
 //! in fakes without touching the call flow.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13,13 +14,13 @@ use crate::cache::Cache;
 use crate::config::Config;
 use crate::core_run::{CoreRunner, SelfSpawn};
 use crate::fault::Fault;
-use crate::fetch::{self, Attempt, CancelSignal, DownloadIo, ProgressFn, SourceInfo};
+use crate::fetch::{self, Attempt, CancelSignal, DownloadIo, DownloadPlan, ProgressFn, SourceInfo};
 use crate::gate::KeyedGate;
-use crate::mcp::tracker::Tracker;
+use crate::identity::ContentId;
+use crate::mcp::tracker::{DownloadKey, Tracker};
 use crate::probe::probe_local_file;
 use crate::relay::PolicyRelay;
 use crate::schema::ProbeSummary;
-use crate::tokens::{DownloadPlan, Tokens};
 use crate::transcribe;
 
 /// Probes local media files; injectable for tests.
@@ -88,8 +89,7 @@ impl UrlFetcher for RealFetcher {
         cancel: &CancelSignal,
         progress: ProgressFn<'_>,
     ) -> Result<Attempt, Fault> {
-        // Re-vet at execution time: consent may be redeemed long after the
-        // probe, and DNS may have moved underneath the plan.
+        // DNS may have moved since the probe.
         let vetted = crate::netguard::vet(&plan.url, cfg)?;
         fetch::download(&vetted, plan, io, cfg, relay, cancel, progress)
     }
@@ -119,8 +119,11 @@ impl Whisper for RealWhisper {
 pub struct ServerDeps {
     pub config: Config,
     pub cache: Cache,
-    pub tokens: Tokens,
     pub downloads: Tracker,
+    /// Files saved for the user by the jobs of this process, so that a
+    /// repeated call answers with the same file. The content identity tells
+    /// it from another file that took its name later.
+    pub saved: Mutex<HashMap<DownloadKey, (PathBuf, ContentId)>>,
     /// Single-flight admission for transcription, keyed by content ×
     /// transcript recipe: the cache check and the whisper run share one
     /// critical section, so concurrent requests for the same transcript
@@ -191,8 +194,8 @@ impl ServerDeps {
         let cache = Cache::new(&config.paths.cache, config.cache.max_bytes);
         ServerDeps {
             cache,
-            tokens: Tokens::default(),
             downloads: Tracker::default(),
+            saved: Mutex::default(),
             transcriptions: KeyedGate::default(),
             transcribe_wait: TRANSCRIBE_WAIT,
             prober: Box::new(RealProber),

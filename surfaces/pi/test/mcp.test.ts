@@ -2,9 +2,8 @@
  * Behavior tests for the pi video tool's MCP client (../lib/mcp.ts), driven
  * through an in-memory fake of the spawned server: real newline-delimited
  * JSON-RPC over streams, no child process. Covers the process-boundary
- * contract — parameter narrowing, consent-token flow riding one child,
- * failure unwrapping with fault-kind fidelity, byte-level framing, and
- * malformed responses failing diagnosably.
+ * contract — parameter narrowing, failure unwrapping with fault-kind
+ * fidelity, byte-level framing, and malformed responses failing diagnosably.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -39,7 +38,6 @@ type Reply = (
 ) => unknown | RpcError;
 
 interface Call {
-	tool: string;
 	args: Record<string, unknown>;
 }
 
@@ -93,7 +91,7 @@ class FakeServer {
 		if (message.method === "initialize") {
 			this.send({ jsonrpc: "2.0", id: message.id, result: {} });
 		} else if (message.method === "tools/call") {
-			const call = { tool: message.params?.name ?? "", args: message.params?.arguments ?? {} };
+			const call = { args: message.params?.arguments ?? {} };
 			this.calls.push(call);
 			const token = message.params?._meta?.progressToken;
 			const progress = (text: string) =>
@@ -125,7 +123,7 @@ function failed(error: string, kind: string): unknown {
 }
 
 function run(fake: FakeServer, params: unknown): Promise<unknown> {
-	return runVideoCall(new VideoServer(fake.spawn), "video", params, undefined, undefined);
+	return runVideoCall(new VideoServer(fake.spawn), params, undefined, undefined);
 }
 
 describe("failure unwrapping", () => {
@@ -266,47 +264,6 @@ describe("boundary validation", () => {
 	});
 });
 
-describe("consent token flow", () => {
-	test("reuses_one_server_so_consent_tokens_stay_valid", async () => {
-		const fake = new FakeServer(({ tool }) =>
-			tool === "video_confirm"
-				? textResult("download started")
-				: textResult(
-						JSON.stringify({
-							status: "confirm_required",
-							consequence: "downloads from the network",
-							tokens: [{ token: "tok-1" }],
-						}),
-					),
-		);
-		const server = new VideoServer(fake.spawn);
-
-		const offer = await runVideoCall(
-			server,
-			"video",
-			{ source: "http://v" },
-			undefined,
-			undefined,
-		);
-		expect(offer[0]?.type).toBe("text");
-		expect(offer[0]?.type === "text" ? offer[0].text : "").toContain("tok-1");
-
-		const confirmed = await runVideoCall(
-			server,
-			"video_confirm",
-			{ source: "http://v", token: "tok-1" },
-			undefined,
-			undefined,
-		);
-		expect(confirmed).toEqual([{ type: "text", text: "download started" }]);
-		expect(fake.spawns).toBe(1); // same child: in-process tokens survive the hop
-		expect(fake.calls[1]).toEqual({
-			tool: "video_confirm",
-			args: { source: "http://v", token: "tok-1" },
-		});
-	});
-});
-
 describe("call mechanics", () => {
 	test("maps_image_blocks_with_default_mime_type", async () => {
 		const fake = new FakeServer(() => ({
@@ -330,7 +287,6 @@ describe("call mechanics", () => {
 		const seen: string[] = [];
 		const blocks = await runVideoCall(
 			new VideoServer(fake.spawn),
-			"video",
 			{ source: "http://v" },
 			(message) => seen.push(message),
 			undefined,
@@ -344,7 +300,6 @@ describe("call mechanics", () => {
 		const aborted = AbortSignal.abort();
 		const blocks = await runVideoCall(
 			new VideoServer(fake.spawn),
-			"video",
 			{ source: "v.mp4" },
 			undefined,
 			aborted,
@@ -381,16 +336,16 @@ describe("call mechanics", () => {
 		});
 		const server = new VideoServer(fake.spawn);
 		const controller = new AbortController();
-		const first = server.call("video", { source: "slow.mp4" }, undefined, controller.signal);
+		const first = server.call({ source: "slow.mp4" }, undefined, controller.signal);
 		await started.promise;
-		const second = server.call("video", { source: "other.mp4" }, undefined, undefined);
+		const second = server.call({ source: "other.mp4" }, undefined, undefined);
 
 		controller.abort();
 		const cancelled = (await first).content[0];
 		expect(cancelled?.type === "text" ? cancelled.text : "").toContain("cancelled");
 		expect(await second).toEqual(textResult("done"));
 		reply.resolve(textResult("late reply"));
-		expect(await server.call("video", { source: "next.mp4" }, undefined, undefined)).toEqual(
+		expect(await server.call({ source: "next.mp4" }, undefined, undefined)).toEqual(
 			textResult("done"),
 		);
 		expect(fake.spawns).toBe(1);
@@ -406,7 +361,7 @@ describe("call mechanics", () => {
 		const next = new FakeServer(() => textResult("restarted"));
 		let spawns = 0;
 		const server = new VideoServer(() => (spawns++ === 0 ? first.spawn() : next.spawn()));
-		const pending = server.call("video", { source: "v.mp4" }, undefined, undefined).catch(
+		const pending = server.call({ source: "v.mp4" }, undefined, undefined).catch(
 			(error: unknown) => error,
 		);
 		await started.promise;
@@ -417,7 +372,7 @@ describe("call mechanics", () => {
 			message: expect.stringContaining(event === "exit" ? "exited" : "failed"),
 		});
 		reply.resolve(textResult("late reply"));
-		expect(await server.call("video", { source: "v.mp4" }, undefined, undefined)).toEqual(
+		expect(await server.call({ source: "v.mp4" }, undefined, undefined)).toEqual(
 			textResult("restarted"),
 		);
 		expect(spawns).toBe(2);

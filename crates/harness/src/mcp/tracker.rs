@@ -1,32 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Background download tracker.
 //!
-//! Per-process registry of in-flight downloads keyed by URL. The download
-//! thread owns a [`JobReporter`] and sends events; the tracker owns the
-//! receiving half plus a folded snapshot, so no state is ever mutated from
-//! two sides. Polls fold pending events, settled jobs hand their stored
-//! response out exactly once.
+//! Per-process registry of in-flight downloads. The download thread owns a
+//! [`JobReporter`] and sends events; the tracker owns the receiving half plus
+//! a folded snapshot, so no state is ever mutated from two sides. A settled
+//! job hands its result out exactly once.
 //!
-//! Slot ownership has teeth in both directions. Downward: the slot owns
-//! the job's [`CancelSignal`], and every removal — abandonment,
-//! displacement, settled handout — trips it on drop, so a thread whose
-//! slot was taken away observes the disownment instead of working on.
-//! Upward: a [`Settlement`] may carry an effect that runs only if the slot
-//! still owns the job when the settlement is folded — the channel receiver
-//! *is* the ownership, so a disowned thread's late settlement (effect
-//! included) is dropped unexecuted rather than checked against a flag.
-//! Dropping it also fires the settlement's disowned compensation, the undo
-//! of any durable effect the disowned job already published.
+//! The slot owns the job's [`CancelSignal`] and trips it on drop, so a thread
+//! whose slot was given up observes that instead of working on.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use rmcp::model::CallToolResult;
-
 use crate::cache::source::SourceId;
-use crate::fetch::CancelSignal;
-use crate::tokens::Dest;
+use crate::fault::Fault;
+use crate::fetch::{CancelSignal, Dest, Downloaded};
 
 /// One download job: canonical source and destination, independent of disk recipe keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -35,93 +24,13 @@ pub struct DownloadKey {
     pub dest: Dest,
 }
 
+/// How a job ended. Each caller renders its own view of it.
+pub type Settled = Result<Downloaded, Fault>;
+
 /// What the download thread reports; the thread shares no state.
 enum JobEvent {
     Progress { downloaded: u64, total: Option<u64> },
-    Settled(Settlement),
-}
-
-/// A job's final response plus an optional effect that must land only
-/// while the job still owns its slot. The pair travels through the slot's
-/// channel as one event, so the effect can never run without the response
-/// being adopted, nor the response be adopted with the effect lost. An
-/// optional disowned compensation is the mirror image: it runs exactly
-/// when the settlement is dropped unadopted.
-///
-/// Contract: adoption is decided inside the tracker's critical section,
-/// but the adopted effect executes after it, outside the jobs lock — it
-/// may block on I/O or call back into the tracker without wedging the
-/// session (`Aftermath`).
-pub struct Settlement {
-    result: CallToolResult,
-    on_owned: Option<Box<dyn FnOnce() + Send>>,
-    /// Armed until adoption defuses it in [`JobSlot::fold`]; its `Drop`
-    /// fires on every other path a settlement can take.
-    on_disowned: Option<Unadopted>,
-}
-
-/// Drop bomb carrying a settlement's disowned compensation.
-///
-/// The channel *is* slot ownership, so "this settlement was never adopted"
-/// has no single code path: the send can fail (slot already gone), a sent
-/// event can be dropped with the receiver racing the send, or a queued
-/// event can go down with the tracker at teardown. Owning the compensation
-/// as a `Drop` impl covers all of them with one mechanism — only adoption
-/// ([`JobSlot::fold`]) defuses it.
-struct Unadopted(Option<Box<dyn FnOnce() + Send>>);
-
-impl Unadopted {
-    /// Adoption: the compensation must not run; drop it unexecuted.
-    fn defuse(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for Unadopted {
-    fn drop(&mut self) {
-        if let Some(compensate) = self.0.take() {
-            compensate();
-        }
-    }
-}
-
-impl Settlement {
-    /// A settlement with a side effect that runs exactly when the tracker
-    /// adopts the result — never for a job whose slot was abandoned or
-    /// displaced. Used for the keep-download receipt, which a disowned
-    /// zombie must not be able to write over a retry's.
-    pub fn with_owned_effect(
-        result: CallToolResult,
-        effect: impl FnOnce() + Send + 'static,
-    ) -> Self {
-        Settlement {
-            result,
-            on_owned: Some(Box::new(effect)),
-            on_disowned: None,
-        }
-    }
-
-    /// Arm `compensate` to run exactly when this settlement is dropped
-    /// without being adopted — its slot was abandoned, displaced, or torn
-    /// down before the fold. Adoption defuses it, so the owned effect and
-    /// the compensation are mutually exclusive by construction. Used by
-    /// keep downloads to remove a published file whose receipt will never
-    /// be written: "the file exists" and "its settlement was adopted" can
-    /// then only diverge across a process crash.
-    pub fn or_disowned(mut self, compensate: impl FnOnce() + Send + 'static) -> Self {
-        self.on_disowned = Some(Unadopted(Some(Box::new(compensate))));
-        self
-    }
-}
-
-impl From<CallToolResult> for Settlement {
-    fn from(result: CallToolResult) -> Self {
-        Settlement {
-            result,
-            on_owned: None,
-            on_disowned: None,
-        }
-    }
+    Settled(Settled),
 }
 
 /// Write half of one job, owned by its download thread. Dropping it without
@@ -145,11 +54,9 @@ impl JobReporter {
         self.cancel.clone()
     }
 
-    /// Deliver the final response. A job settles at most once; a settlement
-    /// sent after the slot was given up is dropped whole, owned effect
-    /// included.
-    pub fn settle(self, settlement: impl Into<Settlement>) {
-        let _ = self.events.send(JobEvent::Settled(settlement.into()));
+    /// Deliver the result; dropped when the slot was given up.
+    pub fn settle(self, result: Settled) {
+        let _ = self.events.send(JobEvent::Settled(result));
     }
 }
 
@@ -162,24 +69,14 @@ struct JobSlot {
     cancel: CancelSignal,
     downloaded: u64,
     total: Option<u64>,
-    /// The final response, stashed by [`JobSlot::fold`] and taken exactly
-    /// once by `poll`/`admit`. Stashing (rather than returning out of the
-    /// fold) keeps "the result exists" a slot fact, so it always beats the
+    /// The result, stashed by [`JobSlot::fold`], so that it always beats the
     /// disconnect that follows a settle.
-    done: Option<CallToolResult>,
+    done: Option<Settled>,
     /// Stamped by the reader on every folded progress event (job start until
     /// the first report). The poll path abandons jobs whose thread stopped
     /// reporting — the guarantee that a wedged download can never pin its
     /// URL on Pending forever.
     last_progress: Instant,
-}
-
-/// Whether a slot's reporter is still connected after a fold.
-enum Fold {
-    /// The reporter is gone without settling: the thread died.
-    Dead,
-    /// Still connected; the snapshot is current.
-    Live,
 }
 
 impl JobSlot {
@@ -194,68 +91,23 @@ impl JobSlot {
         }
     }
 
-    /// Drain pending events into the snapshot; a settled result is stashed
-    /// in `done` (checked before liveness by every caller) and its owned
-    /// effect is adopted into `aftermath` — the settlement was folded by a
-    /// live slot, so the job provably still owned it. The effect executes
-    /// only once the caller drops the aftermath, outside the jobs lock.
-    fn fold(&mut self, aftermath: &mut Aftermath) -> Fold {
-        loop {
+    /// Drain pending events into the snapshot. Returns whether the job is
+    /// over without a result: its thread died, or reported nothing for
+    /// `stall_limit`.
+    fn fold(&mut self, stall_limit: Duration) -> bool {
+        let connected = loop {
             match self.events.try_recv() {
                 Ok(JobEvent::Progress { downloaded, total }) => {
                     self.downloaded = downloaded;
-                    if total.is_some() {
-                        self.total = total;
-                    }
+                    self.total = total.or(self.total);
                     self.last_progress = Instant::now();
                 }
-                Ok(JobEvent::Settled(settlement)) => {
-                    // Folded by a live slot: adopted. The compensation is
-                    // defused before the owned effect can run, so no panic
-                    // or ordering accident can fire both.
-                    if let Some(armed) = settlement.on_disowned {
-                        armed.defuse();
-                    }
-                    if let Some(effect) = settlement.on_owned {
-                        aftermath.effects.push(effect);
-                    }
-                    self.done = Some(settlement.result);
-                }
-                Err(mpsc::TryRecvError::Empty) => return Fold::Live,
-                Err(mpsc::TryRecvError::Disconnected) => return Fold::Dead,
+                Ok(JobEvent::Settled(result)) => self.done = Some(result),
+                Err(mpsc::TryRecvError::Empty) => break true,
+                Err(mpsc::TryRecvError::Disconnected) => break false,
             }
-        }
-    }
-}
-
-/// Everything a critical section decided that must *execute* outside it:
-/// adopted owned effects and evicted slots, whose teardown trips cancel
-/// signals and can fire queued disowned compensations. Both run arbitrary
-/// code — a callback that touched the tracker again would self-deadlock on
-/// the non-reentrant jobs lock, and slow I/O would stall every poll in the
-/// session — so the locked sections only ever *collect* into this value,
-/// and their callers drop it after the guard is gone. Dropping is the
-/// execution: adoption ordering (defuse, then effect) was already settled
-/// under the lock, only the running happens here.
-///
-/// Execution lives in `Drop` so every exit path runs it and "dropped
-/// without running" is unreachable; the double-panic risk of effects in a
-/// drop does not arise under the workspace's `panic = "abort"`.
-#[derive(Default)]
-struct Aftermath {
-    /// Owned effects of settlements adopted in this critical section.
-    effects: Vec<Box<dyn FnOnce() + Send>>,
-    /// Slots removed in this critical section; dropped here so their
-    /// cancel trip and any queued compensations run without the lock.
-    evicted: Vec<JobSlot>,
-}
-
-impl Drop for Aftermath {
-    fn drop(&mut self) {
-        for effect in self.effects.drain(..) {
-            effect();
-        }
-        // `evicted` drops with self, after the effects.
+        };
+        self.done.is_none() && (!connected || self.last_progress.elapsed() > stall_limit)
     }
 }
 
@@ -265,41 +117,19 @@ impl Drop for JobSlot {
     }
 }
 
-/// What one poll of a URL's download slot resolved to. The full state
-/// machine of "is my download done?" — including the exactly-once handout
-/// of the settled response and the abandonment of wedged jobs — runs inside
-/// [`Tracker::poll`] under one lock, so callers cannot observe (or race)
-/// intermediate states.
+/// What one poll of a download slot resolved to, decided under one lock.
 #[derive(Debug)]
 pub enum Poll {
     /// No job registered for this key.
     Vacant,
-    /// The finished response, handed out exactly once; the slot is cleared.
-    Settled(CallToolResult),
+    /// The result, handed out exactly once; the slot is cleared.
+    Settled(Settled),
     /// Still reporting progress; a snapshot for rendering.
     Running { downloaded: u64, total: Option<u64> },
     /// The job's thread died or stopped reporting past the stall limit; the
     /// slot is cleared — tripping the job's cancel signal — so the caller
     /// can start over without a zombie working underneath it.
     Abandoned,
-}
-
-/// Outcome of claiming a key's download slot ([`Tracker::admit`]), decided
-/// in one critical section — there is no check-then-insert window, so two
-/// concurrent confirms for the same URL admit exactly one writer.
-#[derive(Debug)]
-pub enum Admission {
-    /// This caller won the slot and owns the job; the reporter is the only
-    /// way to speak into it.
-    Started(JobReporter),
-    /// A live job already holds the slot; a snapshot for rendering.
-    Running { downloaded: u64, total: Option<u64> },
-    /// The previous job for this key finished unobserved; its response,
-    /// handed out exactly once instead of a fresh start — re-running a
-    /// successful keep download would duplicate the user's file, and a
-    /// stored failure tells the caller what actually happened. The slot is
-    /// cleared: the next admission starts fresh.
-    Settled(CallToolResult),
 }
 
 /// In-flight downloads for one MCP session.
@@ -310,94 +140,41 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// Claim the slot for `key`: fold the existing job first (settled →
-    /// hand its response out, dead or stalled → evict), then insert a fresh
-    /// job if the slot is free. The liveness check and the insertion share
-    /// one critical section, so the loser of a concurrent double confirm
-    /// sees `Running` instead of spawning a second download. Adopted
-    /// effects and evicted slots execute after the lock, before returning.
-    pub fn admit(&self, key: &DownloadKey, stall_limit: Duration) -> Admission {
-        let mut aftermath = Aftermath::default();
-        let admission = self.admit_locked(key, stall_limit, &mut aftermath);
-        drop(aftermath); // the lock is gone: effects and teardown run here
-        admission
-    }
-
-    fn admit_locked(
-        &self,
-        key: &DownloadKey,
-        stall_limit: Duration,
-        aftermath: &mut Aftermath,
-    ) -> Admission {
+    /// Claim the slot for `key`. `None` = a live or a settled job holds it,
+    /// for [`Tracker::poll`] to resolve; a dead or stalled one is displaced.
+    /// The check and the insertion share one critical section, so two
+    /// concurrent calls admit exactly one writer.
+    pub fn admit(&self, key: &DownloadKey, stall_limit: Duration) -> Option<JobReporter> {
         let mut jobs = self.lock();
-        if let Some(slot) = jobs.get_mut(key) {
-            let liveness = slot.fold(aftermath);
-            if slot.done.is_some() {
-                let mut slot = jobs.remove(key).expect("slot was just folded");
-                let result = slot.done.take().expect("checked above");
-                aftermath.evicted.push(slot);
-                return Admission::Settled(result);
-            }
-            match liveness {
-                // Dead or wedged: nothing to hand out; claim the slot anew.
-                Fold::Dead => {}
-                Fold::Live if slot.last_progress.elapsed() > stall_limit => {}
-                Fold::Live => {
-                    return Admission::Running {
-                        downloaded: slot.downloaded,
-                        total: slot.total,
-                    };
-                }
-            }
+        if let Some(slot) = jobs.get_mut(key)
+            && !slot.fold(stall_limit)
+        {
+            return None;
         }
-        let (tx, rx) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
         let cancel = CancelSignal::new();
-        aftermath
-            .evicted
-            .extend(jobs.insert(key.clone(), JobSlot::new(rx, cancel.clone())));
-        Admission::Started(JobReporter { events: tx, cancel })
+        jobs.insert(key.clone(), JobSlot::new(rx, cancel.clone()));
+        Some(JobReporter { events, cancel })
     }
 
-    /// Resolve one poll: settled beats dead beats stalled beats running,
-    /// decided in a single critical section. Adopted effects and evicted
-    /// slots execute after the lock, before this returns.
+    /// Resolve one poll: settled beats dead beats stalled beats running.
     pub fn poll(&self, key: &DownloadKey, stall_limit: Duration) -> Poll {
-        let mut aftermath = Aftermath::default();
-        let poll = self.poll_locked(key, stall_limit, &mut aftermath);
-        drop(aftermath); // the lock is gone: effects and teardown run here
-        poll
-    }
-
-    fn poll_locked(
-        &self,
-        key: &DownloadKey,
-        stall_limit: Duration,
-        aftermath: &mut Aftermath,
-    ) -> Poll {
         let mut jobs = self.lock();
         let Some(slot) = jobs.get_mut(key) else {
             return Poll::Vacant;
         };
-        let liveness = slot.fold(aftermath);
-        if slot.done.is_some() {
-            let mut slot = jobs.remove(key).expect("slot was just folded");
-            let result = slot.done.take().expect("checked above");
-            aftermath.evicted.push(slot);
+        let over = slot.fold(stall_limit);
+        if let Some(result) = slot.done.take() {
+            jobs.remove(key);
             return Poll::Settled(result);
         }
-        match liveness {
-            Fold::Dead => {
-                aftermath.evicted.extend(jobs.remove(key));
-                Poll::Abandoned
-            }
-            Fold::Live if slot.last_progress.elapsed() > stall_limit => {
-                aftermath.evicted.extend(jobs.remove(key));
-                Poll::Abandoned
-            }
-            Fold::Live => Poll::Running {
-                downloaded: slot.downloaded,
-                total: slot.total,
-            },
+        if over {
+            jobs.remove(key);
+            return Poll::Abandoned;
+        }
+        Poll::Running {
+            downloaded: slot.downloaded,
+            total: slot.total,
         }
     }
 
@@ -418,10 +195,7 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::ContentBlock;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
 
     /// Generous limit: these tests never exercise abandonment unless they
     /// rewind the clock explicitly.
@@ -434,16 +208,16 @@ mod tests {
         }
     }
 
-    fn settled_result() -> CallToolResult {
-        CallToolResult::success(vec![ContentBlock::text("done")])
+    fn done() -> Settled {
+        Ok(Downloaded {
+            path: "/v.mp4".into(),
+            warning: None,
+        })
     }
 
     /// Claim a vacant slot; the tests below own the invariant that it is.
     fn start(tracker: &Tracker, key: &DownloadKey) -> JobReporter {
-        match tracker.admit(key, LIMIT) {
-            Admission::Started(reporter) => reporter,
-            other => panic!("slot must be vacant, got {other:?}"),
-        }
+        tracker.admit(key, LIMIT).expect("slot must be vacant")
     }
 
     #[test]
@@ -457,15 +231,12 @@ mod tests {
         let tracker = Tracker::default();
         let _analysis = start(&tracker, &key("https://example.com/v.mp4"));
         let mut alias = key("HTTPS://Example.COM/v.mp4");
-        assert!(matches!(
-            tracker.admit(&alias, LIMIT),
-            Admission::Running { .. }
-        ));
-        alias.dest = Dest::Keep;
-        assert!(matches!(
-            tracker.admit(&alias, LIMIT),
-            Admission::Started(_)
-        ));
+        assert!(tracker.admit(&alias, LIMIT).is_none());
+        alias.dest = Dest::File {
+            quality: crate::schema::Quality::Best,
+            dir: "/keep".into(),
+        };
+        assert!(tracker.admit(&alias, LIMIT).is_some());
     }
 
     #[test]
@@ -492,10 +263,10 @@ mod tests {
     }
 
     #[test]
-    fn hands_out_settled_response_exactly_once() {
+    fn hands_out_a_result_exactly_once() {
         let tracker = Tracker::default();
         let reporter = start(&tracker, &key("k"));
-        reporter.settle(settled_result());
+        reporter.settle(done());
         assert!(matches!(tracker.poll(&key("k"), LIMIT), Poll::Settled(_)));
         assert!(
             matches!(tracker.poll(&key("k"), LIMIT), Poll::Vacant),
@@ -537,20 +308,11 @@ mod tests {
         let tracker = Tracker::default();
         let reporter = start(&tracker, &key("k"));
         tracker.age(&key("k"), Duration::from_secs(120));
-        reporter.settle(settled_result());
+        reporter.settle(done());
         assert!(matches!(
             tracker.poll(&key("k"), Duration::from_secs(60)),
             Poll::Settled(_)
         ));
-    }
-
-    #[test]
-    fn settled_beats_a_dead_reporter() {
-        // The queued result must win over the disconnect that follows it.
-        let tracker = Tracker::default();
-        let reporter = start(&tracker, &key("k"));
-        reporter.settle(settled_result());
-        assert!(matches!(tracker.poll(&key("k"), LIMIT), Poll::Settled(_)));
     }
 
     #[test]
@@ -576,132 +338,11 @@ mod tests {
         let stalled = start(&tracker, &key("k"));
         let cancel = stalled.cancel_signal();
         tracker.age(&key("k"), Duration::from_secs(120));
-        assert!(matches!(
-            tracker.admit(&key("k"), Duration::from_secs(60)),
-            Admission::Started(_)
-        ));
         assert!(
-            cancel.is_cancelled(),
-            "the displaced job must observe its disownment"
+            tracker.admit(&key("k"), Duration::from_secs(60)).is_some(),
+            "a wedged job must not block retries"
         );
-    }
-
-    #[test]
-    fn runs_owned_effects_outside_the_jobs_lock() {
-        // The effect re-enters the tracker: with a non-reentrant mutex this
-        // deadlocks unless the effect provably runs after the lock is
-        // released. The poll runs on a helper thread so a regression fails
-        // the recv timeout instead of hanging the suite.
-        let tracker = Arc::new(Tracker::default());
-        let reporter = start(&tracker, &key("k"));
-        let inner = Arc::clone(&tracker);
-        reporter.settle(Settlement::with_owned_effect(settled_result(), move || {
-            assert!(matches!(inner.poll(&key("other"), LIMIT), Poll::Vacant));
-        }));
-        let (tx, rx) = mpsc::channel();
-        let polling = Arc::clone(&tracker);
-        std::thread::spawn(move || {
-            let _ = tx.send(polling.poll(&key("k"), LIMIT));
-        });
-        let polled = rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("an effect re-entering the tracker must not deadlock the poll");
-        assert!(matches!(polled, Poll::Settled(_)));
-    }
-
-    #[test]
-    fn runs_the_owned_effect_when_a_settlement_is_adopted() {
-        let tracker = Tracker::default();
-        let reporter = start(&tracker, &key("k"));
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&ran);
-        reporter.settle(Settlement::with_owned_effect(settled_result(), move || {
-            flag.store(true, Ordering::SeqCst);
-        }));
-        assert!(matches!(tracker.poll(&key("k"), LIMIT), Poll::Settled(_)));
-        assert!(
-            ran.load(Ordering::SeqCst),
-            "an adopted settlement's effect must land with its result"
-        );
-    }
-
-    #[test]
-    fn drops_a_late_settlements_owned_effect_after_abandonment() {
-        let tracker = Tracker::default();
-        let reporter = start(&tracker, &key("k"));
-        tracker.age(&key("k"), Duration::from_secs(120));
-        assert!(matches!(
-            tracker.poll(&key("k"), Duration::from_secs(60)),
-            Poll::Abandoned
-        ));
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&ran);
-        reporter.settle(Settlement::with_owned_effect(settled_result(), move || {
-            flag.store(true, Ordering::SeqCst);
-        }));
-        assert!(
-            matches!(tracker.poll(&key("k"), LIMIT), Poll::Vacant),
-            "a disowned settlement must not resurrect the slot"
-        );
-        assert!(
-            !ran.load(Ordering::SeqCst),
-            "a zombie's effect must never run — it would overwrite a retry's receipt"
-        );
-    }
-
-    #[test]
-    fn fires_the_disowned_compensation_when_no_slot_adopts_the_settlement() {
-        let tracker = Tracker::default();
-        let reporter = start(&tracker, &key("k"));
-        tracker.age(&key("k"), Duration::from_secs(120));
-        assert!(matches!(
-            tracker.poll(&key("k"), Duration::from_secs(60)),
-            Poll::Abandoned
-        ));
-        let compensated = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&compensated);
-        reporter.settle(Settlement::from(settled_result()).or_disowned(move || {
-            flag.store(true, Ordering::SeqCst);
-        }));
-        assert!(
-            compensated.load(Ordering::SeqCst),
-            "a settlement nobody adopts must undo its published effect"
-        );
-    }
-
-    #[test]
-    fn adoption_defuses_the_disowned_compensation() {
-        let tracker = Tracker::default();
-        let reporter = start(&tracker, &key("k"));
-        let compensated = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&compensated);
-        reporter.settle(Settlement::from(settled_result()).or_disowned(move || {
-            flag.store(true, Ordering::SeqCst);
-        }));
-        assert!(matches!(tracker.poll(&key("k"), LIMIT), Poll::Settled(_)));
-        assert!(
-            !compensated.load(Ordering::SeqCst),
-            "an adopted settlement's compensation must never fire"
-        );
-    }
-
-    #[test]
-    fn tracker_teardown_fires_a_queued_settlements_compensation() {
-        // The settlement was sent but never folded: dropping the tracker
-        // drops the slot, the channel, and the queued event — the
-        // compensation must ride that drop.
-        let tracker = Tracker::default();
-        let reporter = start(&tracker, &key("k"));
-        let compensated = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&compensated);
-        reporter.settle(Settlement::from(settled_result()).or_disowned(move || {
-            flag.store(true, Ordering::SeqCst);
-        }));
-        drop(tracker);
-        assert!(
-            compensated.load(Ordering::SeqCst),
-            "teardown must not strand a published effect without its receipt"
-        );
+        assert!(cancel.is_cancelled(), "the displaced job must hear of it");
     }
 
     #[test]
@@ -709,7 +350,7 @@ mod tests {
         use std::sync::Barrier;
         let tracker = Arc::new(Tracker::default());
         let barrier = Arc::new(Barrier::new(2));
-        let admissions: Vec<Admission> = [(); 2]
+        let admissions: Vec<Option<JobReporter>> = [(); 2]
             .map(|()| {
                 let tracker = Arc::clone(&tracker);
                 let barrier = Arc::clone(&barrier);
@@ -721,44 +362,20 @@ mod tests {
             .into_iter()
             .map(|t| t.join().expect("admit does not panic"))
             .collect();
-        let started = admissions
-            .iter()
-            .filter(|a| matches!(a, Admission::Started(_)))
-            .count();
+        let started = admissions.iter().filter(|a| a.is_some()).count();
         assert_eq!(started, 1, "one writer wins the slot");
-        assert_eq!(admissions.len(), 2);
-        assert!(
-            admissions
-                .iter()
-                .any(|a| matches!(a, Admission::Running { .. })),
-            "the loser observes the winner's live job"
-        );
     }
 
     #[test]
-    fn admission_over_a_live_job_reports_running() {
+    fn a_settled_job_waits_for_a_poll_and_blocks_no_other_call() {
         let tracker = Tracker::default();
-        let reporter = start(&tracker, &key("k"));
-        reporter.progress(512, Some(1024));
-        let Admission::Running { downloaded, total } = tracker.admit(&key("k"), LIMIT) else {
-            panic!("live job must not be displaced");
-        };
-        assert_eq!((downloaded, total), (512, Some(1024)));
-    }
-
-    #[test]
-    fn admission_hands_out_an_unobserved_settled_response() {
-        let tracker = Tracker::default();
-        let reporter = start(&tracker, &key("k"));
-        reporter.settle(settled_result());
+        start(&tracker, &key("k")).settle(done());
+        assert!(tracker.admit(&key("k"), LIMIT).is_none());
         assert!(matches!(
-            tracker.admit(&key("k"), LIMIT),
-            Admission::Settled(_)
+            tracker.poll(&key("k"), LIMIT),
+            Poll::Settled(Ok(_))
         ));
-        assert!(
-            matches!(tracker.admit(&key("k"), LIMIT), Admission::Started(_)),
-            "handed out once; the slot is free again"
-        );
+        assert!(tracker.admit(&key("k"), LIMIT).is_some());
     }
 
     #[test]
@@ -766,22 +383,8 @@ mod tests {
         let tracker = Tracker::default();
         drop(start(&tracker, &key("k"))); // the download thread panicked
         assert!(
-            matches!(tracker.admit(&key("k"), LIMIT), Admission::Started(_)),
+            tracker.admit(&key("k"), LIMIT).is_some(),
             "a dead job must not block retries"
-        );
-    }
-
-    #[test]
-    fn admission_displaces_a_stalled_job() {
-        let tracker = Tracker::default();
-        let _reporter = start(&tracker, &key("k"));
-        tracker.age(&key("k"), Duration::from_secs(120));
-        assert!(
-            matches!(
-                tracker.admit(&key("k"), Duration::from_secs(60)),
-                Admission::Started(_)
-            ),
-            "a wedged job must not block retries"
         );
     }
 }

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! URL sources: turn URLs into download offers and execute the chosen recipe.
+//! URL sources: report what a URL holds and execute the chosen recipe.
 //!
 //! Two sources exist — direct http(s) media links and yt-dlp site pages —
-//! walked in that order; the first probe claim wins. Policy owns tokens and
-//! caps, the server owns paths and cache; a source only knows how to probe
-//! and how to fetch exactly what its recipe describes.
+//! walked in that order; the first probe claim wins. [`crate::plan`] chooses,
+//! the server owns paths and cache; a source only knows how to probe and how
+//! to fetch exactly what its recipe describes.
 //!
 //! Every entry point that touches the network takes a
 //! [`VettedUrl`]: the egress policy has run
@@ -22,7 +22,7 @@ use super::fault::{Fault, FaultKind};
 use super::netguard::VettedUrl;
 use super::plan::format_bytes;
 use super::relay::PolicyRelay;
-use super::tokens::{Dest, DownloadPlan};
+use super::schema::Quality;
 
 /// Version of the download recipe logic. Bump when the bytes a download
 /// produces change for reasons outside the config — e.g. the yt-dlp format
@@ -32,7 +32,7 @@ use super::tokens::{Dest, DownloadPlan};
 /// key still means exactly the bytes it always meant, and keys that
 /// existed only under non-canonical spellings orphan into natural misses
 /// the LRU ages out.
-const RECIPE_VERSION: u32 = 1;
+const RECIPE_VERSION: u32 = 2;
 
 /// Disk identity of an analysis rip, derived from its source and download recipe.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -93,10 +93,12 @@ impl RipId {
             download:
                 DownloadCfg {
                     analysis_max_height,
+                    // When a download is refused, not what it fetches.
+                    max_bytes: _,
                     // Response latency, invisible to the fetched bytes.
                     sync_wait_seconds: _,
                 },
-            // Consent thresholds for grid rendering, downstream of the rip.
+            // Ceilings of a render, downstream of the rip.
             budget: _,
             // Not just "whether a host may be reached": under
             // split-horizon DNS the vantage shapes the bytes served
@@ -170,42 +172,90 @@ pub enum Recipe {
     Ytdlp(ytdlp::YtdlpRecipe),
 }
 
-/// One download candidate offered to the model behind a consent token
-/// (minted by the registry at commit time; a source only describes the
-/// candidate, it never spells token text).
+/// One thing a source can deliver.
 #[derive(Debug, Clone)]
-pub struct DownloadOption {
-    pub dest: Dest,
-    /// Short human label, used when the option is withheld for size
-    /// (`"720p (1.2 GiB)"`).
-    pub label: String,
-    /// Sentence for the offered-token list.
-    pub effect: String,
-    /// Best-effort size; `None` = unknown, never withheld.
-    pub estimated_bytes: Option<u64>,
+pub struct Rendition {
+    /// `None` = the source reports no height.
+    pub height: Option<u32>,
+    /// Best-effort size; `None` = unknown.
+    pub bytes: Option<u64>,
     pub recipe: Recipe,
 }
 
-/// Probe outcome of one source: summary line plus download candidates.
+impl Rendition {
+    /// The `quality` argument that picks this file.
+    pub fn quality(&self) -> String {
+        self.height
+            .map_or_else(|| "best".to_string(), |h| format!("{h}p"))
+    }
+}
+
+/// Probe outcome of one source.
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
+    /// What the video is, in one line.
     pub headline: String,
     /// The media title as the site reports it (yt-dlp sources); `None`
     /// for direct links, whose only "title" would be a filename — noise,
     /// not vocabulary. Rides into every [`DownloadPlan`] so the download
     /// can record it by content ([`crate::cache::Cache::put_title`]).
     pub title: Option<String>,
-    pub options: Vec<DownloadOption>,
+    /// The low-resolution copy that views read.
+    pub analysis: Rendition,
+    /// The files a user can have, best first.
+    pub files: Vec<Rendition>,
+}
+
+/// Where a download lands.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Dest {
+    /// The analysis copy, in the evictable cache.
+    Cache,
+    /// A file that belongs to the user, in `dir`.
+    File { quality: Quality, dir: PathBuf },
+}
+
+/// A decided download; nothing is probed again to carry it out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadPlan {
+    pub url: String,
+    pub recipe: Recipe,
+    pub title: Option<String>,
+    /// `None` = the call allowed any size.
+    pub limit: Option<SizeLimit>,
+}
+
+/// `download.max_bytes`, as it holds for one download.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SizeLimit {
+    pub max_bytes: u64,
+    /// What else the caller can pick; ends the refusal.
+    pub smaller: String,
+}
+
+impl SizeLimit {
+    /// Refuse `bytes` past the limit; `how` says how they are known.
+    pub fn check(&self, bytes: u64, how: &str) -> Result<(), Fault> {
+        if bytes <= self.max_bytes {
+            return Ok(());
+        }
+        Err(Fault::bad_input(format!(
+            "this download is past the {} limit ({} {how}), so it was not made and nothing was \
+             kept. Call again with allow_large: true to download it anyway.{}",
+            format_bytes(self.max_bytes),
+            format_bytes(bytes),
+            self.smaller
+        )))
+    }
 }
 
 /// Byte-level progress callback; total is set when the server reveals it.
 pub type ProgressFn<'a> = &'a mut (dyn FnMut(u64, Option<u64>) + Send);
 
 /// Cooperative cancellation for one in-flight download. Clones share a
-/// flag whose one writer is the owner of the job's tracker slot: tripping
-/// it tells the download thread its work has been disowned. The direct
-/// client checks it between reads and inside its stall guard; yt-dlp does
-/// not need it — its watchdog kills the child on its own stall bound.
+/// flag whose one writer is the job's tracker slot. The direct client checks
+/// it between reads and inside its stall guard; yt-dlp does not need it — its
+/// watchdog kills the child on its own stall bound.
 #[derive(Debug, Clone, Default)]
 pub struct CancelSignal(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -219,7 +269,7 @@ impl CancelSignal {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Whether the job this signal belongs to has been disowned.
+    /// Whether the job this signal belongs to was given up.
     pub fn is_cancelled(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -270,10 +320,7 @@ impl Shortfall {
 }
 
 /// What one fetch attempt produced. Completeness is the axis, not
-/// success: a short rip is neither `Ok` for the caller nor a `Fault`, and
-/// splitting it across `Result` is what once made a downloader-observed
-/// shortfall cost a consent round-trip while a disk-observed one was
-/// retried for free.
+/// success: a short rip is neither `Ok` for the caller nor a `Fault`.
 #[derive(Debug)]
 pub enum Attempt {
     /// Complete media, ready to publish.
@@ -295,17 +342,27 @@ pub enum Attempt {
 /// if yt-dlp fails too the caller sees both reasons — a transient network
 /// error on a real media link must not be misdiagnosed as "install yt-dlp".
 /// The combined kind is the join of both faults (`combine_kinds`).
+///
+/// A source answers `None` for a live stream, which is refused here: its
+/// download never ends by itself, and a cached copy would serve old pictures.
 pub fn probe_url(url: &VettedUrl, cfg: &Config, relay: &PolicyRelay) -> Result<SourceInfo, Fault> {
-    let direct_failure = match direct::probe(url, cfg, relay) {
-        Ok(info) => return Ok(info),
-        Err(e) => e,
-    };
-    ytdlp::probe(url, cfg, relay).map_err(|yt| {
-        Fault::new(
-            combine_kinds(yt.kind, direct_failure.kind),
-            format!("{yt}\nProbing it as a direct media link also failed: {direct_failure}"),
-        )
-    })
+    direct::probe(url, cfg, relay)
+        .or_else(|direct| {
+            ytdlp::probe(url, cfg, relay).map_err(|yt| {
+                Fault::new(
+                    combine_kinds(yt.kind, direct.kind),
+                    format!("{yt}\nProbing it as a direct media link also failed: {direct}"),
+                )
+            })
+        })?
+        .ok_or_else(live_stream)
+}
+
+pub(crate) fn live_stream() -> Fault {
+    Fault::bad_input(
+        "this source is a live stream, and live streams are not supported now. Nothing was \
+         downloaded.",
+    )
 }
 
 /// When both sources fail, pick the class of the cheapest fruitful next
@@ -323,20 +380,17 @@ fn combine_kinds(ytdlp: FaultKind, direct: FaultKind) -> FaultKind {
     }
 }
 
-/// Filesystem surface handed to a download: cache entries are keyed, keep
-/// files are free-form.
+/// Filesystem surface handed to a download: cache entries are keyed, files
+/// for the user are named after the video. Both are staged in the cache, whose
+/// sweep removes what a killed process leaves.
 #[derive(Debug, Clone, Copy)]
 pub enum DownloadIo<'a> {
     Cache { dir: &'a Path, key: &'a RipKey },
-    Keep { dir: &'a Path },
+    File { staging: &'a Path, dir: &'a Path },
 }
 
-/// Execute a redeemed download plan; dispatches on the recipe's source.
-/// Returns the final media path plus any degradation note.
-///
-/// `url` is the caller's fresh vetting of `plan.url` — consent may be
-/// redeemed long after the probe that built the plan, so the egress check
-/// is repeated at execution time rather than trusted from then.
+/// Execute a download plan; dispatches on the recipe's source. Returns the
+/// final media path plus any degradation note.
 pub fn download(
     url: &VettedUrl,
     plan: &DownloadPlan,
@@ -346,15 +400,16 @@ pub fn download(
     cancel: &CancelSignal,
     progress: ProgressFn<'_>,
 ) -> Result<Attempt, Fault> {
+    let limit = plan.limit.as_ref();
     let attempt = match &plan.recipe {
         // The direct client owns its own per-connection screen via
         // `GuardedResolver`, so it needs no relay; only the subprocess path
         // does.
-        Recipe::Direct(recipe) => direct::download(url, recipe, io, cfg, cancel, progress)?,
+        Recipe::Direct(recipe) => direct::download(url, recipe, io, limit, cfg, cancel, progress)?,
         // yt-dlp takes no cancel signal: its watchdog kills a stalled child
         // within `ytdlp::NO_PROGRESS_LIMIT`, which a compile-time assertion
         // in `mcp::download` keeps inside the tracker's abandon limit.
-        Recipe::Ytdlp(recipe) => ytdlp::download(url, recipe, io, cfg, relay, progress)?,
+        Recipe::Ytdlp(recipe) => ytdlp::download(url, recipe, io, limit, cfg, relay, progress)?,
     };
     Ok(verify_coverage(attempt))
 }
@@ -389,19 +444,73 @@ fn judge_coverage(
     }
 }
 
-/// `"~1.2 GiB"` or `"size unknown"`, shared by offer effects.
-pub fn estimate_label(bytes: Option<u64>) -> String {
-    match bytes {
-        Some(n) => format!("~{}", format_bytes(n)),
-        None => "size unknown".to_string(),
+/// Refuse a finished download that is no video, such as an error page behind
+/// a media link. It runs before the file leaves staging, so neither the cache
+/// nor the user's directory ever holds one.
+fn check_opens(staged: &Path) -> Result<(), Fault> {
+    crate::probe::probe_local_file(staged)
+        .map(drop)
+        .map_err(|e| {
+            Fault::new(
+                e.kind,
+                format!(
+                    "the source delivered a file that does not open as a video, so nothing was \
+                     kept: {}",
+                    e.message
+                ),
+            )
+        })
+}
+
+/// Move a finished download to `dest`, or to the first free variant of it
+/// (`name.ext`, `name (1).ext`, …): a file of the user is never overwritten.
+///
+/// The name is claimed with `create_new`, so two downloads cannot both take
+/// it; the move then replaces the empty claim. A target on
+/// another filesystem gets a copy, and the caller removes `from`.
+pub(crate) fn move_to_free_name(from: &Path, dest: &Path) -> Result<PathBuf, Fault> {
+    let refused = |verb: &str, path: &Path, e: std::io::Error| {
+        Fault::environment(format!("cannot {verb} {}: {e}", path.display()))
+    };
+    let ext = dest.extension().and_then(|e| e.to_str());
+    let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+    for n in 0..100 {
+        let candidate = match (n, ext) {
+            (0, _) => dest.to_path_buf(),
+            (n, Some(ext)) => dest.with_file_name(format!("{stem} ({n}).{ext}")),
+            (n, None) => dest.with_file_name(format!("{stem} ({n})")),
+        };
+        match std::fs::File::create_new(&candidate) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(refused("create", &candidate, e)),
+        }
+        let copy = |_| {
+            std::fs::copy(from, &candidate)?;
+            std::fs::File::open(&candidate)?.sync_all()
+        };
+        return match std::fs::rename(from, &candidate).or_else(copy) {
+            Ok(()) => Ok(candidate),
+            Err(e) => {
+                let _ = std::fs::remove_file(&candidate);
+                Err(refused("finalize", &candidate, e))
+            }
+        };
     }
+    Err(Fault::environment(format!(
+        "no free filename is left for {}",
+        dest.display()
+    )))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{default_config, test_dirs};
     use std::path::Path;
+
+    // One 2x2 frame, recognized by libav even under a staging filename.
+    pub(crate) const VIDEO: &[u8] = b"YUV4MPEG2 W2 H2 F1:1 Ip A1:1 C420\nFRAME\n123456";
 
     fn complete(name: &str) -> Attempt {
         Attempt::Complete(Downloaded {
@@ -476,6 +585,19 @@ mod tests {
             ),
             "{judged:?}"
         );
+    }
+
+    #[test]
+    fn a_taken_name_is_kept_and_the_next_one_used() {
+        let dir = crate::tempdir::TempDir::new("av-free-name");
+        let dest = dir.join("v.mp4");
+        for name in ["v.mp4", "v (1).mp4", "v (2).mp4"] {
+            let staged = dir.join("staged");
+            std::fs::write(&staged, name).expect("write");
+            let path = move_to_free_name(&staged, &dest).expect("a free name");
+            assert_eq!(path, dir.join(name));
+        }
+        assert_eq!(std::fs::read(&dest).expect("untouched"), b"v.mp4");
     }
 
     #[test]

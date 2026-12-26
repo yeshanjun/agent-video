@@ -13,10 +13,10 @@
 //! whose peer sent nothing for `IDLE_LIMIT`
 //! and observes the job's [`CancelSignal`] every tick, so a download whose
 //! tracker slot was abandoned stops promptly instead of pinning its thread,
-//! socket, `.part` file, and reserved keep filename.
+//! socket and `.part` file.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ureq::unversioned::transport::{
@@ -25,17 +25,16 @@ use ureq::unversioned::transport::{
 };
 
 use super::{
-    Attempt, CancelSignal, DownloadIo, DownloadOption, Downloaded, ProgressFn, Recipe, Shortfall,
-    SourceInfo, estimate_label,
+    Attempt, CancelSignal, DownloadIo, Downloaded, ProgressFn, Recipe, Rendition, Shortfall,
+    SizeLimit, SourceInfo, check_opens, move_to_free_name,
 };
 use crate::config::Config;
 use crate::fault::Fault;
 use crate::netguard::{GuardedResolver, VettedUrl};
-use crate::plan::format_bytes;
+use crate::plan::size_label;
 use crate::probe::{container_label, is_ext_shaped, probe_media_url};
 use crate::relay::PolicyRelay;
 use crate::schema::ProbeSummary;
-use crate::tokens::Dest;
 use agent_video_core::types::format_ts;
 
 /// Minimum interval between progress callbacks.
@@ -62,7 +61,7 @@ const CANCEL_TICK: Duration = Duration::from_secs(2);
 /// detection — `IDLE_LIMIT` handles silence.
 const BODY_CEILING: Duration = Duration::from_secs(4 * 60 * 60);
 
-/// Error note for a transfer aborted because its job was disowned.
+/// Error note for a transfer whose job was given up.
 const CANCELLED_NOTE: &str = "download cancelled: its tracker slot was abandoned";
 
 /// Agent wired for one download job: explicit deadlines, the
@@ -199,7 +198,7 @@ impl<T: Transport> Transport for StallGuard<T> {
 pub struct DirectRecipe {
     /// File extension for the cache path.
     pub ext: String,
-    /// Human-readable filename used when dest is keep.
+    /// Name of a file for the user.
     pub filename: String,
 }
 
@@ -210,108 +209,130 @@ pub struct DirectRecipe {
 /// from "network trouble", so this source never claims that distinction.
 /// The chain in [`super::probe_url`] falls through to yt-dlp either way and
 /// only surfaces this error when yt-dlp fails too.
-pub fn probe(url: &VettedUrl, cfg: &Config, relay: &PolicyRelay) -> Result<SourceInfo, Fault> {
-    let mut probe = probe_media_url(url.as_str(), relay)?;
-    if probe.size_bytes.is_none() {
-        probe.size_bytes = head_content_length(url, cfg);
+///
+/// `None` = a live stream: neither a duration nor a length.
+pub fn probe(
+    url: &VettedUrl,
+    cfg: &Config,
+    relay: &PolicyRelay,
+) -> Result<Option<SourceInfo>, Fault> {
+    let probe = probe_media_url(url.as_str(), relay)?;
+    let size_bytes = head_content_length(url, cfg);
+    match probe {
+        Some(probe) => Ok(Some(direct_info(
+            url.as_str(),
+            &ProbeSummary {
+                size_bytes,
+                ..probe
+            },
+        ))),
+        None if size_bytes.is_none() => Ok(None),
+        None => Err(Fault::bad_input("the media reports no duration")),
     }
-    Ok(direct_info(url.as_str(), &probe, cfg))
 }
 
-/// Build the source info of a direct media link: one file, one keep tier.
-pub fn direct_info(url: &str, probe: &ProbeSummary, cfg: &Config) -> SourceInfo {
-    let recipe = direct_identity(url, probe);
-    let size = probe.size_bytes;
-    let size_text = match size {
-        Some(n) => format_bytes(n),
-        None => "size unknown".to_string(),
+/// Build the source info of a direct media link: one file, which is its own
+/// analysis copy.
+pub fn direct_info(url: &str, probe: &ProbeSummary) -> SourceInfo {
+    let file = Rendition {
+        height: Some(probe.height),
+        bytes: probe.size_bytes,
+        recipe: Recipe::Direct(direct_identity(url, probe)),
     };
-    let label = format!("the file ({size_text})");
     SourceInfo {
         headline: format!(
-            "Direct media link: {}x{}, {}, {size_text}. Nothing is downloaded yet.",
+            "Direct media link: {}x{}, {}, {}",
             probe.width,
             probe.height,
-            format_ts(probe.duration as f32)
+            format_ts(probe.duration as f32),
+            size_label(probe.size_bytes)
         ),
-        // A direct link has no title — only a filename, which is noise,
-        // not vocabulary; transcription derives no prompt from it.
         title: None,
-        options: vec![
-            DownloadOption {
-                dest: Dest::Cache,
-                label: label.clone(),
-                effect: format!(
-                    "download the file ({}) into the analysis cache (evictable) and analyze \
-                     from there",
-                    estimate_label(size)
-                ),
-                estimated_bytes: size,
-                recipe: Recipe::Direct(recipe.clone()),
-            },
-            DownloadOption {
-                dest: Dest::Keep,
-                label,
-                effect: format!(
-                    "save the file ({}) to {} for the user",
-                    estimate_label(size),
-                    cfg.paths.keep.join(&recipe.filename).display()
-                ),
-                estimated_bytes: size,
-                recipe: Recipe::Direct(recipe),
-            },
-        ],
+        analysis: file.clone(),
+        files: vec![file],
     }
 }
 
-/// Execute a direct download plan into cache or keep space.
-///
-/// Cancellation (the tracker disowned the job) surfaces as an error from
-/// the fetch, so it shares the failure path: the `.part` file is removed
-/// and a reserved keep filename is released — a retry can take the
-/// original name instead of inheriting a squatting placeholder.
+/// Execute a direct download: stream to a staging file in the cache and
+/// publish it only when every byte arrived. The staging file outlives no
+/// failure, no short body and no refusal. A truncated file must never reach
+/// the cache under the name of a complete one.
 pub fn download(
     url: &VettedUrl,
     recipe: &DirectRecipe,
     io: DownloadIo<'_>,
+    limit: Option<&SizeLimit>,
     cfg: &Config,
     cancel: &CancelSignal,
     progress: ProgressFn<'_>,
 ) -> Result<Attempt, Fault> {
-    let (dest, reserved) = match io {
-        DownloadIo::Cache { dir, key } => (dir.join(format!("{key}.{}", recipe.ext)), false),
-        DownloadIo::Keep { dir } => (reserve_available_path(&dir.join(&recipe.filename))?, true),
+    let mut res = agent(cfg, cancel)
+        .get(url.as_str())
+        .call()
+        .map_err(|e| match e {
+            // A definitive 4xx is the URL's fault; everything else — 5xx,
+            // transport, DNS — may pass.
+            ureq::Error::StatusCode(code) if (400..500).contains(&code) => {
+                Fault::bad_input(format!("download failed: GET {url} → HTTP {code}"))
+            }
+            ureq::Error::StatusCode(code) => {
+                Fault::transient(format!("download failed: GET {url} → HTTP {code}"))
+            }
+            other => Fault::transient(format!("download failed: GET {url} → {other}")),
+        })?;
+    let total = res.body().content_length().filter(|&len| len > 0);
+    let dest = match io {
+        DownloadIo::Cache { dir, key } => dir.join(format!("{key}.{}", recipe.ext)),
+        DownloadIo::File { dir, .. } => dir.join(&recipe.filename),
     };
-    // Release the name on anything but a complete transfer: neither a
-    // failure nor a short body may leave a placeholder — or worse, a
-    // truncated file — squatting on the user's filename.
-    let release = || {
-        if reserved {
-            let _ = std::fs::remove_file(&dest);
-        }
-    };
-    match download_direct(url, &dest, cfg, cancel, progress) {
-        Err(e) => {
-            release();
-            Err(e)
-        }
-        Ok(Transfer::Short(evidence)) => {
-            release();
-            Ok(Attempt::Short {
-                evidence,
-                landed: None,
-            })
-        }
-        Ok(Transfer::Complete(_)) => Ok(Attempt::Complete(Downloaded {
-            path: dest,
-            warning: None,
-        })),
-    }
+    let part = crate::cache::naming::part_path(&match io {
+        DownloadIo::Cache { .. } => dest.clone(),
+        DownloadIo::File { staging, .. } => staging.join("file"),
+    });
+    let mut body = res.body_mut().as_reader();
+    let result =
+        stream_to_part(&mut body, &part, total, limit, cancel, progress).and_then(|streamed| {
+            match streamed {
+                Streamed::Short(evidence) => Ok(Attempt::Short {
+                    evidence,
+                    landed: None,
+                }),
+                Streamed::Complete(file) => {
+                    // Synced before the rename, so a crash never publishes bytes
+                    // still in the page cache.
+                    file.sync_all().map_err(|e| {
+                        Fault::environment(format!("cannot sync {}: {e}", part.display()))
+                    })?;
+                    if cancel.is_cancelled() {
+                        return Err(Fault::transient(CANCELLED_NOTE));
+                    }
+                    check_opens(&part)?;
+                    let path = match io {
+                        // Last writer wins: equal keys mean equal recipes.
+                        DownloadIo::Cache { .. } => {
+                            std::fs::rename(&part, &dest).map(|()| dest).map_err(|e| {
+                                Fault::environment(format!(
+                                    "cannot finalize {}: {e}",
+                                    part.display()
+                                ))
+                            })?
+                        }
+                        DownloadIo::File { .. } => move_to_free_name(&part, &dest)?,
+                    };
+                    Ok(Attempt::Complete(Downloaded {
+                        path,
+                        warning: None,
+                    }))
+                }
+            }
+        });
+    let _ = std::fs::remove_file(&part);
+    result
 }
 
 // ── link identity ──
 
-/// Extension plus a keep-dir filename for a direct media link.
+/// Extension plus a filename for a direct media link.
 pub fn direct_identity(url: &str, probe: &ProbeSummary) -> DirectRecipe {
     let base = url_basename(url)
         .map(|b| sanitize_filename(&b))
@@ -363,51 +384,6 @@ fn sanitize_filename(name: &str) -> String {
         .to_string()
 }
 
-/// First non-colliding variant of `p` (`name.ext`, `name (1).ext`, …),
-/// *reserved* at return: the winning name is claimed with `create_new`
-/// (O_EXCL), so the probe and the claim are one atomic step and two
-/// concurrent downloads of the same filename can never both adopt it — a
-/// bare `exists()` probe would let the loser silently overwrite the
-/// winner at publish time. The zero-byte placeholder is replaced by the
-/// final rename on success and removed by the caller on failure; a crash
-/// leaves an empty file behind, harmless — the next reservation skips it.
-pub fn reserve_available_path(p: &Path) -> Result<PathBuf, Fault> {
-    let dir = p.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)
-        .map_err(|e| Fault::environment(format!("cannot create {}: {e}", dir.display())))?;
-    let ext = p.extension().and_then(|e| e.to_str());
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
-    for n in 0..100 {
-        let candidate = if n == 0 {
-            p.to_path_buf()
-        } else {
-            match ext {
-                Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
-                None => dir.join(format!("{stem} ({n})")),
-            }
-        };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => return Ok(candidate),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(Fault::environment(format!(
-                    "cannot reserve {}: {e}",
-                    candidate.display()
-                )));
-            }
-        }
-    }
-    Err(Fault::environment(format!(
-        "could not find a free filename for {} in {}",
-        p.display(),
-        dir.display()
-    )))
-}
-
 // ── plumbing ──
 
 /// Content-Length via HEAD, or `None` when the server hides it. Probes
@@ -418,106 +394,17 @@ pub fn head_content_length(url: &VettedUrl, cfg: &Config) -> Option<u64> {
         .head(url.as_str())
         .call()
         .ok()?;
-    res.body().content_length().filter(|&len| len > 0)
-}
-
-/// What one direct transfer left behind.
-pub enum Transfer {
-    /// Every advertised byte arrived and `dest` is published.
-    Complete(u64),
-    /// The body ended early; nothing is published and the `.part` is gone.
-    /// A truncated file must never reach the cache under the name of a
-    /// complete one — the next call would serve it as a hit.
-    Short(Shortfall),
-}
-
-/// Download `url` to `dest`, publishing only after the body completes.
-/// The staging file never survives a failure or a short body.
-pub fn download_direct(
-    url: &VettedUrl,
-    dest: &Path,
-    cfg: &Config,
-    cancel: &CancelSignal,
-    progress: ProgressFn<'_>,
-) -> Result<Transfer, Fault> {
-    let mut res = agent(cfg, cancel)
-        .get(url.as_str())
-        .call()
-        .map_err(|e| match e {
-            // A definitive 4xx is the URL's fault; everything else — 5xx,
-            // transport, DNS — may pass.
-            ureq::Error::StatusCode(code) if (400..500).contains(&code) => {
-                Fault::bad_input(format!("download failed: GET {url} → HTTP {code}"))
-            }
-            ureq::Error::StatusCode(code) => {
-                Fault::transient(format!("download failed: GET {url} → HTTP {code}"))
-            }
-            other => Fault::transient(format!("download failed: GET {url} → {other}")),
-        })?;
-    let total = res.body().content_length().filter(|&len| len > 0);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Fault::environment(format!("cannot create {}: {e}", parent.display())))?;
-    }
-    let part = crate::cache::naming::part_path(dest);
-    let result = stream_to_part(
-        &mut res.body_mut().as_reader(),
-        &part,
-        total,
-        cancel,
-        progress,
-    )
-    // A body that ends before Content-Length is the same fact yt-dlp
-    // reports as `Downloaded N bytes, expected M bytes`: the source served
-    // short, and only a fresh request can land elsewhere.
-    .and_then(|streamed| match streamed {
-        Streamed::Short(evidence) => Ok(Transfer::Short(evidence)),
-        Streamed::Complete(file, bytes) => {
-            publish(file, &part, dest, cancel).map(|()| Transfer::Complete(bytes))
-        }
-    });
-    // The staging file outlives neither a failure nor a shortfall.
-    if !matches!(result, Ok(Transfer::Complete(_))) {
-        let _ = std::fs::remove_file(&part);
-    }
-    result
-}
-
-/// Publish a fully-written staging file at its final name. The staging name
-/// ([`crate::cache::naming::part_path`]) is writer-unique because the cache
-/// is shared across processes; last writer wins on the rename, which is
-/// safe because equal keys mean equal recipes. `sync_all` runs before the
-/// rename, so a crash never publishes bytes still in the page cache; the
-/// directory entry is not fsynced, so a power cut costs a cache miss, never
-/// a torn file.
-///
-/// A disowned job must not publish: for a keep destination the file would
-/// orphan under a name the retry can no longer take. The cancel check sits
-/// between the sync and the rename; a cancellation inside that window still
-/// publishes, and the disowned settlement removes the file
-/// (`crate::mcp::download`).
-fn publish(
-    file: std::fs::File,
-    part: &Path,
-    dest: &Path,
-    cancel: &CancelSignal,
-) -> Result<(), Fault> {
-    file.sync_all()
-        .map_err(|e| Fault::environment(format!("cannot sync {}: {e}", part.display())))?;
-    if cancel.is_cancelled() {
-        return Err(Fault::transient(CANCELLED_NOTE));
-    }
-    std::fs::rename(part, dest)
-        .map_err(|e| Fault::environment(format!("cannot finalize {}: {e}", dest.display())))
+    // The header, not `body().content_length()`: a HEAD answer has no body,
+    // so ureq reports zero for it.
+    let length = res.headers().get("content-length")?;
+    length.to_str().ok()?.parse().ok().filter(|&len| len > 0)
 }
 
 /// What streaming the body into `part` produced.
 #[derive(Debug)]
 enum Streamed {
-    /// Every advertised byte arrived; the still-open write handle rides
-    /// along so the caller can decide durability before publishing —
-    /// ownership of the bytes and of the fsync travel together.
-    Complete(std::fs::File, u64),
+    /// Every advertised byte arrived; the handle is still to be synced.
+    Complete(std::fs::File),
     /// The body ended before its advertised length, whether the peer
     /// closed cleanly or hung up mid-read. The reason it stopped is not
     /// the point: what the caller needs is that the rip is short and a
@@ -533,9 +420,13 @@ fn stream_to_part(
     reader: &mut dyn Read,
     part: &Path,
     total: Option<u64>,
+    limit: Option<&SizeLimit>,
     cancel: &CancelSignal,
     progress: ProgressFn<'_>,
 ) -> Result<Streamed, Fault> {
+    if let (Some(limit), Some(total)) = (limit, total) {
+        limit.check(total, "announced")?;
+    }
     let mut file = std::fs::File::create(part)
         .map_err(|e| Fault::environment(format!("cannot write {}: {e}", part.display())))?;
     let mut buf = [0u8; 64 * 1024];
@@ -568,6 +459,9 @@ fn stream_to_part(
             break;
         }
         bytes += n as u64;
+        if let Some(limit) = limit {
+            limit.check(bytes, "received")?;
+        }
         file.write_all(&buf[..n])
             .map_err(|e| Fault::environment(format!("cannot write {}: {e}", part.display())))?;
         if last_report.elapsed() >= PROGRESS_INTERVAL {
@@ -578,13 +472,14 @@ fn stream_to_part(
     progress(bytes, total.or(Some(bytes)));
     Ok(match short(bytes) {
         Some(evidence) => Streamed::Short(evidence),
-        None => Streamed::Complete(file, bytes),
+        None => Streamed::Complete(file),
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::fetch::tests::VIDEO;
 
     fn probe_with(container: Option<&str>, height: u32, size: u64) -> ProbeSummary {
         ProbeSummary {
@@ -642,30 +537,6 @@ mod tests {
     }
 
     #[test]
-    fn offers_analysis_and_keep_tiers() {
-        let cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        let info = direct_info(
-            "https://ex.com/v.mp4",
-            &probe_with(Some("mov,mp4"), 720, 100 * 1024 * 1024),
-            &cfg,
-        );
-        assert_eq!(info.options.len(), 2);
-        assert_eq!(info.options[0].dest, Dest::Cache);
-        assert!(
-            info.options[0].effect.contains("analysis cache"),
-            "{}",
-            info.options[0].effect
-        );
-        assert_eq!(info.options[1].dest, Dest::Keep);
-        assert!(
-            info.options[1].effect.contains("for the user"),
-            "{}",
-            info.options[1].effect
-        );
-        assert!(info.headline.contains("1280x720"), "{}", info.headline);
-    }
-
-    #[test]
     fn pins_the_agent_proxy_to_none() {
         // ureq's Config::default() adopts HTTP(S)_PROXY from the process
         // environment, which would route every connection past the
@@ -691,29 +562,6 @@ mod tests {
             .expect_err("loopback must be refused");
 
         assert!(err.to_string().contains("loopback"), "{err}");
-    }
-
-    #[test]
-    fn reservation_skips_taken_names() {
-        let dir = crate::tempdir::TempDir::new("av-direct");
-        let p = dir.join("v.mp4");
-        std::fs::write(&p, b"x").expect("write");
-        let next = reserve_available_path(&p).expect("free name");
-        assert_eq!(next, dir.join("v (1).mp4"));
-    }
-
-    #[test]
-    fn reservation_claims_the_name_it_returns() {
-        // The atomicity contract, observed: once a caller holds a reserved
-        // path, a second probe of the same name cannot win it — the old
-        // exists()-based probe handed both callers "v.mp4".
-        let dir = crate::tempdir::TempDir::new("av-direct-claim");
-        let p = dir.join("v.mp4");
-        let first = reserve_available_path(&p).expect("free name");
-        assert_eq!(first, p);
-        assert!(first.exists(), "the returned name is claimed on disk");
-        let second = reserve_available_path(&p).expect("free name");
-        assert_eq!(second, dir.join("v (1).mp4"));
     }
 
     /// Endless data source that trips the shared cancel signal after a set
@@ -746,7 +594,7 @@ mod tests {
         };
         let part = dir.join("v.mp4.part");
 
-        let err = stream_to_part(&mut reader, &part, None, &cancel, &mut |_, _| {})
+        let err = stream_to_part(&mut reader, &part, None, None, &cancel, &mut |_, _| {})
             .expect_err("a cancelled stream must not complete");
 
         assert!(err.message.contains("cancelled"), "{err}");
@@ -866,158 +714,125 @@ mod tests {
         assert!(err.to_string().contains("cancelled"), "{err}");
     }
 
+    /// Serve one GET: `head` after the status line, then `body`.
+    pub(crate) fn serve_once(head: &str, body: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let response = format!("HTTP/1.1 200 OK\r\n{head}\r\n");
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let _ = socket.read(&mut [0u8; 1024]);
+            let _ = socket.write_all(response.as_bytes());
+            let _ = socket.write_all(body);
+        });
+        format!("http://{addr}/v.mp4")
+    }
+
+    /// Download `url` as a file for the user, into `dir`.
+    fn fetch(
+        url: &str,
+        dir: &Path,
+        limit: Option<u64>,
+        cancel: &CancelSignal,
+        progress: ProgressFn<'_>,
+    ) -> Result<Attempt, Fault> {
+        let mut cfg = crate::config::default_config(&crate::config::test_dirs(dir));
+        cfg.network.allow_private_hosts = true;
+        let url = crate::netguard::vet(url, &cfg).expect("vetted");
+        let recipe = DirectRecipe {
+            ext: "mp4".to_string(),
+            filename: "v.mp4".to_string(),
+        };
+        let limit = limit.map(|max_bytes| SizeLimit {
+            max_bytes,
+            smaller: String::new(),
+        });
+        let io = DownloadIo::File { staging: dir, dir };
+        download(&url, &recipe, io, limit.as_ref(), &cfg, cancel, progress)
+    }
+
+    fn assert_empty(dir: &Path) {
+        let left: Vec<_> = std::fs::read_dir(dir).expect("dir").collect();
+        assert!(left.is_empty(), "nothing may stay: {left:?}");
+    }
+
+    #[test]
+    fn a_head_answer_tells_the_length_without_a_body() {
+        for (head, length) in [("Content-Length: 128\r\n", Some(128)), ("", None)] {
+            let mut cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/")));
+            cfg.network.allow_private_hosts = true;
+            let url = crate::netguard::vet(&serve_once(head, &[]), &cfg).expect("vetted");
+            assert_eq!(head_content_length(&url, &cfg), length);
+        }
+    }
+
     #[test]
     fn completes_known_and_unknown_length_bodies() {
-        let dir = crate::tempdir::TempDir::new("av-direct-unlimited");
-        let cfg = crate::config::parse_config(
-            "[network]\nallow_private_hosts = true\n",
-            &crate::config::test_dirs(&dir),
-        )
-        .expect("local peer allowed");
-        for known_length in [true, false] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let addr = listener.local_addr().expect("addr");
-            let peer = std::thread::spawn(move || {
-                let (mut socket, _) = listener.accept().expect("accept");
-                for line in std::io::BufRead::lines(std::io::BufReader::new(&mut socket)) {
-                    if line.expect("read request header").is_empty() {
-                        break;
-                    }
-                }
-                socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n")
-                    .expect("headers");
-                if known_length {
-                    socket
-                        .write_all(b"Content-Length: 128\r\n")
-                        .expect("length");
-                }
-                socket.write_all(b"\r\n").expect("end headers");
-                socket.write_all(&[42; 128]).expect("body");
-            });
-            let url = crate::netguard::vet(&format!("http://{addr}/v.mp4"), &cfg).expect("vetted");
-            let dest = dir.join(format!("{known_length}.mp4"));
+        let size = VIDEO.len() as u64;
+        let length = format!("Content-Length: {size}\r\n");
+        for head in [length.as_str(), "Connection: close\r\n"] {
+            let dir = crate::tempdir::TempDir::new("av-direct-complete");
             let mut reports = Vec::new();
-            let result = download_direct(
-                &url,
-                &dest,
-                &cfg,
+            let attempt = fetch(
+                &serve_once(head, VIDEO),
+                &dir,
+                Some(size),
                 &CancelSignal::new(),
                 &mut |bytes, total| reports.push((bytes, total)),
             )
-            .expect("download completes without a size policy");
-            peer.join().expect("peer completed");
-            assert!(matches!(result, Transfer::Complete(128)));
-            assert_eq!(std::fs::read(dest).expect("published file"), [42; 128]);
-            assert_eq!(reports.last(), Some(&(128, Some(128))));
+            .expect("the limit itself is allowed");
+            let Attempt::Complete(done) = attempt else {
+                panic!("expected a complete file, got {attempt:?}");
+            };
+            assert_eq!(std::fs::read(done.path).expect("published"), VIDEO);
+            assert_eq!(reports.last(), Some(&(size, Some(size))));
         }
+    }
+
+    #[test]
+    fn the_size_limit_stops_a_running_transfer() {
+        let dir = crate::tempdir::TempDir::new("av-direct-limit");
+        let url = serve_once("Connection: close\r\n", &[42; 4096]);
+        let fault = fetch(&url, &dir, Some(1024), &CancelSignal::new(), &mut |_, _| {})
+            .expect_err("4 KiB are past 1 KiB");
+        assert_eq!(fault.kind, crate::fault::FaultKind::BadInput);
+        for part in ["received", "1 KiB limit", "allow_large: true"] {
+            assert!(fault.message.contains(part), "{part:?} in {fault}");
+        }
+        assert_empty(&dir);
     }
 
     #[test]
     fn a_body_shorter_than_content_length_publishes_nothing() {
-        // The direct twin of yt-dlp's short transfer: the server promises
-        // 100 bytes and hangs up at 40. Publishing that under the cache
-        // key would pin the URL to a silently broken rip that every later
-        // call serves as a hit.
         let dir = crate::tempdir::TempDir::new("av-direct-short");
-        let mut cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/h/u")));
-        cfg.network.allow_private_hosts = true;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                let _ = std::io::Read::read(&mut s, &mut [0u8; 1024]);
-                let _ = s.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nonly forty bytes of the \
-                      hundred promised",
-                );
-            }
-        });
-        let url = crate::netguard::vet(&format!("http://{addr}/v.mp4"), &cfg).expect("vetted");
-        let cache = dir.join("cache");
-        std::fs::create_dir_all(&cache).expect("cache dir");
-        let recipe = DirectRecipe {
-            ext: "mp4".to_string(),
-            filename: "v.mp4".to_string(),
-        };
-
-        let attempt = download(
-            &url,
-            &recipe,
-            DownloadIo::Cache {
-                dir: &cache,
-                key: &crate::fetch::RipKey::fixture("k"),
-            },
-            &cfg,
-            &CancelSignal::new(),
-            &mut |_, _| {},
-        )
-        .expect("a short body is not a failure, it is a short attempt");
-
-        match attempt {
-            Attempt::Short {
-                evidence: Shortfall::Transfer { got, expected },
-                landed,
-            } => {
-                assert_eq!(expected, 100, "the advertised length is the evidence");
-                assert!(got < expected, "got {got}");
-                assert!(landed.is_none(), "nothing incomplete may be published");
-            }
-            other => panic!("expected a short transfer, got {other:?}"),
-        }
-        let leftovers: Vec<_> = std::fs::read_dir(&cache)
-            .expect("cache dir")
-            .map(|e| e.expect("entry").file_name())
-            .collect();
+        let url = serve_once("Content-Length: 100\r\n", &[42; 40]);
+        let attempt = fetch(&url, &dir, None, &CancelSignal::new(), &mut |_, _| {})
+            .expect("a short body is not a failure, it is a short attempt");
         assert!(
-            leftovers.is_empty(),
-            "the .part must be gone: {leftovers:?}"
+            matches!(
+                attempt,
+                Attempt::Short {
+                    evidence: Shortfall::Transfer {
+                        got: 40,
+                        expected: 100
+                    },
+                    landed: None
+                }
+            ),
+            "{attempt:?}"
         );
+        assert_empty(&dir);
     }
 
     #[test]
-    fn cancelled_keep_download_releases_the_reserved_name() {
+    fn a_cancelled_download_leaves_nothing() {
         let dir = crate::tempdir::TempDir::new("av-direct-cancel");
-        let mut cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/h/u")));
-        cfg.network.allow_private_hosts = true;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                // Swallow the request and never answer; the client must
-                // abort on its own.
-                let _ = std::io::Read::read(&mut s, &mut [0u8; 1024]);
-            }
-        });
-        let url = crate::netguard::vet(&format!("http://{addr}/v.mp4"), &cfg).expect("vetted");
         let cancel = CancelSignal::new();
-        cancel.cancel(); // the tracker disowned the job
-        let keep = dir.join("keep");
-        let recipe = DirectRecipe {
-            ext: "mp4".to_string(),
-            filename: "v.mp4".to_string(),
-        };
-
-        let err = download(
-            &url,
-            &recipe,
-            DownloadIo::Keep { dir: &keep },
-            &cfg,
-            &cancel,
-            &mut |_, _| {},
-        )
-        .expect_err("a cancelled download must fail");
-
+        cancel.cancel();
+        let url = serve_once("Content-Length: 128\r\n", &[42; 128]);
+        let err = fetch(&url, &dir, None, &cancel, &mut |_, _| {})
+            .expect_err("a cancelled download must fail");
         assert!(err.message.contains("cancelled"), "{err}");
-        let leftovers: Vec<_> = std::fs::read_dir(&keep)
-            .expect("keep dir")
-            .map(|e| e.expect("entry").file_name())
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "placeholder and .part must be gone: {leftovers:?}"
-        );
-        let again = reserve_available_path(&keep.join("v.mp4")).expect("free name");
-        assert_eq!(again, keep.join("v.mp4"), "a retry takes the original name");
+        assert_empty(&dir);
     }
 }

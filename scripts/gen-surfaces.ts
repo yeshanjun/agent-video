@@ -22,29 +22,11 @@ interface SchemaProp {
 	anyOf?: readonly unknown[]
 }
 
-interface ToolSchema {
-	name: string
-	description: string
-	inputSchema: { properties: Record<string, SchemaProp>; required: readonly string[] }
-}
-
-const {
-	description: VIDEO_TOOL_DESCRIPTION,
-	inputSchema: VIDEO_INPUT_SCHEMA,
-	tools: TOOLS,
-} = require('../surfaces/video.schema.json') as {
-	description: string
-	inputSchema: { properties: Record<string, SchemaProp>; required: readonly string[] }
-	tools: readonly ToolSchema[]
-}
-
-const toolByName = (name: string): ToolSchema => {
-	const t = TOOLS.find((t) => t.name === name)
-	if (t === undefined) throw new Error(`tool ${name} disappeared from the schema`)
-	return t
-}
-
-const CONFIRM_TOOL = toolByName('video_confirm')
+const { description: VIDEO_TOOL_DESCRIPTION, inputSchema: VIDEO_INPUT_SCHEMA } =
+	require('../surfaces/video.schema.json') as {
+		description: string
+		inputSchema: { properties: Record<string, SchemaProp>; required: readonly string[] }
+	}
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const REPO_URL = 'https://github.com/yeshanjun/agent-video'
@@ -100,7 +82,6 @@ npx -y @agent-video/cli audio video.mp4 -o clip.aac --from 1:23 --until 2:00   #
   stdout too.
 - \`audio\` writes the window's original sound as AAC, at any length, and
   prints how clip times map to video times.
-- A decision the tool would ask a model to confirm needs \`--yes\` here.
 - URLs: download first, then pass the local path.
 - Raw core access remains \`process\` / \`extract\`; see \`--help\`.
 
@@ -115,14 +96,14 @@ directly in context, bounded by whatever response ceiling the host imposes:
 
 Protocol — the response always tells you what to do next:
 
-1. Call with only \`source\`. ${desc('source')}
-2. \`"status": "plan"\` — probe summary plus \`recommended_calls\`; copy one
-   argument object verbatim into the next call.
-3. \`"status": "confirm_required"\` — the action needs explicit consent.
-   Call \`video_confirm\` with the same \`source\` and one \`token\` copied
-   from the response.
-4. \`"status": "pending"\` — a background download is running; repeat the
-   same call to poll.
+1. The first call can ask for the view itself: \`want\`, \`from\`, \`until\` and
+   \`look\` apply to a URL too, which is downloaded on the way.
+2. \`"status": "pending"\` — the download is still running; repeat the same
+   call, and it answers with its view.
+3. \`"status": "plan"\` — the answer to \`want: "plan"\`; copy one argument
+   object of \`recommended_calls\` verbatim into the next call.
+4. \`"status": "saved"\` — the answer to \`want: "file"\`; hand \`path\` over to
+   the user.
 5. \`"status": "failed"\` — \`error\` is model-presentable prose, \`kind\` the
    machine-readable class (\`bad_input\`, \`environment\`, \`transient\`,
    \`internal\`).
@@ -139,13 +120,14 @@ Refining parameters:
 - \`look\` — ${desc('look')}
 - \`strategy\` — ${desc('strategy')}
 - \`want\` — ${desc('want')}
+- \`quality\` — ${desc('quality')}
+- \`allow_large\` — ${desc('allow_large')}
 - \`raw\` — ${desc('raw')}
 
 ## URLs
 
-On the MCP path, pass the URL as \`source\` — download and consent are
-handled by the server. On the CLI path, fetch the file yourself first
-(e.g. yt-dlp) and pass the local path.
+On the MCP path, pass the URL as \`source\`; the server downloads it. On the
+CLI path, fetch the file yourself first (e.g. yt-dlp) and pass the local path.
 `
 
 // ── Codex plugin ──
@@ -182,16 +164,12 @@ function typeboxOf(p: SchemaProp): string {
 	return `Type.String(${opts})`
 }
 
-const paramsOf = (schema: ToolSchema['inputSchema']): string =>
-	Object.entries(schema.properties)
-		.map(([key, p]) => {
-			const t = typeboxOf(p)
-			return `\t\t${key}: ${schema.required.includes(key) ? t : `Type.Optional(${t})`},`
-		})
-		.join('\n')
-
-const paramLines = paramsOf(VIDEO_INPUT_SCHEMA)
-const confirmParamLines = paramsOf(CONFIRM_TOOL.inputSchema)
+const paramLines = Object.entries(props)
+	.map(([key, p]) => {
+		const t = typeboxOf(p)
+		return `\t\t${key}: ${VIDEO_INPUT_SCHEMA.required.includes(key) ? t : `Type.Optional(${t})`},`
+	})
+	.join('\n')
 
 const piSchemaTs = `/**
  * Schema data for the pi \`video\` tool, derived from the Rust tool schema.
@@ -208,15 +186,6 @@ export const PROMPT_SNIPPET = 'Watch a video (local path or URL) as timestamped 
 export const PARAMETERS = Type.Object(
 	{
 ${paramLines}
-	},
-	{ additionalProperties: false }
-)
-
-export const CONFIRM_TOOL_DESCRIPTION = ${JSON.stringify(CONFIRM_TOOL.description)}
-
-export const CONFIRM_PARAMETERS = Type.Object(
-	{
-${confirmParamLines}
 	},
 	{ additionalProperties: false }
 )

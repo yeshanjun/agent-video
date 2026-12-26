@@ -5,11 +5,18 @@
 //! messages are model-presentable and carry a literal example of valid input.
 
 use super::schema::TimeValue;
+use crate::fault::Fault;
 use agent_video_core::types::format_ts;
 
 /// Argument-level rejection; the message goes to the model verbatim.
 #[derive(Debug, PartialEq)]
 pub struct ArgError(pub String);
+
+impl From<ArgError> for Fault {
+    fn from(ArgError(message): ArgError) -> Self {
+        Fault::bad_input(message)
+    }
+}
 
 /// Parse a user-provided timestamp into seconds: bare seconds (`83`, `"83.5"`),
 /// `"MM:SS"`, or `"H:MM:SS"`. `param` names the argument in errors.

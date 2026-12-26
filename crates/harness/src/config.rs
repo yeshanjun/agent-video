@@ -109,14 +109,13 @@ impl WhisperCfg {
 pub struct DownloadCfg {
     /// Analysis rips are capped at this frame height (grid quality ceiling).
     pub analysis_max_height: NonZeroU32,
+    /// A download past this size stops to name it, and goes on only under the
+    /// call's `allow_large`.
+    pub max_bytes: NonZeroU64,
     /// How long a `video` call may block on a running download — the one
     /// that started it and every later call that observes it — before
-    /// answering Pending.
-    ///
-    /// Every poll costs a model round trip that buys only a byte count, so
-    /// the default covers the download retry ladder's own budget: a rip
-    /// that lands, a burst that is outlasted, or a ladder that gives up all
-    /// resolve inside one call.
+    /// answering Pending. Every poll costs a model round trip that buys only
+    /// a byte count, so the default covers the retry ladder's own budget.
     pub sync_wait_seconds: NonZeroU32,
 }
 
@@ -190,9 +189,6 @@ pub struct BudgetCfg {
     /// render stays bounded. An upper bound on grids, never a prediction —
     /// dedup decides the real count after decode.
     pub max: NonZeroU32,
-    /// Degradation floor: max seconds one widened chunk may cover before
-    /// running the plan requires explicit consent.
-    pub max_stretch_seconds: NonZeroU32,
     /// Ceiling on the bytes one tool result may carry.
     ///
     /// A property of the client, not of this tool: no specification bounds
@@ -258,6 +254,7 @@ struct FileWhisper {
 #[serde(deny_unknown_fields)]
 struct FileDownload {
     analysis_max_height: Option<u32>,
+    max_bytes: Option<u64>,
     sync_wait_seconds: Option<u32>,
 }
 
@@ -265,7 +262,6 @@ struct FileDownload {
 #[serde(deny_unknown_fields)]
 struct FileBudget {
     max: Option<u32>,
-    max_stretch_seconds: Option<u32>,
     max_response_bytes: Option<u64>,
 }
 
@@ -343,11 +339,11 @@ pub fn default_config(dirs: &BaseDirs) -> Config {
         },
         download: DownloadCfg {
             analysis_max_height: nz32(480),
+            max_bytes: nz64(GIB),
             sync_wait_seconds: nz32(300),
         },
         budget: BudgetCfg {
             max: nz32(8),
-            max_stretch_seconds: nz32(600),
             max_response_bytes: nz64(8 * MIB),
         },
         network: NetworkCfg {
@@ -384,7 +380,15 @@ pub fn load_config(dirs: &BaseDirs) -> Result<Config, ConfigError> {
 
 /// Parse a `config.toml` document over the defaults for `dirs`.
 pub fn parse_config(text: &str, dirs: &BaseDirs) -> Result<Config, ConfigError> {
-    let file: FileConfig = toml::from_str(text).map_err(|e| ConfigError(e.to_string()))?;
+    let file: FileConfig = toml::from_str(text).map_err(|e| {
+        // toml names the line and the key itself.
+        let hint = if e.message().starts_with("unknown field") {
+            "this version has no such key: delete that line"
+        } else {
+            ""
+        };
+        ConfigError(format!("{e}{hint}"))
+    })?;
     let mut cfg = default_config(dirs);
 
     let dir = |v: Option<String>, key: &str, home: &Path| -> Result<Option<PathBuf>, ConfigError> {
@@ -422,6 +426,9 @@ pub fn parse_config(text: &str, dirs: &BaseDirs) -> Result<Config, ConfigError> 
     )? {
         cfg.download.analysis_max_height = v;
     }
+    if let Some(v) = nz64(file.download.max_bytes, "download.max_bytes")? {
+        cfg.download.max_bytes = v;
+    }
     if let Some(v) = nz32(
         file.download.sync_wait_seconds,
         "download.sync_wait_seconds",
@@ -430,12 +437,6 @@ pub fn parse_config(text: &str, dirs: &BaseDirs) -> Result<Config, ConfigError> 
     }
     if let Some(v) = nz32(file.budget.max, "budget.max")? {
         cfg.budget.max = v;
-    }
-    if let Some(v) = nz32(
-        file.budget.max_stretch_seconds,
-        "budget.max_stretch_seconds",
-    )? {
-        cfg.budget.max_stretch_seconds = v;
     }
     if let Some(v) = nz64(file.budget.max_response_bytes, "budget.max_response_bytes")? {
         cfg.budget.max_response_bytes = v;
@@ -537,11 +538,11 @@ pub fn render_template(cfg: &Config) -> String {
     } = whisper;
     let DownloadCfg {
         analysis_max_height,
+        max_bytes: download_max_bytes,
         sync_wait_seconds,
     } = download;
     let BudgetCfg {
         max,
-        max_stretch_seconds,
         max_response_bytes,
     } = budget;
     let NetworkCfg {
@@ -616,7 +617,7 @@ pub fn render_template(cfg: &Config) -> String {
     line(&mut out, &format!("#models = {}", tp(models)));
     line(
         &mut out,
-        "# Landing directory for keep downloads; files here belong to you.",
+        "# Where want: \"file\" saves videos; files here belong to you.",
     );
     line(&mut out, &format!("#keep = {}", tp(keep)));
     line(&mut out, "");
@@ -675,7 +676,12 @@ pub fn render_template(cfg: &Config) -> String {
     );
     line(
         &mut out,
-        "# Seconds a confirmed download may block the call before detaching.",
+        "# Bytes past which a download needs allow_large: true (default 1 GiB).",
+    );
+    line(&mut out, &format!("#max_bytes = {download_max_bytes}"));
+    line(
+        &mut out,
+        "# Seconds a download may block the call before detaching.",
     );
     line(
         &mut out,
@@ -685,21 +691,9 @@ pub fn render_template(cfg: &Config) -> String {
     line(&mut out, "[budget]");
     line(
         &mut out,
-        "# Predicted grid count at or below which a bare call runs immediately.",
-    );
-    line(
-        &mut out,
-        "# Predicted grid count above which the plan degrades / needs consent.",
+        "# Chunk-count ceiling: past it, chunks are widened to fit.",
     );
     line(&mut out, &format!("#max = {max}"));
-    line(
-        &mut out,
-        "# Max seconds one stretched grid may cover before requiring consent.",
-    );
-    line(
-        &mut out,
-        &format!("#max_stretch_seconds = {max_stretch_seconds}"),
-    );
     line(
         &mut out,
         "# Ceiling on the bytes one MCP tool result may carry. A property of your",
@@ -821,7 +815,6 @@ mod tests {
         );
         assert_eq!(cfg.paths.keep, Path::new("/home/u/downloads-base"));
         assert_eq!(cfg.budget.max.get(), 8);
-        assert_eq!(cfg.budget.max_stretch_seconds.get(), 600);
         assert_eq!(cfg.download.analysis_max_height.get(), 480);
         assert!(
             !cfg.network.allow_private_hosts,
@@ -841,10 +834,10 @@ mod tests {
             max_bytes = 1
             [download]
             analysis_max_height = 3
+            max_bytes = 5
             sync_wait_seconds = 4
             [budget]
             max = 6
-            max_stretch_seconds = 7
             [network]
             allow_private_hosts = true
             "#,
@@ -856,18 +849,18 @@ mod tests {
         assert_eq!(cfg.paths.keep, Path::new("/tmp/k"));
         assert_eq!(cfg.cache.max_bytes.get(), 1);
         assert_eq!(cfg.download.analysis_max_height.get(), 3);
+        assert_eq!(cfg.download.max_bytes.get(), 5);
         assert_eq!(cfg.download.sync_wait_seconds.get(), 4);
         assert_eq!(cfg.budget.max.get(), 6);
-        assert_eq!(cfg.budget.max_stretch_seconds.get(), 7);
         assert!(cfg.network.allow_private_hosts);
     }
 
     #[test]
-    fn rejects_unknown_keys() {
-        for (section, key) in [("budget", "autorun"), ("download", "max_bytes")] {
-            let err = parse_config(&format!("[{section}]\n{key} = 3\n"), &dirs())
-                .expect_err("unknown key");
-            assert!(err.0.contains(key), "message names the key: {err}");
+    fn an_unknown_key_names_its_line_and_the_way_out() {
+        let err = parse_config("[budget]\nmax = 8\nmax_stretch_seconds = 600\n", &dirs())
+            .expect_err("unknown key");
+        for part in ["line 3", "max_stretch_seconds", "delete that line"] {
+            assert!(err.0.contains(part), "{part:?} in {err}");
         }
     }
 
@@ -994,7 +987,7 @@ mod tests {
         let d = dirs();
         let text = uncomment(&render_template(&default_config(&d)));
         assert!(
-            text.contains("\nmax_stretch_seconds = "),
+            text.contains("\nsync_wait_seconds = "),
             "uncommenting must actually enable keys:\n{text}"
         );
         let cfg = parse_config(&text, &d).expect("every uncommented default must be valid");

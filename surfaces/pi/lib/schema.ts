@@ -6,29 +6,21 @@
 import { StringEnum } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
 
-export const TOOL_DESCRIPTION = "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first."
+export const TOOL_DESCRIPTION = "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; `want: \"file\"` saves the video for the user instead."
 
 export const PROMPT_SNIPPET = 'Watch a video (local path or URL) as timestamped frame grids'
 
 export const PARAMETERS = Type.Object(
 	{
+		allow_large: Type.Optional(Type.Boolean({ description: "Download a file past the size limit. Set it only after an answer named the size." })),
 		from: Type.Optional(Type.Union([Type.String(), Type.Number()], { description: "Window start: seconds (83) or timestamp (\"1:23\", \"1:02:03\"). Omit to start from the beginning." })),
 		look: Type.Optional(StringEnum(["overview","detailed","read_text","track_motion"] as const, { description: "How to look: overview (fast triage), detailed (miss nothing), read_text (few large frames to read on-screen text/UI), track_motion (dense small frames for fast action). Subtitle text always rides along in metadata regardless; this only affects frame size/density. Omit for a balanced default." })),
-		raw: Type.Optional(Type.String({ description: "Expert escape hatch: verbatim agent-video core CLI arguments starting with the subcommand, e.g. \"process --strategy keyframes --base-fps 0.2\". Mutually exclusive with every other argument. Input/output plumbing is injected by the server." })),
-		source: Type.String({ description: "Local video file path or URL. Call with only `source` first; the response tells you what to do next." }),
+		quality: Type.Optional(Type.String({ description: "For `want: \"file\"`: \"best\" (default), or the largest height to accept, such as \"720p\"." })),
+		raw: Type.Optional(Type.String({ description: "Expert escape hatch: verbatim agent-video core CLI arguments starting with the subcommand, e.g. \"process --strategy keyframes --base-fps 0.2\". Mutually exclusive with every other argument except `allow_large`. Input/output plumbing is injected by the server." })),
+		source: Type.String({ description: "Local video file path or URL." }),
 		strategy: Type.Optional(StringEnum(["adaptive","keyframes","uniform"] as const, { description: "Which moments become frames: adaptive (default: keyframes plus fill in sparse stretches, right for most footage), keyframes (cheapest scan, frames land on cuts — triage for edited footage, blind to changes inside static shots), uniform (evenly spaced in time — use when keyframes mislead: screen recordings, slides, long static takes). Orthogonal to look, which sets frame size/density." })),
 		until: Type.Optional(Type.Union([Type.String(), Type.Number()], { description: "Window end, same formats. Omit to go to the end of the video." })),
-		want: Type.Optional(StringEnum(["grids","transcript","audio","plan"] as const, { description: "Which view to return over the window: grids (default — frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (probe metadata and follow-up calls, decoding nothing). For a long video, transcript first is the cheapest way to find what is worth looking at." })),
-	},
-	{ additionalProperties: false }
-)
-
-export const CONFIRM_TOOL_DESCRIPTION = "Authorize one pending action a `video` response asked for. Pass the source it concerned and one token copied from that response's `tokens`."
-
-export const CONFIRM_PARAMETERS = Type.Object(
-	{
-		source: Type.String({ description: "The exact source the pending action concerned." }),
-		token: Type.String({ description: "One token copied verbatim from a `confirm_required` response. Tokens stay valid until a newer plan for the same source replaces them." }),
+		want: Type.Optional(StringEnum(["grids","transcript","audio","plan","file"] as const, { description: "Which view to return over the window: grids (default — frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (metadata and follow-up calls, decoding nothing; for a URL, the qualities a file can have with their sizes, downloading nothing), file (save the video file for the user and return its path; URL only, no window; never hand the user the analysis copy). For a long video, transcript first is the cheapest way to find what is worth looking at." })),
 	},
 	{ additionalProperties: false }
 )

@@ -5,7 +5,9 @@ default; an absent file (or an empty document) yields the defaults verbatim.
 Validation runs at load time and is strict: an unknown key, a zero where a
 positive integer is required, an empty path, or
 an unknown browser all fail the load, and a misconfigured server refuses to
-start rather than run on a half-valid config.
+start rather than run on a half-valid config. A key that this version does not
+have (`budget.max_stretch_seconds` was one) is named with its line; delete that
+line.
 
 ## Location
 
@@ -41,7 +43,7 @@ platform-derived.
 |-----|------|---------|----------|
 | `cache` | path | `<cache_dir>/agent-video` | Evictable analysis artifacts: download rips (`downloads/`), probe documents (`probe/`), whisper transcripts (`transcripts/`). Subject to the `[cache]` LRU budget and age sweeps. |
 | `models` | path | `<data_dir>/agent-video/models` | Local ASR weights (SenseVoice + tokens + Silero VAD) provisioned by `install-asr`. Persistent and LRU-exempt — never evicted. |
-| `keep` | path | `<download_dir>` | Landing directory for keep downloads. Files here belong to the user; the harness never evicts or rewrites them. |
+| `keep` | path | `<download_dir>` | Landing directory for `want: "file"`, unless the host names another one ([protocol](protocol.md#the-hosts-directory)). Files here belong to the user; the harness never evicts or rewrites them. |
 
 ### `[cache]`
 
@@ -60,22 +62,19 @@ platform-derived.
 
 ### `[download]`
 
-Download sizes are reported for the agent to assess; they do not impose a download limit.
-
 | Key | Type | Default | Validation | Controls |
 |-----|------|---------|-----------|----------|
-| `analysis_max_height` | integer | `480` | must be > 0 | Frame-height ceiling for analysis rips (the grid-quality ceiling). Part of the rip's cache key, so changing it produces a distinct cache entry rather than serving stale bytes. |
-| `sync_wait_seconds` | integer | `90` | must be > 0 | How long a confirmed download may block the `video` call before detaching into the background tracker. Generous by design: for an agent one blocked call is cheaper than a chain of pending polls, each of which costs a full model round trip. |
+| `analysis_max_height` | integer | `480` | must be > 0 | Frame-height ceiling for analysis rips (the grid-quality ceiling). A source with nothing at or under it gives its smallest rendition. Part of the rip's cache key, so changing it produces a distinct cache entry rather than serving stale bytes. |
+| `max_bytes` | integer | `1073741824` (1 GiB) | must be > 0 | Size past which a download is refused, or stopped when the size was not known, with the size named. The call repeated with `allow_large: true` goes past it. |
+| `sync_wait_seconds` | integer | `300` | must be > 0 | How long a download may block the `video` call before detaching into the background tracker. Generous by design: for an agent one blocked call is cheaper than a chain of pending polls, each of which costs a full model round trip. |
 
 ### `[budget]`
 
-The ladder that gates the decision engine (`crate::plan`), and the ceiling
-on what one MCP result may carry.
+The ceilings on what one render makes and on what one MCP result may carry.
 
 | Key | Type | Default | Validation | Controls |
 |-----|------|---------|-----------|----------|
-| `max` | integer | `8` | must be > 0 | Chunk-count ceiling. Above it the run's chunks are widened to fit or, if even the widened chunks are too thin, it requires explicit consent. A bound on grids, never a prediction: dedup decides the real count after decode. |
-| `max_stretch_seconds` | integer | `600` | must be > 0 | Degradation floor: the most seconds one widened chunk may cover. Past it the plan is likely too thin to be useful, so running it requires explicit consent. |
+| `max` | integer | `8` | must be > 0 | Chunk-count ceiling. Above it the run's chunks are widened to fit, and a `raw` run is refused with the ways to fit. A bound on grids, never a prediction: dedup decides the real count after decode. |
 | `max_response_bytes` | integer | `8388608` (8 MiB) | must be > 0 | Bytes one MCP tool result may carry, text, images and sound together. Grids past it are dropped from the tail, a sound clip past it is cut, and the reply names the `from` that resumes there. Set it to your client's limit if you know it; the CLI writes files and is not affected. |
 
 That last key is a property of your *client*, not of this tool: nothing in
@@ -140,11 +139,11 @@ api_url = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 [download]
 analysis_max_height = 480
-sync_wait_seconds = 90
+max_bytes = 1073741824  # 1 GiB
+sync_wait_seconds = 300
 
 [budget]
 max = 8
-max_stretch_seconds = 600
 max_response_bytes = 8388608  # 8 MiB
 
 [network]

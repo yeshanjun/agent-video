@@ -701,7 +701,7 @@ mod tests {
         let dir = cache.ensure_downloads_dir().expect("mkdir").to_path_buf();
         // The name a real writer would stage under, straight from the
         // grammar's constructor: the sweep must recognize its own inverse.
-        let staging = dir.join(naming::staging_dir_name(&RipKey::fixture("k")));
+        let staging = dir.join(naming::staging_dir_name("k"));
         std::fs::create_dir_all(&staging).expect("mkdir staging");
         std::fs::write(staging.join("k.mp4.part"), b"x").expect("write");
 

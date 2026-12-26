@@ -63,52 +63,20 @@ fn render_probe_doc(probe: &ProbeSummary) -> Option<String> {
     .ok()
 }
 
-/// Marker: the probed media file does not exist. What absence *means*
-/// depends on where the path came from — a user-supplied argument that is
-/// missing is the caller's error, a cache-derived rip that is missing was
-/// evicted underfoot and must be indistinguishable from a cache miss — so
-/// the meaning is assigned by the caller, never here.
-pub(super) struct MediaMissing;
-
-/// Probe failure with absence typed out of the prose.
-pub(super) enum ProbeError {
-    Missing(MediaMissing),
-    Fault(Fault),
-}
-
-/// [`probe_media`] with absence rendered as the user-path diagnosis
-/// (`bad_input: file not found`), for callers whose path is the caller's
-/// own argument.
-pub(super) fn cached_probe(
-    file: &Path,
-    deps: &ServerDeps,
-) -> Result<(ProbeSummary, ContentId), Fault> {
-    probe_media(file, deps).map_err(|e| match e {
-        ProbeError::Missing(MediaMissing) => {
-            Fault::bad_input(format!("file not found: {}", file.display()))
-        }
-        ProbeError::Fault(f) => f,
-    })
-}
-
 /// Probe via content-fingerprint cache; unstable files are probed fresh,
 /// never cached. The cached document is a function of content only:
 /// sidecar subtitle files — a property of the file's directory — are
 /// rescanned live and appended after the cache read, and a cached whisper
 /// transcript decorates the summary last (never the cache entry).
-///
-/// An absent file is [`ProbeError::Missing`], not a rendered fault: only
-/// the caller knows the path's provenance.
 pub(super) fn probe_media(
     file: &Path,
     deps: &ServerDeps,
-) -> Result<(ProbeSummary, ContentId), ProbeError> {
-    let fp = fingerprint_file(file).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => ProbeError::Missing(MediaMissing),
-        _ => ProbeError::Fault(Fault::bad_input(format!(
-            "cannot read {}: {e}",
-            file.display()
-        ))),
+) -> Result<(ProbeSummary, ContentId), Fault> {
+    let fp = fingerprint_file(file).map_err(|e| {
+        Fault::bad_input(match e.kind() {
+            std::io::ErrorKind::NotFound => format!("file not found: {}", file.display()),
+            _ => format!("cannot read {}: {e}", file.display()),
+        })
     })?;
     let cached: Option<ProbeSummary> = fp
         .stable
@@ -132,7 +100,7 @@ pub(super) fn probe_media(
     let mut probe = match cached {
         Some(p) => p,
         None => {
-            let p = deps.prober.probe(file).map_err(ProbeError::Fault)?;
+            let p = deps.prober.probe(file)?;
             if fp.stable
                 && let Some(doc) = render_probe_doc(&p)
                 && let Err(e) = deps.cache.put_probe(&fp.id, &doc)
@@ -255,24 +223,10 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_file_is_a_typed_miss_not_a_rendered_fault() {
-        // The caller alone knows whether absence is a user error or an
-        // evicted cache entry; the probe must not bake in a diagnosis.
-        let env = env(probe(90.0, vec![]), false);
-        assert!(
-            matches!(
-                probe_media(Path::new("/no/such/file.mp4"), &env.deps),
-                Err(ProbeError::Missing(MediaMissing))
-            ),
-            "a missing file surfaces as the typed miss"
-        );
-    }
-
-    #[test]
     fn a_broken_cache_read_degrades_to_a_fresh_probe_not_a_fault() {
         let env = env(probe(90.0, vec![]), false);
         let file = media_file(&env, "talk.mp4");
-        let (_, id) = cached_probe(&file, &env.deps).expect("first probe stores the doc");
+        let (_, id) = probe_media(&file, &env.deps).expect("first probe stores the doc");
         // Corrupt the cache slot into something read_to_string cannot
         // consume: a directory where the document should be.
         let doc_path = env
@@ -286,7 +240,7 @@ mod tests {
         std::fs::create_dir(&doc_path).expect("plant an unreadable entry");
 
         let (summary, _) =
-            cached_probe(&file, &env.deps).expect("a broken read is a miss, never a fault");
+            probe_media(&file, &env.deps).expect("a broken read is a miss, never a fault");
         assert_eq!(summary.duration, 90.0, "the fresh probe answered");
     }
 
@@ -299,7 +253,7 @@ mod tests {
         let file = media_file(&env, "talk.mp4");
         std::fs::write(env.dir.join("talk.srt"), b"").expect("write sidecar");
 
-        let (summary, id) = cached_probe(&file, &env.deps).expect("probe");
+        let (summary, id) = probe_media(&file, &env.deps).expect("probe");
 
         assert_eq!(
             summary.subtitles,
@@ -317,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_probe_rescans_sidecars_on_hit() {
+    fn probe_rescans_sidecars_on_hit() {
         let env = env(probe(90.0, vec![]), false);
         let dir_b = env.dir.join("b");
         std::fs::create_dir_all(&dir_b).expect("create dir b");
@@ -325,7 +279,7 @@ mod tests {
         let file_b = dir_b.join("talk.mp4");
         std::fs::copy(&file_a, &file_b).expect("same content, new directory");
         std::fs::write(dir_b.join("talk.srt"), b"").expect("write sidecar in b");
-        let (_, id) = cached_probe(&file_a, &env.deps).expect("first probe stores the doc");
+        let (_, id) = probe_media(&file_a, &env.deps).expect("first probe stores the doc");
         // A marker only the cache can produce: seeing it back proves the
         // second call was a hit, not a fresh probe.
         let marker = render_probe_doc(&probe(90.0, vec!["embedded #0 (marker)".to_string()]))
@@ -335,7 +289,7 @@ mod tests {
             .put_probe(&id, &marker)
             .expect("seed marker doc");
 
-        let (hit, _) = cached_probe(&file_b, &env.deps).expect("second probe");
+        let (hit, _) = probe_media(&file_b, &env.deps).expect("second probe");
 
         assert_eq!(
             hit.subtitles,

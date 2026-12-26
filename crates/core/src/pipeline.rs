@@ -39,6 +39,7 @@ use output::OutputSession;
 use state::{ProcessState, extract_batch_frames};
 
 pub use crate::subtitle::SubtitleSource;
+pub use chunker::chunk_count;
 pub use extract::extract_range;
 pub use range::{Window, parse_range};
 

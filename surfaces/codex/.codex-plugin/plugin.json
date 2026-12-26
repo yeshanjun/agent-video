@@ -1,7 +1,7 @@
 {
   "name": "agent-video",
   "version": "0.2.0",
-  "description": "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first.",
+  "description": "Watch a video (local path or URL): `want` picks the view — grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; `want: \"file\"` saves the video for the user instead.",
   "homepage": "https://github.com/yeshanjun/agent-video",
   "repository": "https://github.com/yeshanjun/agent-video",
   "license": "Apache-2.0",
