@@ -109,7 +109,7 @@ and used automatically when the file exists and `from_browser` is unset.
 
 | Key | Type | Default | Validation | Controls |
 |-----|------|---------|-----------|----------|
-| `preferred_langs` | array of strings | `["en", "zh"]` | non-empty list of non-empty prefixes | Language preference for electing the one promoted subtitle sidecar from a multi-language yt-dlp download. Prefix-matched (`"en"` claims `"en-US"`), first hit wins; no hit falls back to the first candidate. |
+| `preferred_langs` | array of strings | `["en", "zh"]` | non-empty list of non-empty prefixes | Which one of the subtitle languages that a site lists is downloaded. Prefix-matched (`"en"` claims `"en-US"`), first hit wins; no hit falls back to the first one listed, in alphabetical order. |
 
 ## Complete example
 

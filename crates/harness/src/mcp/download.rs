@@ -4,7 +4,6 @@
 //! channel between the download thread and the protocol; the waiter that
 //! started a job is just its slot's first poller.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -141,15 +140,24 @@ pub(super) fn obtain(
 }
 
 /// What an earlier job left at `key`, if it is still there.
-fn landed(source: &str, key: &DownloadKey, deps: &ServerDeps) -> Option<PathBuf> {
+fn landed(source: &str, key: &DownloadKey, deps: &ServerDeps) -> Option<Downloaded> {
     match key.dest {
-        Dest::Cache => deps.cache.find_download(&rip_key(source, &deps.config)),
+        Dest::Cache => {
+            let rip = rip_key(source, &deps.config);
+            Some(Downloaded {
+                path: deps.cache.find_download(&rip)?,
+                warning: deps.cache.subtitle_fault(&rip),
+            })
+        }
         Dest::File { .. } => {
             let saved = deps.saved.lock().expect("saved files poisoned");
             let (path, id) = saved.get(key).cloned()?;
             drop(saved);
             let same = fingerprint_file(&path).is_ok_and(|now| now.id == id);
-            same.then_some(path)
+            same.then_some(Downloaded {
+                path,
+                warning: None,
+            })
         }
     }
 }
@@ -171,12 +179,7 @@ fn wait_out(
     loop {
         match deps.downloads.poll(key, DOWNLOAD_ABANDON_LIMIT) {
             Poll::Vacant => {
-                return Ok(landed(source, key, deps).map(|path| {
-                    Obtained::Ready(Downloaded {
-                        path,
-                        warning: None,
-                    })
-                }));
+                return Ok(landed(source, key, deps).map(Obtained::Ready));
             }
             Poll::Settled(result) => return result.map(|done| Some(Obtained::Ready(done))),
             Poll::Abandoned => {
@@ -225,11 +228,8 @@ fn perform_download(
     progress: ProgressFn<'_>,
 ) -> Result<Downloaded, Fault> {
     // Another call's job may have come and gone while this one probed.
-    if let Some(path) = landed(&plan.url, key, deps) {
-        return Ok(Downloaded {
-            path,
-            warning: None,
-        });
+    if let Some(done) = landed(&plan.url, key, deps) {
+        return Ok(done);
     }
     let relay = deps.relay()?;
     let rip = rip_key(&plan.url, &deps.config);

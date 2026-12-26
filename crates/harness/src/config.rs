@@ -51,8 +51,7 @@ pub struct Config {
     pub subtitles: SubtitlesCfg,
 }
 
-/// Subtitle sidecar policy; consumed by the yt-dlp source when electing
-/// the one promoted sidecar from a multi-language download.
+/// Which subtitle track yt-dlp fetches for the analysis copy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitlesCfg {
     /// Language preference for the election: prefix-matched (`"en"` claims
@@ -754,7 +753,7 @@ pub fn render_template(cfg: &Config) -> String {
     line(&mut out, "[subtitles]");
     line(
         &mut out,
-        "# Language preference for electing the promoted subtitle sidecar;",
+        "# Language preference for the one subtitle track to download;",
     );
     line(
         &mut out,

@@ -38,6 +38,11 @@ const STALE_STAGING_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Subtitle sidecar extensions living next to cached downloads.
 pub const SUBTITLE_EXTS: [&str; 3] = ["srt", "ass", "vtt"];
 
+/// Two dots keep the subtitle failure note from passing for media.
+pub fn subtitle_note_name(key: &RipKey) -> String {
+    format!("{key}.subtitles.txt")
+}
+
 /// Disk cache rooted at `paths.cache`; all methods create dirs lazily.
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -185,14 +190,13 @@ impl Cache {
     /// LRU clock.
     ///
     /// A key's media file is `{key}.{ext}` with one dot-free extension
-    /// outside [`SUBTITLE_EXTS`], exactly what the fetchers publish; staging
-    /// and promotion temps carry extra dots and are excluded by shape. Among
-    /// rivals from different containers (`k.mp4` beside `k.webm`) the newest
-    /// mtime wins, and the touch keeps it winning.
+    /// outside [`SUBTITLE_EXTS`]. Partial files and subtitle notes carry
+    /// extra dots and are excluded by shape. When containers differ (`k.mp4`
+    /// beside `k.webm`), the newest mtime wins and the touch keeps it winning.
     ///
     /// A hit also refreshes the key's subtitle sidecars, which grids read
-    /// alongside the media; otherwise budget pressure would evict them from
-    /// under a hot rip.
+    /// alongside the media, and its subtitle note; otherwise budget pressure
+    /// would evict them from under a hot rip.
     pub fn find_download(&self, key: &RipKey) -> Option<PathBuf> {
         let entries = fs::read_dir(&self.downloads_dir).ok()?;
         let prefix = format!("{key}.");
@@ -214,7 +218,13 @@ impl Cache {
         for ext in SUBTITLE_EXTS {
             touch(&self.downloads_dir.join(format!("{prefix}{ext}")));
         }
+        touch(&self.downloads_dir.join(subtitle_note_name(key)));
         Some(p)
+    }
+
+    /// Why listing or fetching subtitles failed for this download.
+    pub fn subtitle_fault(&self, key: &RipKey) -> Option<String> {
+        fs::read_to_string(self.downloads_dir.join(subtitle_note_name(key))).ok()
     }
 
     // ── eviction ──
@@ -489,23 +499,13 @@ mod tests {
         let dir = cache.ensure_downloads_dir().expect("mkdir").to_path_buf();
         std::fs::write(dir.join("k1.mp4.part"), b"x").expect("write");
         std::fs::write(dir.join("k1.srt"), b"x").expect("write");
+        std::fs::write(dir.join("k1.subtitles.txt"), b"x").expect("write");
         assert!(cache.find_download(&RipKey::fixture("k1")).is_none());
         std::fs::write(dir.join("k1.mp4"), b"x").expect("write");
         assert_eq!(
             cache.find_download(&RipKey::fixture("k1")).expect("hit"),
             dir.join("k1.mp4")
         );
-    }
-
-    #[test]
-    fn find_download_rejects_multidot_names_as_media() {
-        // A promotion temp (`k.srt.promote`) is neither `.part` nor a
-        // subtitle name; only the one-dot-free-extension shape keeps it
-        // from answering as media.
-        let (cache, _dir) = cache(1024);
-        let dir = cache.ensure_downloads_dir().expect("mkdir").to_path_buf();
-        std::fs::write(dir.join("k1.srt.promote"), b"x").expect("write");
-        assert!(cache.find_download(&RipKey::fixture("k1")).is_none());
     }
 
     #[test]
@@ -546,9 +546,10 @@ mod tests {
         let media = dir.join("k1.mp4");
         let srt = dir.join("k1.srt");
         let vtt = dir.join("k1.vtt");
+        let note = dir.join("k1.subtitles.txt");
         let foreign = dir.join("k2.srt");
         let past = SystemTime::now() - Duration::from_secs(3600);
-        for p in [&media, &srt, &vtt, &foreign] {
+        for p in [&media, &srt, &vtt, &note, &foreign] {
             std::fs::write(p, b"x").expect("write");
             File::options()
                 .append(true)
@@ -560,7 +561,7 @@ mod tests {
         cache.find_download(&RipKey::fixture("k1")).expect("hit");
 
         let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).expect("mtime");
-        for p in [&media, &srt, &vtt] {
+        for p in [&media, &srt, &vtt, &note] {
             assert!(mtime(p) > past, "{} clock moved with the hit", p.display());
         }
         assert_eq!(mtime(&foreign), past, "another key's sidecar is left alone");

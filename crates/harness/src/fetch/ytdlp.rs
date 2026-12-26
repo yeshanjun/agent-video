@@ -18,6 +18,7 @@ use super::{
     Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SizeLimit, SourceInfo, check_opens,
     move_to_free_name,
 };
+use crate::cache::subtitle_note_name;
 use crate::config::Config;
 use crate::cookies::CookieHandle;
 use crate::fault::Fault;
@@ -27,6 +28,7 @@ use crate::relay::PolicyRelay;
 use document::analysis_recipe;
 
 mod document;
+mod subtitles;
 
 pub use document::{YtdlpFormat, YtdlpJson, site_info};
 
@@ -52,94 +54,6 @@ impl YtdlpRecipe {
             .map(|by| ["--format-sort-force".to_string(), "-S".to_string(), by]);
         format.into_iter().chain(sort.into_iter().flatten())
     }
-}
-
-// ── sidecar promotion ──
-
-/// Name segment separating downloaded subtitles from the media's sidecar
-/// namespace: they land as `<key>_subs.<lang>.<ext>`, which core's sidecar
-/// discovery (stem followed by a literal `.`) never claims. Without this,
-/// every multi-language download would make core's auto-detection fail as
-/// ambiguous — promotion elects the single sidecar instead.
-const SUBS_INFIX: &str = "_subs";
-
-/// Copy the preferred-language downloaded subtitle to `<key>.<ext>` — the
-/// rip's one sidecar, picked up by core's auto-detection. `preferred_langs`
-/// is the election policy (`subtitles.preferred_langs` in config.toml):
-/// prefix-matched, first hit wins, no hit falls back to the first candidate.
-///
-/// Only formats core actually reads are eligible
-/// ([`agent_video_core::subtitle::SIDECAR_SUBTITLE_EXTS`]): an unconverted leftover (`--convert-subs`
-/// can fail) must not become a sidecar core cannot parse.
-///
-/// On failure, no partial file remains under the sidecar's name: the copy
-/// goes to a temp name and is renamed into place only once complete, so
-/// adoption can never publish a truncated sidecar. The error is the
-/// caller's to surface — the media itself is unaffected.
-pub fn promote_subtitle(
-    dir: &Path,
-    key: &super::RipKey,
-    preferred_langs: &[String],
-) -> std::io::Result<()> {
-    use agent_video_core::subtitle::SIDECAR_SUBTITLE_EXTS;
-
-    let mut names: Vec<String> = std::fs::read_dir(dir)?
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    names.sort();
-
-    // `<key>_subs.<lang>.<ext>` — lang is a single dot-free segment.
-    let prefix = format!("{key}{SUBS_INFIX}.");
-    let candidates: Vec<(&str, &str, &str)> = names
-        .iter()
-        .filter_map(|n| {
-            let rest = n.strip_prefix(&prefix)?;
-            let (lang, ext) = rest.rsplit_once('.')?;
-            let valid =
-                !lang.is_empty() && !lang.contains('.') && SIDECAR_SUBTITLE_EXTS.contains(&ext);
-            valid.then_some((n.as_str(), lang, ext))
-        })
-        .collect();
-    let preferred = preferred_langs
-        .iter()
-        .find_map(|want| {
-            candidates
-                .iter()
-                .find(|(_, lang, _)| lang.starts_with(want.as_str()))
-        })
-        .or_else(|| candidates.first());
-    let Some((name, _, ext)) = preferred else {
-        return Ok(());
-    };
-    let target = dir.join(format!("{key}.{ext}"));
-    if target.exists() {
-        return Ok(());
-    }
-    // Staging publishes every file it holds (`adopt_into`), so a torn copy
-    // must never rest under a publishable sidecar name: copy to a temp
-    // name, rename into place only when complete, delete the temp on error.
-    let tmp = dir.join(format!("{key}.{ext}.promote"));
-    let copied = std::fs::copy(dir.join(name), &tmp)
-        .map(drop)
-        .and_then(|()| std::fs::rename(&tmp, &target));
-    if copied.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    copied
-}
-
-/// Fold a failed sidecar promotion into the caller-facing warning channel
-/// — the same channel [`settle_exit`] uses for degraded extras: the media
-/// is intact, only the subtitle sidecar is affected.
-fn promotion_warning(result: std::io::Result<()>, warning: Option<String>) -> Option<String> {
-    let Err(e) = result else { return warning };
-    stack_warnings(
-        warning,
-        Some(format!(
-            "the downloaded subtitles could not be promoted to a sidecar ({e}); subtitles may be missing"
-        )),
-    )
 }
 
 /// Stack a later degradation note under an earlier one; either may be
@@ -679,21 +593,6 @@ impl StagingDir {
         std::fs::create_dir_all(&path)?;
         Ok(StagingDir { path })
     }
-
-    /// Move every staged file up into the cache at `dest_dir`; the media named
-    /// by `filepath` (yt-dlp's report, inside staging) maps to its final path.
-    /// Last writer wins: equal keys mean equal recipes.
-    fn adopt_into(&self, dest_dir: &Path, filepath: &Path) -> std::io::Result<PathBuf> {
-        for entry in std::fs::read_dir(&self.path)? {
-            let entry = entry?;
-            sync(&entry.path());
-            std::fs::rename(entry.path(), dest_dir.join(entry.file_name()))?;
-        }
-        let name = filepath
-            .file_name()
-            .ok_or_else(|| std::io::Error::other("yt-dlp reported a nameless filepath"))?;
-        Ok(dest_dir.join(name))
-    }
 }
 
 /// Sync a staged file before its rename: yt-dlp does not, and a crash could
@@ -709,13 +608,8 @@ impl Drop for StagingDir {
     }
 }
 
-/// Judge a finished yt-dlp run. A non-zero exit does not decide failure by
-/// itself: yt-dlp reflects any recorded error in its exit code, including
-/// best-effort side work such as subtitle fetching or conversion (e.g. a
-/// site serving login-gated subtitles). The `after_move:filepath` line
-/// prints only once the media file reached its final path, so `media_landed`
-/// is the ground truth: media on disk downgrades the exit code to a warning
-/// the caller surfaces; no media means the download really failed.
+/// yt-dlp can fail after `after_move:filepath` confirms the media landed.
+/// Keep the file and report such errors as warnings.
 fn settle_exit(
     status: ExitStatus,
     media_landed: bool,
@@ -726,8 +620,7 @@ fn settle_exit(
     }
     if media_landed {
         return Ok(Some(format!(
-            "yt-dlp reported errors after the media file completed (exit {}); best-effort \
-             extras such as subtitles may be missing: {}",
+            "yt-dlp reported errors after the media file completed (exit {}): {}",
             status.code().unwrap_or(1),
             stderr_tail(stderr)
         )));
@@ -748,10 +641,7 @@ fn settle_exit(
 /// Download via yt-dlp, blocking until the file is at its final path; yt-dlp
 /// owns `.part` handling and atomic renames within the staging directory.
 ///
-/// One straight pipeline, destination-blind between its ends: prepare the
-/// `Landing`, assemble `download_args`, pump the child (`run_child`),
-/// judge its verdict (`settle_outcome`), publish (`Landing::publish`). A run
-/// that does not get to the end drops the landing, and its files with it.
+/// Only the analysis copy takes subtitles along, once the media opens.
 pub fn download(
     url: &VettedUrl,
     recipe: &YtdlpRecipe,
@@ -800,7 +690,15 @@ pub fn download(
             )),
         );
     };
-    Ok(Attempt::Complete(landing.publish(filepath, warning, cfg)?))
+    check_opens(&filepath)?;
+    let subtitle_fault = match io {
+        DownloadIo::Cache { key, .. } => {
+            subtitles::fetch(&landing.staging.path, key, cfg, relay).err()
+        }
+        DownloadIo::File { .. } => None,
+    };
+    let done = landing.publish(&filepath, subtitle_fault, warning)?;
+    Ok(Attempt::Complete(done))
 }
 
 /// Report a failed run as short when yt-dlp said so, otherwise as the
@@ -826,8 +724,7 @@ fn short_or(
 }
 
 /// Where a yt-dlp run's files land and how they are published once the
-/// child settles. The whole Cache/File divergence lives at this type's two
-/// ends; the pipeline between is destination-blind.
+/// child settles.
 struct Landing<'a> {
     staging: StagingDir,
     io: DownloadIo<'a>,
@@ -852,46 +749,53 @@ impl<'a> Landing<'a> {
         })
     }
 
-    /// Subtitle output template, outside the media's sidecar namespace
-    /// (see [`SUBS_INFIX`]); only the analysis copy takes subtitles along.
-    /// yt-dlp puts the language before the extension by itself; its template
-    /// has no field for it.
-    fn subtitle_template(&self) -> Option<PathBuf> {
-        match self.io {
-            DownloadIo::Cache { key, .. } => {
-                Some(self.staging.path.join(format!("{key}{SUBS_INFIX}.%(ext)s")))
-            }
-            DownloadIo::File { .. } => None,
-        }
-    }
-
-    /// Publish a finished download out of staging. The analysis copy elects
-    /// its one sidecar first, so that a complete entry is adopted; a failed
-    /// election is a warning, since the media is already on disk.
+    /// Publish only the named files. Replace stale subtitles and notes before
+    /// the media becomes visible to cache readers.
     fn publish(
         self,
-        filepath: PathBuf,
+        media: &Path,
+        subtitle_fault: Option<String>,
         warning: Option<String>,
-        cfg: &Config,
     ) -> Result<Downloaded, Fault> {
-        check_opens(&filepath)?;
-        match self.io {
-            DownloadIo::File { dir, .. } => {
-                sync(&filepath);
-                let name = filepath.file_name().unwrap_or("video".as_ref());
-                let path = move_to_free_name(&filepath, &dir.join(name))?;
-                Ok(Downloaded { path, warning })
-            }
+        let name = media.file_name().unwrap_or("video".as_ref());
+        sync(media);
+        let path = match self.io {
+            DownloadIo::File { dir, .. } => move_to_free_name(media, &dir.join(name))?,
             DownloadIo::Cache { dir, key } => {
-                let promoted =
-                    promote_subtitle(&self.staging.path, key, &cfg.subtitles.preferred_langs);
-                let warning = promotion_warning(promoted, warning);
-                let path = self.staging.adopt_into(dir, &filepath).map_err(|e| {
+                let path = dir.join(name);
+                let staging = &self.staging.path;
+                let publish = || {
+                    let note = subtitle_note_name(key);
+                    if let Some(fault) = &subtitle_fault {
+                        std::fs::write(staging.join(&note), fault)?;
+                    }
+                    for name in [format!("{key}.srt"), note] {
+                        replace(&staging.join(&name), &dir.join(name))?;
+                    }
+                    std::fs::rename(media, &path)
+                };
+                publish().map_err(|e| {
                     Fault::environment(format!("cannot move the download into the cache: {e}"))
                 })?;
-                Ok(Downloaded { path, warning })
+                path
             }
-        }
+        };
+        Ok(Downloaded {
+            path,
+            warning: stack_warnings(subtitle_fault, warning),
+        })
+    }
+}
+
+/// Remove a stale file when this download has no replacement.
+fn replace(staged: &Path, dest: &Path) -> std::io::Result<()> {
+    if staged.exists() {
+        sync(staged);
+        return std::fs::rename(staged, dest);
+    }
+    match std::fs::remove_file(dest) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -943,22 +847,19 @@ fn download_args(
     args.push(format!("after_move:{FILEPATH_PREFIX}%(filepath)s"));
     args.push("-o".to_string());
     args.push(landing.media_template().to_string_lossy().into_owned());
-    if let Some(sub) = landing.subtitle_template() {
+    if matches!(landing.io, DownloadIo::Cache { .. }) {
+        // Some extractors only list tracks under --write-subs. Fetch none yet.
         args.extend(
             [
                 "--write-subs",
                 "--sub-langs",
-                // live_chat and danmaku are sidecar formats core can never
-                // read; danmaku xml additionally makes `--convert-subs`
-                // fail hard on an ffmpeg error.
-                "all,-live_chat,-danmaku",
-                "--convert-subs",
-                "srt",
+                "-all",
+                "--write-info-json",
                 "-o",
             ]
             .map(String::from),
         );
-        args.push(format!("subtitle:{}", sub.display()));
+        args.push(format!("infojson:{}", landing.media_template().display()));
     }
     args.extend(cookies.args());
     args.push(url.as_str().to_string());
@@ -1141,13 +1042,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn degrades_exit_error_to_warning_when_media_landed() {
-        // BiliBili without login: the rip completes, then subtitle
-        // conversion fails and yt-dlp exits 1. The finished media must
-        // survive as a warning, not be discarded as a failed download.
         let warning = settle_exit(exit_status(1), true, "ERROR: Preprocessing: Invalid data")
             .expect("media landed ⇒ success")
             .expect("non-zero exit ⇒ warning");
-        assert!(warning.contains("subtitles may be missing"), "{warning}");
+        assert!(warning.contains("exit 1"), "{warning}");
         assert!(warning.contains("Invalid data"), "stderr rides along");
     }
 
@@ -1264,7 +1162,10 @@ mod tests {
         );
         assert!(!args.iter().any(|a| a == "--quiet"), "{args:?}");
         assert!(
-            !args.iter().any(|a| a == "--write-subs"),
+            !args.iter().any(|a| matches!(
+                a.as_str(),
+                "--write-subs" | "--sub-langs" | "--convert-subs" | "--write-info-json"
+            )),
             "a file for the user is the video alone: {args:?}"
         );
     }
@@ -1332,97 +1233,6 @@ mod tests {
 
     fn temp_dir(tag: &str) -> crate::tempdir::TempDir {
         crate::tempdir::TempDir::new(&format!("av-ytdlp-{tag}"))
-    }
-
-    fn langs(prefs: &[&str]) -> Vec<String> {
-        prefs.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn promotes_the_configured_language_first() {
-        let dir = temp_dir("promote");
-        std::fs::write(dir.join("k_subs.zh-Hans.srt"), b"zh").expect("write");
-        std::fs::write(dir.join("k_subs.en-US.srt"), b"en").expect("write");
-        promote_subtitle(
-            &dir,
-            &crate::fetch::RipKey::fixture("k"),
-            &langs(&["en", "zh"]),
-        )
-        .expect("promote");
-        assert_eq!(std::fs::read(dir.join("k.srt")).expect("promoted"), b"en");
-    }
-
-    #[test]
-    fn promotion_preference_is_policy_not_hardcode() {
-        let dir = temp_dir("promote-zh");
-        std::fs::write(dir.join("k_subs.zh-Hans.srt"), b"zh").expect("write");
-        std::fs::write(dir.join("k_subs.en-US.srt"), b"en").expect("write");
-        promote_subtitle(
-            &dir,
-            &crate::fetch::RipKey::fixture("k"),
-            &langs(&["zh", "en"]),
-        )
-        .expect("promote");
-        assert_eq!(std::fs::read(dir.join("k.srt")).expect("promoted"), b"zh");
-    }
-
-    #[test]
-    fn promote_ignores_unrelated_files() {
-        let dir = temp_dir("unrelated");
-        std::fs::write(dir.join("k.mp4"), b"v").expect("write");
-        promote_subtitle(&dir, &crate::fetch::RipKey::fixture("k"), &langs(&["en"]))
-            .expect("promote");
-        assert!(!dir.join("k.srt").exists());
-    }
-
-    #[test]
-    fn promote_skips_formats_core_cannot_read() {
-        // `--convert-subs srt` can fail; an unconverted leftover must not
-        // become a sidecar core would refuse to parse.
-        let dir = temp_dir("vtt");
-        std::fs::write(dir.join("k_subs.en.vtt"), b"vtt").expect("write");
-        promote_subtitle(&dir, &crate::fetch::RipKey::fixture("k"), &langs(&["en"]))
-            .expect("promote");
-        assert!(!dir.join("k.vtt").exists());
-        assert!(!dir.join("k.srt").exists());
-    }
-
-    #[test]
-    fn failed_promotion_leaves_no_partial_file_in_staging() {
-        // A candidate that cannot be copied (a directory stands in for a
-        // mid-copy I/O error): the sidecar name and the temp name must both
-        // stay absent, or adoption would publish a torn subtitle for the
-        // URL's whole cache lifetime.
-        let dir = temp_dir("torn");
-        std::fs::create_dir(dir.join("k_subs.en.srt")).expect("uncopyable candidate");
-        promote_subtitle(&dir, &crate::fetch::RipKey::fixture("k"), &langs(&["en"]))
-            .expect_err("copy must fail");
-        assert!(!dir.join("k.srt").exists(), "no publishable sidecar");
-        assert!(!dir.join("k.srt.promote").exists(), "no temp leftover");
-    }
-
-    #[test]
-    fn failed_promotion_surfaces_a_warning() {
-        let warning = promotion_warning(Err(std::io::Error::other("disk full")), None)
-            .expect("failure reaches the warning channel");
-        assert!(warning.contains("subtitles may be missing"), "{warning}");
-        assert!(warning.contains("disk full"), "cause rides along");
-    }
-
-    #[test]
-    fn promotion_warning_preserves_the_exit_warning() {
-        let warning = promotion_warning(
-            Err(std::io::Error::other("boom")),
-            Some("exit 1: extras failed".to_string()),
-        )
-        .expect("warning present");
-        assert!(warning.contains("exit 1: extras failed"));
-        assert!(warning.contains("boom"));
-        assert_eq!(
-            promotion_warning(Ok(()), Some("prior".to_string())).as_deref(),
-            Some("prior"),
-            "success passes the channel through untouched"
-        );
     }
 
     #[test]
@@ -1515,18 +1325,14 @@ mod tests {
             landing.media_template().to_string_lossy(),
             "-o must be immediately followed by the media template"
         );
-        let sub_o = args.iter().rposition(|a| a == "-o").expect("subtitle -o");
-        assert_ne!(sub_o, o, "subtitle output gets its own -o");
-        assert!(
-            args[sub_o + 1].starts_with("subtitle:"),
-            "{}",
-            args[sub_o + 1]
-        );
+        assert!(args.iter().any(|a| a == "--write-info-json"));
+        assert!(args.iter().any(|a| a == "--write-subs"));
+        assert!(args.windows(2).any(|w| w == ["--sub-langs", "-all"]));
+        assert!(!args.iter().any(|a| a == "--convert-subs"));
     }
 
     #[test]
-    fn cache_landing_publishes_media_with_promoted_sidecar() {
-        let cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
+    fn cache_landing_publishes_only_the_media_and_its_sidecar() {
         let dir = temp_dir("landing");
         let key = crate::fetch::RipKey::fixture("k");
         let landing = Landing::prepare(DownloadIo::Cache {
@@ -1534,22 +1340,54 @@ mod tests {
             key: &key,
         })
         .expect("staging dir");
-        let staging_path = landing.staging.path.clone();
-        std::fs::write(staging_path.join("k.mp4"), VIDEO).expect("write media");
-        std::fs::write(staging_path.join("k_subs.en.srt"), b"en").expect("write subs");
+        let media = landing.staging.path.join("k.mp4");
+        std::fs::write(&media, VIDEO).expect("write media");
+        std::fs::write(landing.staging.path.join("k.srt"), b"en").expect("write subs");
+        std::fs::write(landing.staging.path.join("k.info.json"), b"{}").expect("listing");
+        std::fs::write(landing.staging.path.join("k.en.vtt"), b"raw").expect("original");
 
-        let downloaded = landing
-            .publish(staging_path.join("k.mp4"), None, &cfg)
-            .expect("publish");
+        let downloaded = landing.publish(&media, None, None).expect("publish");
 
         assert_eq!(downloaded.path, dir.join("k.mp4"));
-        assert!(dir.join("k.srt").exists(), "sidecar elected and adopted");
-        assert!(!staging_path.exists(), "staging cleaned up");
+        assert_eq!(std::fs::read(&downloaded.path).expect("media"), VIDEO);
+        assert_eq!(std::fs::read(dir.join("k.srt")).expect("sidecar"), b"en");
+        assert_eq!(std::fs::read_dir(&*dir).expect("dir").count(), 2);
+    }
+
+    #[test]
+    fn cache_landing_reports_a_subtitle_fault_until_the_next_download() {
+        let dir = temp_dir("subtitle-fault");
+        let key = crate::fetch::RipKey::fixture("k");
+        let io = DownloadIo::Cache {
+            dir: &dir,
+            key: &key,
+        };
+        let publish = |fault, warning| {
+            let landing = Landing::prepare(io).expect("staging dir");
+            let media = landing.staging.path.join("k.mp4");
+            std::fs::write(&media, VIDEO).expect("write media");
+            landing.publish(&media, fault, warning).expect("publish")
+        };
+        let fault = "bad subtitle track";
+        let downloaded = publish(Some(fault.into()), Some("exit 1".into()));
+        assert!(downloaded.path.is_file());
+        let warning = downloaded.warning.expect("warning");
+        assert!(
+            warning.contains(fault) && warning.contains("exit 1"),
+            "{warning}"
+        );
+        let note = dir.join("k.subtitles.txt");
+        assert_eq!(std::fs::read_to_string(&note).expect("note"), fault);
+
+        let sidecar = dir.join("k.srt");
+        std::fs::write(&sidecar, b"old").expect("stale sidecar");
+        assert_eq!(publish(None, None).warning, None);
+        assert!(!note.exists());
+        assert!(!sidecar.exists());
     }
 
     #[test]
     fn a_file_leaves_staging_only_when_it_is_published() {
-        let cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
         let dir = temp_dir("file-landing");
         let landing = Landing::prepare(DownloadIo::File {
             staging: &dir,
@@ -1561,7 +1399,7 @@ mod tests {
         std::fs::write(dir.join("My Video [id].mp4"), b"old").expect("a file of the user");
 
         let downloaded = landing
-            .publish(staged, Some("degraded".to_string()), &cfg)
+            .publish(&staged, None, Some("degraded".to_string()))
             .expect("publish");
 
         assert_eq!(downloaded.path, dir.join("My Video [id] (1).mp4"));
@@ -1609,26 +1447,6 @@ mod tests {
         );
         drop(landing);
         assert_eq!(std::fs::read_dir(&*dir).expect("dir").count(), 0);
-    }
-
-    #[test]
-    fn promoted_layout_yields_exactly_one_core_sidecar() {
-        // The point of the `_subs` namespace: after a multi-language
-        // download plus promotion, core's auto-detection sees exactly one
-        // sidecar instead of failing as ambiguous.
-        let dir = temp_dir("sidecar");
-        std::fs::write(dir.join("k.mp4"), b"v").expect("write");
-        std::fs::write(dir.join("k_subs.en.srt"), b"en").expect("write");
-        std::fs::write(dir.join("k_subs.zh.srt"), b"zh").expect("write");
-        promote_subtitle(
-            &dir,
-            &crate::fetch::RipKey::fixture("k"),
-            &langs(&["en", "zh"]),
-        )
-        .expect("promote");
-
-        let sidecars = agent_video_core::subtitle::find_sidecars(&dir.join("k.mp4"));
-        assert_eq!(sidecars, vec![dir.join("k.srt")]);
     }
 
     /// A long-sleeping child in its own process group, as production spawns

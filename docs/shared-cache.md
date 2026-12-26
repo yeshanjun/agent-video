@@ -75,9 +75,10 @@ ownership test; in-flight staging is exempt from the LRU budget.
   writer's own handle before an atomic rename to the final cache name. A
   crashed writer's `.part` is left for the eviction sweep.
 - **yt-dlp downloads** — `crate::fetch::ytdlp`. Each job downloads into its own
-  `.staging-<key>-<pid>-<seq>/` directory; `adopt_into` fsyncs and renames each
-  file up into the shared cache dir. A crashed job leaves its staging directory
-  for the eviction sweep.
+  `.staging-<key>-<pid>-<seq>/` directory; `Landing::publish` fsyncs and renames
+  the subtitles, the note on why there are none, and last the media up into the
+  shared cache dir. A crashed job leaves its staging directory for the eviction
+  sweep.
 - **Whisper transcripts** — `crate::transcribe::write_srt`. Keyed by content
   fingerprint × transcript identity (`crate::transcribe::transcript_id`:
   engine × model × conditioning), so one recipe's cues never answer for
@@ -148,7 +149,7 @@ pattern.
 | Probe documents (`cache.rs::put_probe`) | 1 | writer-unique `.part` (via `cache::naming`), atomic `rename`, `.part` removed on failure | Yes — pattern 1 already licenses a plain write (same fingerprint ⇒ same JSON, so a torn interleave is harmless); the staged rename is stronger than the pattern requires, and a crashed writer's `.part` is age-swept. |
 | Whisper transcripts (`cache.rs` keying + `transcribe::write_srt`) | 2 | keyed by fingerprint × `transcript_id`; writer-unique `.part` (via `cache::naming`), `rename`, `.part` removed on failure | Yes — the key rules out cross-recipe answers, but decoding is not byte-deterministic, so safety rests on the staged rename: exactly what pattern 2 provides. |
 | Direct downloads (`fetch/direct.rs`) | 2 | writer-unique `.part` (via `cache::naming`), `sync_all`, atomic `rename` | Yes. |
-| yt-dlp downloads (`fetch/ytdlp.rs`) | 2 | per-writer `.staging-…` dir (via `cache::naming`), fsync + per-file `rename` in `adopt_into` | Yes. |
+| yt-dlp downloads (`fetch/ytdlp.rs`) | 2 | per-writer `.staging-…` dir (via `cache::naming`), fsync + per-file `rename` in `Landing::publish` | Yes. |
 | Title sidecars (`cache.rs::put_title`) | 2a | writer-unique `.part` (via `cache::naming`), atomic `hard_link` publish, `.part` removed win or lose | Yes — the link installs the whole title or loses to an existing winner, so first-writer-wins is atomic. |
 | Cookie jar (`cookies.rs`) | 3 | exclusive `.lock`, checkout/commit delta merge, temp + rename publish | Yes. |
 

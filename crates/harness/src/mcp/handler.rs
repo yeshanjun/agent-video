@@ -693,6 +693,24 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_subtitle_fault_reaches_every_view() {
+        let env = env(probe(90.0, vec![]), false);
+        let key = crate::fetch::rip_key(URL, &env.deps.config);
+        let dir = env.deps.cache.ensure_downloads_dir().expect("cache");
+        std::fs::write(dir.join(format!("{key}.mp4")), &env.fetcher.media).expect("media");
+        let fault = "subtitles unavailable: invalid cue";
+        std::fs::write(dir.join(crate::cache::subtitle_note_name(&key)), fault).expect("note");
+
+        for _ in 0..2 {
+            let result = call(&env, json!({"source": URL}));
+            assert_grids(&result);
+            let text = text_of(&result);
+            assert!(text.contains(fault), "{text}");
+        }
+        assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 0);
+    }
+
+    #[test]
     fn a_download_warning_reaches_every_kind_of_answer() {
         for args in [
             json!({"source": URL}),
