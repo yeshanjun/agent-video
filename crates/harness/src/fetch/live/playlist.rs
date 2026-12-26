@@ -18,6 +18,9 @@ pub type ByteRange = (u64, u64);
 /// hundred bytes for each line, however short it is.
 const MOST_LINES: usize = 200_000;
 
+/// The parser also takes some hundred bytes for each attribute of a tag.
+const LONGEST_LINE: usize = 64 * 1024;
+
 /// Each segment is compared with every advertisement. Twitch lists a few.
 const MOST_ADS: usize = 100;
 
@@ -72,7 +75,8 @@ pub struct Playlist {
 /// Parse a media playlist that was read from `base`.
 pub fn parse(text: &[u8], base: &Url) -> Result<Playlist, String> {
     let text = plain_lines(text);
-    if text.lines().nth(MOST_LINES).is_some() {
+    let long = |line: &str| line.len() > LONGEST_LINE;
+    if text.lines().nth(MOST_LINES).is_some() || text.lines().any(long) {
         return Err("it is too long".to_string());
     }
     let base = Arc::new(base.clone());
@@ -398,8 +402,10 @@ pub(crate) mod tests {
         let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n";
         assert!(parse(master, &base).is_err());
         assert!(parse(b"<html></html>", &base).is_err());
-        let long = format!("#EXTM3U\n#EXTINF:1,\na.ts\n{}", "\n".repeat(MOST_LINES));
-        assert!(parse(long.as_bytes(), &base).is_err());
+        for rest in ["\n".repeat(MOST_LINES), "a".repeat(LONGEST_LINE + 1)] {
+            let long = format!("#EXTM3U\n#EXTINF:1,\na.ts\n{rest}");
+            assert!(parse(long.as_bytes(), &base).is_err());
+        }
     }
 
     /// Segments of two seconds, numbered from `first`; a body line goes in

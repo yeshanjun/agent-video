@@ -214,6 +214,22 @@ fn leaves_out_sound_before_the_first_picture() {
     assert_times("duration", &[f64::from(duration)], &[result.duration]);
 }
 
+/// At one picture a second the file has two seconds of sound in front of the first
+/// picture, although they are heard after it.
+#[test]
+fn keeps_sound_that_is_only_stored_before_the_first_picture() {
+    let slow = ["-r", "1", "-tune", "zerolatency"];
+    let fx = require_fixture!(live_piece("muxed.ts", 60.0, "640x360", &slow));
+    let track = Track {
+        pieces: vec![piece(&fx.media, 0.0)],
+    };
+    let (_dir, out, result) = spliced("splice-slow-picture", &[track]);
+
+    let result = result.expect("splices");
+    assert_spans(&result.sound.expect("has sound"), &[(0.0, 12.0)]);
+    assert_times("sound", &tones(&out), &[2.0]);
+}
+
 #[test]
 fn falls_back_to_the_playlist_when_the_clocks_are_not_shared() {
     let picture = require_fixture!(live_piece("picture.ts", 5_000.0, "640x360", &["-an"]));

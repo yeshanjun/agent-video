@@ -105,8 +105,9 @@ pub fn splice(tracks: &[Track], out: &Path, stop: &Stop) -> Result<Spliced> {
     let picture = keep_alike(&mut tracks, PICTURE).ok_or_else(no_picture)?;
     let sound = keep_alike(&mut tracks, SOUND);
     place(&mut tracks);
+    let zero = first_picture(&tracks).ok_or_else(no_picture)?;
 
-    let written = Output::create(out, picture, sound, limit).and_then(|mut output| {
+    let written = Output::create(out, picture, sound, zero, limit).and_then(|mut output| {
         copy(tracks, &mut output, stop)?;
         output.finish()
     });
@@ -154,6 +155,9 @@ struct Run {
     /// Decode time of the first packet, and its presentation time.
     first: f64,
     origin: f64,
+    /// Presentation time of the first keyframe. The pictures shown before it refer
+    /// to pictures that are not in the piece.
+    keyframe: Option<f64>,
     /// Where the last picture or sound of the run ends.
     end: f64,
     /// The decode time that the next packet should have.
@@ -168,9 +172,12 @@ impl Run {
         self.packets == 0 || (stamp.dts - self.next).abs() <= CLOCK_JUMP
     }
 
-    fn push(&mut self, stamp: &Stamp) {
+    fn push(&mut self, stamp: &Stamp, key: bool) {
         if self.packets == 0 {
             (self.first, self.origin, self.end) = (stamp.dts, stamp.pts, stamp.pts);
+        }
+        if key {
+            self.keyframe.get_or_insert(stamp.pts);
         }
         self.end = self.end.max(stamp.pts + stamp.duration);
         self.next = stamp.dts + stamp.duration;
@@ -310,7 +317,7 @@ impl Part {
                         }
                     };
                 }
-                run.push(&stamp);
+                run.push(&stamp, packet.is_key());
                 if run.packets > lane.run.packets {
                     lane.run = *run;
                 }
@@ -434,6 +441,15 @@ fn place(tracks: &mut [Vec<Part>]) {
     }
 }
 
+/// The output time of the first picture that is copied.
+fn first_picture(tracks: &[Vec<Part>]) -> Option<f64> {
+    let mut pictures = tracks
+        .iter()
+        .flatten()
+        .filter_map(|p| p.lanes[PICTURE].as_ref());
+    pictures.find_map(|lane| Some(lane.run.keyframe? + lane.shift))
+}
+
 /// The packets of one track, piece after piece.
 struct Feed<'a> {
     parts: std::vec::IntoIter<Part>,
@@ -445,8 +461,6 @@ struct Feed<'a> {
 struct Open {
     input: InterruptibleInput,
     lanes: Lanes,
-    /// Output time of the keyframe that the picture of this piece starts at.
-    keyframe: Option<f64>,
 }
 
 /// A packet for the output, with its times there.
@@ -467,7 +481,6 @@ impl Feed<'_> {
                     self.open = open(&part.file, self.stop)?.map(|input| Open {
                         input,
                         lanes: part.lanes,
-                        keyframe: None,
                     });
                 }
                 continue;
@@ -493,19 +506,12 @@ impl Open {
             return None;
         }
         lane.run.next = stamp.dts + stamp.duration;
+        if kind == PICTURE && lane.run.keyframe.is_none_or(|start| stamp.pts < start) {
+            return None;
+        }
         stamp.pts += lane.shift;
         // Pictures are never decoded after they are shown; mp4 refuses it.
         stamp.dts = (stamp.dts + lane.shift).min(stamp.pts);
-        if kind == PICTURE {
-            // Pictures shown before the first keyframe refer to pictures that are
-            // not in the piece.
-            if self.keyframe.is_none() && packet.is_key() {
-                self.keyframe = Some(stamp.pts);
-            }
-            if self.keyframe.is_none_or(|start| stamp.pts < start) {
-                return None;
-            }
-        }
         let packet = match &mut lane.annex_b {
             Some(filter) => filter.apply(packet)?,
             None => packet,
@@ -523,8 +529,8 @@ struct Output {
     path: PathBuf,
     context: ffmpeg::format::context::Output,
     lanes: Vec<OutputLane>,
-    /// Where the first picture went: second 0 of the file.
-    zero: Option<f64>,
+    /// The output time that is second 0 of the file: that of the first picture.
+    zero: f64,
     /// How many more bytes may be written.
     left: u64,
 }
@@ -542,6 +548,7 @@ impl Output {
         out: &Path,
         picture: Parameters,
         sound: Option<Parameters>,
+        zero: f64,
         limit: u64,
     ) -> Result<Output> {
         super::init();
@@ -579,7 +586,7 @@ impl Output {
             path: out.to_path_buf(),
             context,
             lanes,
-            zero: None,
+            zero,
             left: limit,
         })
     }
@@ -590,14 +597,8 @@ impl Output {
             kind,
             mut stamp,
         } = copied;
-        // Packets come in decode order, so sound that comes before the first
-        // picture is also heard before it.
-        let zero = match self.zero {
-            None if kind == SOUND => return Ok(()),
-            zero => zero.unwrap_or(stamp.pts),
-        };
-        stamp.pts -= zero;
-        stamp.dts -= zero;
+        stamp.pts -= self.zero;
+        stamp.dts -= self.zero;
         if stamp.pts < 0.0 {
             return Ok(());
         }
@@ -628,7 +629,6 @@ impl Output {
             Err(ffmpeg::Error::InvalidData | ffmpeg::Error::PatchWelcome) => return Ok(()),
             Err(e) => return Err(output_error(&self.path, e)),
         }
-        self.zero = Some(zero);
         lane.last = dts;
         let start = pts as f64 * lane.time_base;
         let end = start + stamp.duration;
@@ -650,7 +650,7 @@ impl Output {
         let duration = ends.map(|span| span.1).fold(0.0, f64::max);
         let mut lanes = self.lanes.into_iter().map(|lane| lane.spans);
         Ok(Spliced {
-            lead: self.zero.unwrap_or_default(),
+            lead: self.zero,
             duration,
             picture: lanes.next().unwrap_or_default(),
             sound: lanes.next(),
