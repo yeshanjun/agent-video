@@ -38,14 +38,18 @@ const INSTALL_HINT: &str = "yt-dlp not found on PATH — install it (https://git
 pub struct YtdlpRecipe {
     /// yt-dlp `-f` format selector.
     pub format: String,
-    /// yt-dlp `-S` order that `format` picks by; `None` = its own.
+    /// yt-dlp `-S` order that `format` picks by, ahead of the preferences of
+    /// the site; `None` = its own.
     pub sort: Option<String>,
 }
 
 impl YtdlpRecipe {
     fn args(&self) -> impl Iterator<Item = String> {
         let format = ["-f".to_string(), self.format.clone()];
-        let sort = self.sort.clone().map(|by| ["-S".to_string(), by]);
+        let sort = self
+            .sort
+            .clone()
+            .map(|by| ["--format-sort-force".to_string(), "-S".to_string(), by]);
         format.into_iter().chain(sort.into_iter().flatten())
     }
 }
@@ -1500,7 +1504,8 @@ mod tests {
             let proxy = argv.iter().position(|a| a == "--proxy").expect("--proxy");
             assert_eq!(argv[proxy + 1], relay.url());
             assert!(argv.windows(2).any(|w| w == ["-f", "bv*+ba/b"]));
-            assert!(argv.windows(2).any(|w| w == ["-S", "height:480"]));
+            let sort = ["--format-sort-force", "-S", "height:480"];
+            assert!(argv.windows(3).any(|w| w == sort));
             assert_eq!(argv.last().expect("url is last"), url.as_str());
         }
 

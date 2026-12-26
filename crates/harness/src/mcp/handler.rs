@@ -19,7 +19,9 @@ use crate::fault::Fault;
 use crate::fetch::Dest;
 use crate::plan::{decide, decide_raw, plan_response, size_label, url_plan};
 use crate::probe::coverage_shortfall;
-use crate::schema::{Intent, Plan, Quality, RecommendedCall, VideoArgs, VideoBody, Want};
+use crate::schema::{
+    Intent, Plan, ProbeSummary, Quality, RecommendedCall, VideoArgs, VideoBody, Want,
+};
 use crate::time::resolve_window;
 
 /// Handle one `video` call end to end; never panics on model input, errors
@@ -62,7 +64,7 @@ fn answer(
 
     if !is_url(&args.source) {
         let media = Path::new(&args.source);
-        return view(&args.source, &intent, media, Vec::new(), deps, notify);
+        return view(&args.source, &intent, media, |_| Vec::new(), deps, notify);
     }
     match intent {
         Intent::Plan => {
@@ -89,17 +91,16 @@ fn view_url(
             Obtained::Ready(copy) => copy,
             Obtained::Pending(pace) => return Ok(pending_result(&pace)),
         };
-        let seen = probe_media(&copy.path, deps).and_then(|(probe, _)| {
-            let mut notices = vec![format!(
+        let origin = |probe: &ProbeSummary| {
+            let note = format!(
                 "this comes from the analysis copy of this URL ({}x{}); for a file for the user, \
                  call with want: \"file\"",
                 probe.width, probe.height
-            )];
-            notices.extend(truncation(&copy.path));
-            notices.extend(copy.warning);
-            view(&args.source, intent, &copy.path, notices, deps, notify)
-        });
-        match seen {
+            );
+            let faults = truncation(&copy.path).into_iter().chain(copy.warning);
+            std::iter::once(note).chain(faults).collect()
+        };
+        match view(&args.source, intent, &copy.path, origin, deps, notify) {
             // Evicted between lookup and use, which is a cache miss.
             Err(_) if !copy.path.exists() => {}
             answer => return answer,
@@ -164,16 +165,18 @@ fn save_file(
     }))
 }
 
-/// Give the view of `media` that the call asks for.
+/// Give the view of `media` that the call asks for. `origin` tells what the
+/// caller must know about where the file comes from.
 fn view(
     source: &str,
     intent: &Intent<'_>,
     media: &Path,
-    mut notices: Vec<String>,
+    origin: impl FnOnce(&ProbeSummary) -> Vec<String>,
     deps: &ServerDeps,
     notify: &Notifier,
 ) -> Result<CallToolResult, Fault> {
     let (probe, content) = probe_media(media, deps)?;
+    let mut notices = origin(&probe);
     let run = match intent {
         Intent::File(_) => {
             return Err(Fault::bad_input(format!(
