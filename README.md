@@ -78,7 +78,7 @@ agent-video audio video.mp4 -o clip.aac --from 1:23 --until 2:00
 # Raw core: no budget ladder, no cached transcript
 agent-video process video.mp4 -o out/
 
-# Straight from a URL (any protocol the build's FFmpeg can open)
+# Straight from the URL of a media file (any protocol the build's FFmpeg has)
 agent-video process https://example.com/talk.mp4 -o out/
 
 # High-density sampling of one time range into a single grid
@@ -91,6 +91,18 @@ agent-video process video.mp4 --json
 Output is one or more `grid_*.jpg` images plus `metadata.json` describing each
 grid, its time range, and its key frames. `--from`/`--until`/`--range` seek by
 timestamp. Run `agent-video process --help` for the full override set.
+
+The input has to hold the media itself: mp4, mkv, webm, mov, ts and the like.
+A playlist or manifest (HLS `.m3u8`, DASH `.mpd`), an RTSP address and a still
+image do not open. Save such a stream as one file first and pass that file:
+
+```bash
+yt-dlp -o talk.mp4 https://example.com/live/index.m3u8
+agent-video watch talk.mp4 -o out/
+```
+
+The MCP `video` tool needs no such step for a playlist URL: it downloads the
+stream with yt-dlp and reads the file that lands.
 
 ## MCP quickstart
 
