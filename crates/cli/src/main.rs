@@ -6,7 +6,8 @@
 //! server exposing the `video` tool), `install-asr` (provision local
 //! recognition weights), `cookie` (manage the jar for login-gated
 //! sites), and `config` (manage config.toml). `process`/`extract` accept a
-//! local file path or any URL the linked FFmpeg can open.
+//! local media file or the URL of one, over any protocol the linked FFmpeg
+//! has.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -393,9 +394,11 @@ fn run_cookie(action: &CookieAction) -> anyhow::Result<()> {
 /// Input source and output directory, shared by both subcommands.
 #[derive(clap::Args)]
 struct IoArgs {
-    /// Input video: a local file path, or any URL the linked FFmpeg can open
-    /// (`https://`, `http://`, ...). The bytes are handed verbatim to the
-    /// demuxer; a protocol this build lacks fails with a coded error.
+    /// Input video: a local media file, or the URL of one over any protocol
+    /// the linked FFmpeg has (`https://`, `http://`, ...). A protocol this
+    /// build lacks fails with a coded error. The input must hold the media
+    /// itself: a playlist or manifest (HLS, DASH) and an RTSP address do not
+    /// open, so save such a stream as one file first.
     input: String,
     /// Output directory. Required unless `--json` selects stdout — the two
     /// destinations are mutually exclusive, so a run names exactly one sink.

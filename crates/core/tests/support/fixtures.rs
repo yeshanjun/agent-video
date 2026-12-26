@@ -629,6 +629,54 @@ pub fn embedded_subtitle_track(duration: f32, cues: u32) -> Option<Fixture> {
     })
 }
 
+/// The [`h264_talk`] tracks under another file name, whose extension picks
+/// the container. `tracks` says which to carry and how: `&["-c", "copy"]`
+/// keeps both as they are, `&["-vn", "-c:a", "flac"]` makes a bare audio file.
+pub fn repacked(duration: f32, name: &str, tracks: &[&str]) -> Option<Fixture> {
+    let base = h264_talk(duration)?;
+    let mut args = strings(&["-i", base.media.to_str().expect("fixture path is utf-8")]);
+    args.extend(strings(tracks));
+    args.push(name.to_string());
+    let dir = cached("repacked", &args, &[name], |scratch| {
+        run_ffmpeg(scratch, &args)
+    });
+    Some(Fixture {
+        media: dir.join(name),
+        sidecar: None,
+        duration,
+    })
+}
+
+/// The [`h264_talk`] tracks as a DASH manifest, one segment file per track
+/// beside it. `media` is the manifest.
+pub fn dash_manifest(duration: f32) -> Option<Fixture> {
+    let base = h264_talk(duration)?;
+    let args = strings(&[
+        "-i",
+        base.media.to_str().expect("fixture path is utf-8"),
+        "-c",
+        "copy",
+        "-f",
+        "dash",
+        "-single_file",
+        "1",
+        "manifest.mpd",
+    ]);
+    let artifacts = [
+        "manifest.mpd",
+        "manifest-stream0.mp4",
+        "manifest-stream1.mp4",
+    ];
+    let dir = cached("dash-manifest", &args, &artifacts, |scratch| {
+        run_ffmpeg(scratch, &args)
+    });
+    Some(Fixture {
+        media: dir.join("manifest.mpd"),
+        sidecar: None,
+        duration,
+    })
+}
+
 fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }

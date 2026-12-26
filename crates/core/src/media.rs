@@ -136,6 +136,10 @@ impl Default for Stop {
 /// protocol/demuxer options, e.g. `("http_proxy", "http://127.0.0.1:port")`;
 /// pass `&[]` for a plain open.
 ///
+/// Only the formats in [`MEDIA_CONTAINERS`] open. Anything else — a
+/// playlist, a manifest, a still image such as a jpg or png — fails with
+/// [`ErrorCode::InputCorrupt`].
+///
 /// The returned [`InterruptibleInput`] derefs to the plain input context
 /// and owns its clone of the token — nothing leaks per open.
 pub fn open_input(
@@ -235,7 +239,27 @@ unsafe extern "C" fn interrupt_poll(opaque: *mut std::ffi::c_void) -> std::ffi::
     std::ffi::c_int::from(stop.load(Ordering::Relaxed))
 }
 
-/// Open an input with both an interrupt callback and an options dictionary.
+/// The formats [`open_input`] opens: containers and bare streams that hold
+/// their media in the one byte stream being read.
+///
+/// The value is libav's `format_whitelist`. libav compares the format it
+/// probed against the list before it runs that format's demuxer, so an
+/// input in any other format is read only as far as probing needs. A
+/// demuxer with several names (`mov,mp4,m4a,3gp,3g2,mj2`) matches on any
+/// one of them.
+///
+/// Left out on purpose are the formats that name media stored somewhere
+/// else — playlists and manifests (`hls`, `dash`, `concat`, `imf`),
+/// session descriptions (`sdp`, `rtsp`), numbered image sequences
+/// (`image2`) — because opening one means opening whatever it names.
+/// Add a format here only if its demuxer reads nothing but its own input.
+pub const MEDIA_CONTAINERS: &str = "\
+    mov,matroska,mpegts,mpeg,avi,flv,asf,ogg,nut,mxf,gxf,rm,dv,wtv,ivf,gif,apng,\
+    h264,hevc,vvc,av1,obu,m4v,mpegvideo,mjpeg,yuv4mpegpipe,\
+    wav,w64,aiff,caf,au,mp3,aac,flac,ac3,eac3,dts,amr,wv,tta,ape";
+
+/// Open an input with both an interrupt callback and an options dictionary,
+/// restricted to [`MEDIA_CONTAINERS`].
 ///
 /// `ffmpeg-next` exposes `input_with_interrupt` and `input_with_dictionary`
 /// but not their union, so this drops to FFI to set the interrupt callback
@@ -252,6 +276,8 @@ fn open_with_interrupt_and_options(
     for (key, value) in options {
         dict.set(key, value);
     }
+    // Set last, so no caller option can widen it.
+    dict.set("format_whitelist", MEDIA_CONTAINERS);
 
     // SAFETY: `ps` is allocated by libav and handed straight to
     // `avformat_open_input`, which on success adopts it (freed later by the
@@ -307,6 +333,18 @@ fn open_error(source: &Source, e: ffmpeg::Error) -> Error {
         ffmpeg::Error::ProtocolNotFound => Error::new(
             ErrorCode::ProtocolUnsupported,
             format!("cannot open {source}: {e} (not compiled into this build's FFmpeg)"),
+        ),
+        // What libav answers when the probed format is not in
+        // `MEDIA_CONTAINERS`. Other causes share the code, so the message
+        // says what opens and does not claim to know the format.
+        ffmpeg::Error::Other { errno } if errno == ffmpeg::error::EINVAL => Error::new(
+            ErrorCode::InputCorrupt,
+            format!(
+                "cannot open {source} as a media container: {e}. Only media files open (mp4, \
+                 mkv, webm, mov, ts, mp3, wav and the like); playlists, and still images \
+                 such as jpg and png, do not. Save a stream as one file first, with yt-dlp \
+                 or `ffmpeg -i <input> -c copy video.mkv`"
+            ),
         ),
         _ => Error::new(
             ErrorCode::InputCorrupt,
@@ -729,6 +767,22 @@ mod tests {
         assert_eq!(
             timeline.seek_target(5.0).as_av_time(),
             5 * ffmpeg::ffi::AV_TIME_BASE as i64
+        );
+    }
+
+    #[test]
+    fn keeps_every_format_that_names_other_media_off_the_list() {
+        let listed: Vec<&str> = MEDIA_CONTAINERS.split(',').collect();
+        for name in [
+            "hls", "dash", "concat", "imf", "sdp", "rtsp", "rtp", "sap", "image2",
+        ] {
+            assert!(!listed.contains(&name), "{name} must not open");
+        }
+        assert!(
+            listed
+                .iter()
+                .all(|n| !n.is_empty() && !n.contains(char::is_whitespace)),
+            "libav matches names exactly: {listed:?}"
         );
     }
 

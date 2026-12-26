@@ -71,8 +71,8 @@ statically compiled FFmpeg matches the same baseline.
 # Smart frame selection + grid composition
 agent-video process video.mp4 -o out/
 
-# Process straight from a URL (any protocol the build's FFmpeg can open;
-# static builds have no TLS — download first or use the MCP path)
+# Process straight from the URL of a media file (any protocol the build's
+# FFmpeg has; static builds have no TLS — download first or use the MCP path)
 agent-video process https://example.com/talk.mp4 -o out/
 
 # Override the canvas edge length
@@ -94,7 +94,10 @@ agent-video process video.mp4 -j 4 --in-flight 2 -o out/
 Output is written to the directory given by `-o`: one or more `grid_*.jpg` images
 plus a `metadata.json` describing each grid, its time range, and its key frames.
 
-The input may be a local path or any URL the linked FFmpeg can open. `--from`/
+The input may be a local media file or the URL of one, over any protocol the
+linked FFmpeg has. It has to hold the media itself: a playlist or manifest (HLS,
+DASH), an RTSP address and a still image such as a jpg or png do not open. Save
+a stream as one file first (`yt-dlp -o talk.mp4 <url>`). `--from`/
 `--until`/`--range` seek by timestamp; over `http(s)://` this needs server Range
 support, else it falls back to a sequential read.
 
