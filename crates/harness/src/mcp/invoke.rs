@@ -2,38 +2,36 @@
 //! Core invocation and transcription execution: build the core child's
 //! argument vector, run it (JSON captured, exit class recovered from the
 //! published exit-code contract), and the `want: "transcript"` flow that
-//! resolves local media, reuses or runs whisper (single-flight per
-//! transcript key), and answers with the transcript itself.
+//! reuses or runs whisper (single-flight per transcript key), and answers
+//! with the transcript itself. Every flow is handed the media's path.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use rmcp::model::CallToolResult;
 
 use super::deps::{Notifier, ServerDeps};
-use super::handler::resolve_media;
-use super::probe_cache::{
-    MediaMissing, ProbeError, effective_prompt_for, probe_media, transcript_id_for,
-};
-use super::wire::{Wire, evicted_rip, failed, is_url, json_result};
+use super::probe_cache::{effective_prompt_for, transcript_id_for};
+use super::wire::{Wire, json_result};
 use crate::core_run::run_core;
 use crate::fault::Fault;
-use crate::identity::{ContentId, fingerprint_file};
-use crate::plan::{CoreInvocation, Sink, plan_response};
-use crate::schema::{TimeValue, VideoArgs, VideoBody};
+use crate::identity::ContentId;
+use crate::plan::{Run, Sink, plan_response};
+use crate::schema::{ProbeSummary, VideoBody};
 use crate::sound;
-use crate::time::{ArgError, Window, resolve_window};
+use crate::time::Window;
 use crate::transcribe::{self, render_transcript};
 use agent_video_core::types::format_ts;
 
 // ── core invocation ──
 
 pub(super) fn run_invocation(
-    media_path: &Path,
-    invocation: &CoreInvocation,
-    notices: &[String],
+    media: &Path,
+    content: &ContentId,
+    run: &Run,
+    mut notices: Vec<String>,
     deps: &ServerDeps,
-) -> CallToolResult {
+) -> Result<CallToolResult, Fault> {
+    notices.extend(run.notices.iter().cloned());
     // Explicit pick, else the cached whisper transcript — looked up through
     // the transcription gate, so a grid landing while whisper still runs
     // waits for the transcript instead of silently rendering without it.
@@ -44,14 +42,12 @@ pub(super) fn run_invocation(
     //
     // This is the concurrency the server owns, which is why it lives here
     // and not in `core_run`: a one-shot caller has no rival to wait for.
-    let mut notices = notices.to_vec();
     let mut transcript_in_flight = false;
-    let subtitle = invocation.subtitle.clone().or_else(|| {
-        let fp = fingerprint_file(media_path).ok()?;
-        let transcript_id = transcript_id_for(&fp.id, deps);
-        let key = transcript_gate_key(&fp.id, &transcript_id);
+    let subtitle = run.invocation.subtitle.clone().or_else(|| {
+        let transcript_id = transcript_id_for(content, deps);
+        let key = (content.clone(), transcript_id.clone());
         match deps.transcriptions.admit_within(key, deps.transcribe_wait) {
-            Some(_hold) => deps.cache.find_transcript(&fp.id, &transcript_id),
+            Some(_hold) => deps.cache.find_transcript(content, &transcript_id),
             None => {
                 transcript_in_flight = true;
                 None
@@ -65,26 +61,14 @@ pub(super) fn run_invocation(
                 .to_string(),
         );
     }
-    match run_core(
+    let meta = run_core(
         deps.core.as_ref(),
-        media_path,
-        invocation,
+        media,
+        &run.invocation,
         subtitle.as_deref(),
         &Sink::Json,
-    ) {
-        Ok(meta) => Wire::new(&deps.config).ready(meta, &notices),
-        Err(fault) => failed(&fault),
-    }
-}
-
-/// The single-flight key for one transcript: content × recipe. One
-/// definition for the transcribe flow (the holder) and the grid flow (the
-/// rendezvous), so the two sides cannot key apart.
-fn transcript_gate_key(
-    fingerprint: &ContentId,
-    transcript_id: &transcribe::TranscriptId,
-) -> (ContentId, transcribe::TranscriptId) {
-    (fingerprint.clone(), transcript_id.clone())
+    )?;
+    Ok(Wire::new(&deps.config).ready(meta, &notices))
 }
 
 // ── original sound ──
@@ -97,57 +81,33 @@ pub(super) fn audio_flow(
     window: Window,
     notices: &[String],
     deps: &ServerDeps,
-) -> CallToolResult {
+) -> Result<CallToolResult, Fault> {
     let wire = Wire::new(&deps.config);
-    match sound::record(media, window, wire.clip_room(source, notices)) {
-        Ok(clip) => wire.sound(source, &clip, notices),
-        Err(fault) => failed(&fault),
-    }
+    let clip = sound::record(media, window, wire.clip_room(source, notices))?;
+    Ok(wire.sound(source, &clip, notices))
 }
 
 // ── transcription execution ──
 
-/// The `want: "transcript"` flow: resolve local media, reuse a cached
-/// transcript, else run whisper; answer with the transcript text. The
-/// handler routes here on [`crate::schema::Intent::Transcribe`], so
-/// exclusivity with `raw`/`confirm`/grid intent is already proven.
+/// The `want: "transcript"` flow: reuse a cached transcript, else run
+/// whisper; answer with the transcript text. The body has no notices, so its
+/// guidance carries `notices`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn transcribe_flow(
-    args: &VideoArgs,
-    from: Option<TimeValue>,
-    until: Option<TimeValue>,
-    deps: &Arc<ServerDeps>,
+    source: &str,
+    media: &Path,
+    probe: &ProbeSummary,
+    content: &ContentId,
+    window: Window,
+    notices: &[String],
+    deps: &ServerDeps,
     notify: &Notifier,
-) -> CallToolResult {
-    let Some(media) = resolve_media(&args.source, deps) else {
-        return failed(&no_cached_rip());
-    };
-    if !deps.whisper.available(&deps.config) {
-        return failed(&Fault::environment(format!(
-            "no transcription available — {}",
-            crate::transcribe::unavailable_hint()
-        )));
-    }
-    let fingerprint = match fingerprint_file(&media) {
-        Ok(fp) => fp.id,
-        // A cache-derived rip that vanished between resolve and open was
-        // evicted underfoot by a concurrent process: a transient race,
-        // never the caller's arguments — unlike the never-downloaded
-        // resolve miss above.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && is_url(&args.source) => {
-            return failed(&evicted_rip());
-        }
-        Err(e) => {
-            return failed(&Fault::bad_input(format!(
-                "cannot read {}: {e}",
-                media.display()
-            )));
-        }
-    };
+) -> Result<CallToolResult, Fault> {
     // The conditioning is content-determined (operator knobs × recorded
     // title), so the transcript identity — and with it the single-flight
     // key and the cache path — is the same for every caller of this
     // content.
-    let prompt = effective_prompt_for(&fingerprint, deps);
+    let prompt = effective_prompt_for(content, deps);
     let transcript_id = transcribe::transcript_id(&deps.config, &prompt);
     let mut decoded_end_seconds: Option<f64> = None;
     {
@@ -163,78 +123,47 @@ pub(super) fn transcribe_flow(
         // a rival that outwaits its own bound answers "in flight" instead
         // of inheriting the winner's whole account.
         let Some(_admitted) = deps.transcriptions.admit_within(
-            transcript_gate_key(&fingerprint, &transcript_id),
+            (content.clone(), transcript_id.clone()),
             deps.transcribe_wait,
         ) else {
-            return failed(&Fault::transient(
+            return Err(Fault::transient(
                 "a transcription of this content is already in flight; it lands in the shared \
-                 cache when it finishes — call again with transcribe to adopt it (or to wait \
-                 again)",
+                 cache when it finishes — repeat this call to adopt it (or to wait again)",
             ));
         };
         if deps
             .cache
-            .find_transcript(&fingerprint, &transcript_id)
+            .find_transcript(content, &transcript_id)
             .is_none()
         {
-            let out = deps.cache.transcript_path(&fingerprint, &transcript_id);
+            let out = deps.cache.transcript_path(content, &transcript_id);
             let mut step = 0.0f64;
-            let notify = Arc::clone(notify);
-            let result =
+            let outcome =
                 deps.whisper
-                    .transcribe(&deps.config, &media, &out, &prompt, &mut |message| {
+                    .transcribe(&deps.config, media, &out, &prompt, &mut |message| {
                         step += 1.0;
                         notify(step, None, message.to_string());
-                    });
-            match result {
-                Ok(outcome) => decoded_end_seconds = Some(outcome.decoded_end_seconds),
-                Err(e) => return failed(&e),
-            }
+                    })?;
+            decoded_end_seconds = Some(outcome.decoded_end_seconds);
         }
     }
-    let (probe, _) = match probe_media(&media, deps) {
-        Ok(v) => v,
-        // Same eviction race as above, later in the flow: the transcript
-        // already landed in the shared cache, so re-download-then-
-        // transcribe adopts it without another whisper run.
-        Err(ProbeError::Missing(MediaMissing)) if is_url(&args.source) => {
-            return failed(&evicted_rip());
-        }
-        Err(ProbeError::Missing(MediaMissing)) => {
-            return failed(&Fault::bad_input(format!(
-                "file not found: {}",
-                media.display()
-            )));
-        }
-        Err(ProbeError::Fault(e)) => return failed(&e),
-    };
     // The transcript is this call's product, not a side effect: read it
     // back and answer with the text itself. With age-sweep removals vetoed
     // by a concurrent touch ([`crate::cache::Cache::evict`]), the only
     // remaining way for it to be absent here is the narrow
     // recheck-to-unlink window of a rival process's sweep — a benign race
     // at the age boundary, not a bug: a retry regenerates it.
-    let Some(srt_path) = deps.cache.find_transcript(&fingerprint, &transcript_id) else {
-        return failed(&transcript_swept());
-    };
-    let srt = match std::fs::read_to_string(&srt_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return failed(&transcript_swept());
-        }
-        Err(e) => {
-            return failed(&Fault::internal(format!(
-                "cannot read the cached transcript {}: {e}",
-                srt_path.display()
-            )));
-        }
-    };
-    // The window is resolved against the real duration, so an out-of-range
-    // slice is rejected here rather than answering with silence.
-    let window = match resolve_window(from.as_ref(), until.as_ref(), probe.duration) {
-        Ok((window, _)) => window,
-        Err(ArgError(message)) => return failed(&Fault::bad_input(message)),
-    };
+    let srt_path = deps
+        .cache
+        .find_transcript(content, &transcript_id)
+        .ok_or_else(transcript_swept)?;
+    let srt = std::fs::read_to_string(&srt_path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => transcript_swept(),
+        _ => Fault::internal(format!(
+            "cannot read the cached transcript {}: {e}",
+            srt_path.display()
+        )),
+    })?;
     let transcript = render_transcript(&srt, window);
     // Coverage is measured before VAD; sparse speech is not truncated audio.
     let truncation_note = decoded_end_seconds
@@ -247,28 +176,17 @@ pub(super) fn transcribe_flow(
             )
         })
         .unwrap_or_default();
-    let next = plan_response(&args.source, &probe, &deps.config);
-    json_result(&VideoBody::Transcript {
+    let notes: String = notices.iter().map(|n| format!("Note: {n}. ")).collect();
+    let next = plan_response(source, probe, &deps.config);
+    Ok(json_result(&VideoBody::Transcript {
         transcript,
         guidance: format!(
-            "{truncation_note}Transcript cached — it rides along with every grid \
+            "{truncation_note}{notes}Transcript cached — it rides along with every grid \
              from now on. {}",
             next.guidance
         ),
         recommended_calls: next.recommended_calls,
-    })
-}
-
-/// The transcription miss for a URL that was never downloaded: `resolve`
-/// found no rip, so the model skipped the consent dance — fixing the call
-/// sequence is the model's own move, hence `bad_input`. A rip that
-/// resolved and *then* vanished is a different state — the transient
-/// [`evicted_rip`], constructed in one place for every flow.
-fn no_cached_rip() -> Fault {
-    Fault::bad_input(
-        "transcription needs local media, and this URL has no cached rip. Call with just \
-         the URL first, confirm a download, then repeat with transcribe.",
-    )
+    }))
 }
 
 /// A transcript removed by a concurrent cache sweep between its creation
@@ -276,20 +194,21 @@ fn no_cached_rip() -> Fault {
 fn transcript_swept() -> Fault {
     Fault::transient(
         "the transcript was evicted by a concurrent cache sweep just as it was being read \
-         back — call again with transcribe to regenerate it",
+         back — repeat this call to regenerate it",
     )
 }
 
 #[cfg(test)]
 mod tests {
     use crate::mcp::testutil::{
-        body_of, call, confirm, env, media_file, offered_tokens, probe, text_of,
+        FakeFetcher, TestEnv, body_of, call, config, env, env_with_fetcher, evict_downloads,
+        media_file, probe, text_of,
     };
     use rmcp::model::{CallToolResult, ContentBlock};
 
     /// White noise is the least compressible sound, so its clip is the largest
     /// one a window of this length can produce.
-    fn noise(env: &crate::mcp::testutil::TestEnv, seconds: usize) -> std::path::PathBuf {
+    fn noise(env: &TestEnv, seconds: usize) -> std::path::PathBuf {
         let mut state = 1u32;
         let samples: Vec<f32> = (0..seconds * 16_000)
             .map(|_| {
@@ -341,12 +260,8 @@ mod tests {
         Some(seconds.parse().expect("seconds"))
     }
 
-    fn set_ceiling(env: &mut crate::mcp::testutil::TestEnv, bytes: u64) {
-        std::sync::Arc::get_mut(&mut env.deps)
-            .expect("sole owner")
-            .config
-            .budget
-            .max_response_bytes = std::num::NonZeroU64::new(bytes).expect("nonzero");
+    fn set_ceiling(env: &mut TestEnv, bytes: u64) {
+        config(env).budget.max_response_bytes = std::num::NonZeroU64::new(bytes).expect("nonzero");
     }
 
     #[test]
@@ -389,10 +304,9 @@ mod tests {
     fn ignores_transcripts_from_other_recipes_without_redownloading_media() {
         let env = env(probe(90.0, vec![]), true);
         let url = "https://example.com/video.mp4";
-        let offer = body_of(&call(&env, serde_json::json!({"source": url})));
-        let token = offered_tokens(&offer).remove(0);
-        confirm(&env, url, &token);
-        let media = super::resolve_media(url, &env.deps).expect("downloaded media");
+        call(&env, serde_json::json!({"source": url}));
+        let key = crate::fetch::rip_key(url, &env.deps.config);
+        let media = env.deps.cache.find_download(&key).expect("downloaded");
         let fp = crate::identity::fingerprint_file(&media)
             .expect("fingerprint")
             .id;
@@ -414,127 +328,45 @@ mod tests {
         assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 1);
     }
 
-    /// Run the URL flow up to a cached analysis rip, then transcribe it.
-    fn download_then_transcribe(env: &crate::mcp::testutil::TestEnv, url: &str) {
-        let offer = body_of(&call(env, serde_json::json!({"source": url})));
-        assert_eq!(offer["status"], "confirm_required", "{offer}");
-        let token = offered_tokens(&offer).remove(0);
-        let done = body_of(&confirm(env, url, &token));
-        assert_eq!(done["status"], "plan", "{done}");
-        let after = body_of(&call(
+    fn transcribe(env: &TestEnv, url: &str) {
+        let body = body_of(&call(
             env,
             serde_json::json!({"source": url, "want": "transcript"}),
         ));
-        assert_eq!(after["status"], "transcript", "{after}");
+        assert_eq!(body["status"], "transcript", "{body}");
     }
 
-    fn titled_env() -> crate::mcp::testutil::TestEnv {
-        use crate::fetch::SourceInfo;
-        use crate::mcp::testutil::{FakeFetcher, analysis_option, env_with_fetcher};
-        use std::sync::Mutex;
-        env_with_fetcher(
-            probe(3600.0, vec![]),
-            true,
-            FakeFetcher {
-                info: SourceInfo {
-                    headline: "\"Rust Ownership Explained\" — a video.".to_string(),
-                    title: Some("Rust Ownership Explained".to_string()),
-                    options: vec![analysis_option()],
-                },
-                gate: None,
-                warning: None,
-                downloads: Mutex::new(0),
-                finished: Mutex::new(0),
-                last_cancel: Mutex::new(None),
-                short_attempts: Mutex::new(0),
-            },
-        )
+    fn titled_env() -> TestEnv {
+        let mut fetcher = FakeFetcher::default();
+        let info = fetcher.info.as_mut().expect("not live");
+        info.title = Some("Rust Ownership Explained".to_string());
+        env_with_fetcher(probe(3600.0, vec![]), true, fetcher)
     }
 
     #[test]
-    fn transcribe_after_full_eviction_is_indistinguishable_from_a_miss() {
-        // The rip was evicted *before* this call resolved it: the flow
-        // observes exactly what a never-downloaded URL looks like, so it
-        // must answer the resolve miss — never diagnose a broken file
-        // argument. (An eviction observed *mid-flow* is distinguishable
-        // and transient; see the underfoot test below.)
-        let env = titled_env();
-        let url = "https://example.com/v.mp4";
-        download_then_transcribe(&env, url);
-        let downloads = env.deps.config.paths.cache.join("downloads");
-        for entry in std::fs::read_dir(&downloads).expect("downloads dir") {
-            std::fs::remove_file(entry.expect("entry").path()).expect("evict the rip");
-        }
-
-        let body = crate::mcp::testutil::body_of(&call(
-            &env,
-            serde_json::json!({"source": url, "want": "transcript"}),
-        ));
-        assert_eq!(body["kind"], "bad_input", "{body}");
-        let error = body["error"].as_str().expect("error text");
-        assert!(
-            error.contains("no cached rip"),
-            "the miss names its healing action: {error}"
-        );
-        assert!(
-            !error.contains("cannot read") && !error.contains("file not found"),
-            "a cache-internal path must never be diagnosed to the model: {error}"
-        );
-    }
-
-    #[test]
-    fn transcribe_rip_evicted_underfoot_answers_transient_with_the_healing_action() {
-        // The rip resolved, then vanished while whisper held the flow open
-        // (a concurrent process's eviction): a transient race, never the
-        // caller's arguments — a kind-branching agent must keep retrying,
-        // and never see a cache-internal path diagnosed.
+    fn a_copy_evicted_underfoot_heals_in_the_same_call() {
+        // The copy vanishes while whisper holds the flow open. Whisper then
+        // fails for want of its file; the call downloads again and answers.
         use std::sync::mpsc;
         let env = titled_env();
-        let url = "https://example.com/v.mp4";
-        let offer = body_of(&call(&env, serde_json::json!({"source": url})));
-        assert_eq!(offer["status"], "confirm_required", "{offer}");
-        let token = offered_tokens(&offer).remove(0);
-        let done = body_of(&confirm(&env, url, &token));
-        assert_eq!(done["status"], "plan", "{done}");
-
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         *env.whisper.gate.lock().expect("whisper gate") = Some((entered_tx, release_rx));
-
-        let body = std::thread::scope(|s| {
-            let transcriber = s.spawn(|| {
-                call(
-                    &env,
-                    serde_json::json!({"source": url, "want": "transcript"}),
-                )
-            });
-            entered_rx
-                .recv()
-                .expect("the transcription reached whisper");
-            let downloads = env.deps.config.paths.cache.join("downloads");
-            for entry in std::fs::read_dir(&downloads).expect("downloads dir") {
-                std::fs::remove_file(entry.expect("entry").path()).expect("evict the rip");
-            }
-            release_tx.send(()).expect("release whisper");
-            body_of(&transcriber.join().expect("transcribe completes"))
+        std::thread::scope(|s| {
+            let transcriber = s.spawn(|| transcribe(&env, "https://example.com/v.mp4"));
+            entered_rx.recv().expect("reached whisper");
+            evict_downloads(&env);
+            release_tx.send(()).expect("release the failing run");
+            release_tx.send(()).expect("release the second run");
+            transcriber.join().expect("the call answers");
         });
-
-        assert_eq!(body["kind"], "transient", "{body}");
-        let error = body["error"].as_str().expect("error text");
-        assert!(
-            error.contains("URL"),
-            "the race names its healing action: {error}"
-        );
-        assert!(
-            !error.contains("cannot read") && !error.contains("file not found"),
-            "a cache-internal path must never be diagnosed to the model: {error}"
-        );
+        assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 2);
     }
 
     #[test]
     fn derived_title_prompt_conditions_url_transcription() {
         let env = titled_env();
-        download_then_transcribe(&env, "https://example.com/v.mp4");
+        transcribe(&env, "https://example.com/v.mp4");
         assert_eq!(
             *env.whisper.prompts.lock().expect("prompts"),
             ["Rust Ownership Explained."],
@@ -545,12 +377,8 @@ mod tests {
     #[test]
     fn operator_prompt_wins_over_the_derived_title() {
         let mut env = titled_env();
-        std::sync::Arc::get_mut(&mut env.deps)
-            .expect("sole owner before threads spawn")
-            .config
-            .whisper
-            .prompt = Some("Kubernetes, etcd, kubelet.".to_string());
-        download_then_transcribe(&env, "https://example.com/v.mp4");
+        config(&mut env).whisper.prompt = Some("Kubernetes, etcd, kubelet.".to_string());
+        transcribe(&env, "https://example.com/v.mp4");
         assert_eq!(
             *env.whisper.prompts.lock().expect("prompts"),
             ["Kubernetes, etcd, kubelet."],

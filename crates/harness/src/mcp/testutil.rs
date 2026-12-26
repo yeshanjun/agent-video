@@ -4,7 +4,6 @@
 //! `TestEnv` that wires them into `ServerDeps` over a temp dir, and small
 //! helpers to drive `handle_video_call` and read its wire result.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -19,12 +18,11 @@ use crate::config::{Config, default_config, test_dirs};
 use crate::core_run::{CoreExit, CoreRun, CoreRunner};
 use crate::fault::Fault;
 use crate::fetch::{
-    Attempt, CancelSignal, DownloadIo, DownloadOption, Downloaded, ProgressFn, Recipe, Shortfall,
-    SourceInfo, direct::DirectRecipe,
+    Attempt, CancelSignal, DownloadIo, DownloadPlan, Downloaded, ProgressFn, Recipe, Rendition,
+    Shortfall, SourceInfo, direct::DirectRecipe, live_stream, move_to_free_name,
 };
 use crate::relay::PolicyRelay;
 use crate::schema::ProbeSummary;
-use crate::tokens::{Dest, DownloadPlan, Tokens};
 
 // ── fakes ──
 
@@ -121,7 +119,7 @@ impl Whisper for FakeWhisper {
     fn transcribe(
         &self,
         _cfg: &Config,
-        _file: &Path,
+        file: &Path,
         out_srt: &Path,
         prompt: &str,
         on_step: &mut dyn FnMut(&str),
@@ -134,6 +132,9 @@ impl Whisper for FakeWhisper {
         if let Some((entered, release)) = &*self.gate.lock().expect("whisper gate") {
             let _ = entered.send(());
             let _ = release.recv();
+        }
+        if !file.exists() {
+            return Err(Fault::internal("the media is gone"));
         }
         on_step("transcribing");
         std::fs::create_dir_all(out_srt.parent().expect("parent")).expect("transcripts dir");
@@ -153,7 +154,8 @@ impl Whisper for FakeWhisper {
 /// fetches so tests can sequence against a download thread they cannot
 /// join.
 pub(crate) struct FakeFetcher {
-    pub(crate) info: SourceInfo,
+    /// `None` = a live stream.
+    pub(crate) info: Option<SourceInfo>,
     pub(crate) gate: Option<Mutex<Receiver<()>>>,
     pub(crate) warning: Option<String>,
     pub(crate) downloads: Mutex<u32>,
@@ -166,6 +168,25 @@ pub(crate) struct FakeFetcher {
     pub(crate) short_attempts: Mutex<u32>,
 }
 
+impl Default for FakeFetcher {
+    fn default() -> Self {
+        FakeFetcher {
+            info: Some(SourceInfo {
+                headline: "A video".to_string(),
+                title: None,
+                analysis: rendition(480, 1024),
+                files: vec![rendition(1080, 4096), rendition(720, 2048)],
+            }),
+            gate: None,
+            warning: None,
+            downloads: Mutex::new(0),
+            finished: Mutex::new(0),
+            last_cancel: Mutex::new(None),
+            short_attempts: Mutex::new(0),
+        }
+    }
+}
+
 impl UrlFetcher for FakeFetcher {
     fn probe_url(
         &self,
@@ -173,7 +194,7 @@ impl UrlFetcher for FakeFetcher {
         _cfg: &Config,
         _relay: &PolicyRelay,
     ) -> Result<SourceInfo, Fault> {
-        Ok(self.info.clone())
+        self.info.clone().ok_or_else(live_stream)
     }
 
     fn download(
@@ -196,7 +217,7 @@ impl UrlFetcher for FakeFetcher {
         }
         let dest = match io {
             DownloadIo::Cache { dir, key } => dir.join(format!("{key}.mp4")),
-            DownloadIo::Keep { dir } => dir.join("v.mp4"),
+            DownloadIo::File { dir } => dir.join("v.mp4"),
         };
         let short = {
             let mut left = self.short_attempts.lock().expect("short_attempts");
@@ -214,8 +235,13 @@ impl UrlFetcher for FakeFetcher {
                 landed: None,
             });
         }
-        let mut f = std::fs::File::create(&dest).expect("create download");
-        f.write_all(b"fake video bytes").expect("write");
+        let staged = dest.with_extension(format!("{:?}.part", std::thread::current().id()));
+        std::fs::write(&staged, b"fake video bytes").expect("write");
+        let dest = match io {
+            DownloadIo::Cache { .. } => std::fs::rename(&staged, &dest).map(|()| dest),
+            DownloadIo::File { .. } => Ok(move_to_free_name(&staged, &dest)?),
+        }
+        .expect("publish");
         progress(16, Some(16));
         *self.finished.lock().expect("finished") += 1;
         Ok(Attempt::Complete(Downloaded {
@@ -280,23 +306,7 @@ pub(crate) struct TestEnv {
 }
 
 pub(crate) fn env(probe_summary: ProbeSummary, whisper_available: bool) -> TestEnv {
-    env_with_fetcher(
-        probe_summary,
-        whisper_available,
-        FakeFetcher {
-            info: SourceInfo {
-                headline: "A video.".to_string(),
-                title: None,
-                options: vec![analysis_option()],
-            },
-            gate: None,
-            warning: None,
-            downloads: Mutex::new(0),
-            finished: Mutex::new(0),
-            last_cancel: Mutex::new(None),
-            short_attempts: Mutex::new(0),
-        },
-    )
+    env_with_fetcher(probe_summary, whisper_available, FakeFetcher::default())
 }
 
 pub(crate) fn env_with_fetcher(
@@ -324,8 +334,8 @@ pub(crate) fn env_with_fetcher(
     });
     let deps = Arc::new(ServerDeps {
         cache,
-        tokens: Tokens::default(),
         downloads: Tracker::default(),
+        saved: Mutex::default(),
         transcriptions: crate::gate::KeyedGate::default(),
         // Generous enough that only tests which shrink it observe the
         // bound; real waits in tests are released in milliseconds.
@@ -346,12 +356,10 @@ pub(crate) fn env_with_fetcher(
     }
 }
 
-pub(crate) fn analysis_option() -> DownloadOption {
-    DownloadOption {
-        dest: Dest::Cache,
-        label: "480p".to_string(),
-        effect: "download the analysis rip".to_string(),
-        estimated_bytes: Some(1024),
+pub(crate) fn rendition(height: u32, bytes: u64) -> Rendition {
+    Rendition {
+        height: Some(height),
+        bytes: Some(bytes),
         recipe: Recipe::Direct(DirectRecipe {
             ext: "mp4".to_string(),
             filename: "v.mp4".to_string(),
@@ -359,17 +367,11 @@ pub(crate) fn analysis_option() -> DownloadOption {
     }
 }
 
-pub(crate) fn keep_option() -> DownloadOption {
-    DownloadOption {
-        dest: Dest::Keep,
-        label: "1080p".to_string(),
-        effect: "save the full-quality file to the keep dir".to_string(),
-        estimated_bytes: Some(4096),
-        recipe: Recipe::Direct(DirectRecipe {
-            ext: "mp4".to_string(),
-            filename: "v.mp4".to_string(),
-        }),
-    }
+/// The test's config, to change before any thread shares it.
+pub(crate) fn config(env: &mut TestEnv) -> &mut Config {
+    &mut Arc::get_mut(&mut env.deps)
+        .expect("sole owner before threads spawn")
+        .config
 }
 
 pub(crate) fn media_file(env: &TestEnv, name: &str) -> PathBuf {
@@ -382,24 +384,14 @@ pub(crate) fn call(env: &TestEnv, args: serde_json::Value) -> CallToolResult {
     call_with_notify(env, args, &null_notifier())
 }
 
-/// Redeem a consent token through the `video_confirm` tool.
-pub(crate) fn confirm(env: &TestEnv, source: impl AsRef<Path>, token: &str) -> CallToolResult {
-    confirm_with_notify(env, source, token, &null_notifier())
-}
-
-pub(crate) fn confirm_with_notify(
+/// A call whose host names the directory of its file.
+pub(crate) fn call_with_keep_dir(
     env: &TestEnv,
-    source: impl AsRef<Path>,
-    token: &str,
-    notify: &super::deps::Notifier,
+    args: serde_json::Value,
+    keep_dir: serde_json::Value,
 ) -> CallToolResult {
-    let serde_json::Value::Object(map) = serde_json::json!({
-        "source": source.as_ref().to_string_lossy(),
-        "token": token,
-    }) else {
-        unreachable!("json! of an object literal is an object");
-    };
-    super::handler::handle_confirm_call(&map, &env.deps, notify)
+    let args = args.as_object().expect("args are an object");
+    handle_video_call(args, Some(&keep_dir), &env.deps, &null_notifier())
 }
 
 /// Drive one call with a caller-owned notifier, for tests pinning who may
@@ -409,10 +401,8 @@ pub(crate) fn call_with_notify(
     args: serde_json::Value,
     notify: &super::deps::Notifier,
 ) -> CallToolResult {
-    let serde_json::Value::Object(map) = args else {
-        panic!("args must be an object");
-    };
-    handle_video_call(&map, &env.deps, notify)
+    let args = args.as_object().expect("args are an object");
+    handle_video_call(args, None, &env.deps, notify)
 }
 
 pub(crate) fn text_of(result: &CallToolResult) -> String {
@@ -431,14 +421,7 @@ pub(crate) fn body_of(result: &CallToolResult) -> serde_json::Value {
     serde_json::from_str(&text_of(result)).expect("body is JSON")
 }
 
-/// The offered token strings of a `confirm_required` body, in offer order.
-/// Tokens are opaque and minted per commit, so tests read them from the
-/// body the model would see instead of assuming any spelling.
-pub(crate) fn offered_tokens(body: &serde_json::Value) -> Vec<String> {
-    body["tokens"]
-        .as_array()
-        .expect("confirm_required body carries tokens")
-        .iter()
-        .map(|t| t["token"].as_str().expect("token is a string").to_string())
-        .collect()
+pub(crate) fn evict_downloads(env: &TestEnv) {
+    let downloads = env.deps.config.paths.cache.join("downloads");
+    std::fs::remove_dir_all(downloads).expect("evict the copy");
 }

@@ -3,8 +3,7 @@
 //! `process`/`extract` run.
 //!
 //! One module per responsibility: argument schema, timestamp policy, budget
-//! ladder, consent tokens, URL sources, disk cache, transcription and weight
-//! provisioning. The [`mcp`] module owns the protocol face (stdio
+//! ladder, URL sources, disk cache, transcription and weight provisioning. The [`mcp`] module owns the protocol face (stdio
 //! server, download tracker, core self-spawn) and the process's only tokio
 //! runtime; everything else is synchronous and server-free.
 
@@ -23,7 +22,6 @@ pub mod install;
 pub mod look;
 pub mod mcp;
 pub mod netguard;
-pub mod offer;
 pub mod plan;
 pub mod probe;
 pub mod proc;
@@ -34,5 +32,4 @@ pub mod sound;
 #[cfg(test)]
 pub(crate) mod tempdir;
 pub mod time;
-pub mod tokens;
 pub mod transcribe;

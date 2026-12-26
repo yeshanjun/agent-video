@@ -185,9 +185,6 @@ enum Command {
         /// Which moments to sample; omit for the lenient adaptive default.
         #[arg(long, value_enum)]
         strategy: Option<StrategyArg>,
-        /// Proceed past a decision the harness would ask a model to confirm.
-        #[arg(long)]
-        yes: bool,
     },
     /// Transcribe a video's audio with whisper and print the cue lines.
     /// The result is cached, and later `watch` runs carry it as subtitles.
@@ -597,11 +594,7 @@ fn run() -> anyhow::Result<()> {
             until,
             look,
             strategy,
-            yes,
-        } => {
-            let args = watch_args(&source, from, until, look, strategy);
-            run_watch(&source, &out, &args, yes)
-        }
+        } => run_watch(&source, &out, from, until, look, strategy),
         Command::Transcript {
             source,
             from,
@@ -629,27 +622,6 @@ fn run() -> anyhow::Result<()> {
 
 // ── harness-backed subcommands ──
 
-/// Build the tool's arguments from CLI flags. The wire struct is the one
-/// definition of what a call means, so the CLI cannot drift into a second
-/// dialect of the same request.
-#[allow(clippy::too_many_arguments)]
-fn watch_args(
-    source: &str,
-    from: Option<String>,
-    until: Option<String>,
-    look: Option<LookArg>,
-    strategy: Option<StrategyArg>,
-) -> harness::schema::VideoArgs {
-    use harness::schema::{TimeValue, VideoArgs};
-    VideoArgs {
-        from: from.map(TimeValue::Text),
-        until: until.map(TimeValue::Text),
-        look: look.map(Into::into),
-        strategy: strategy.map(Into::into),
-        ..VideoArgs::bare(source)
-    }
-}
-
 /// Probe a local file, or fail with the harness's own diagnosis.
 fn probe_local(source: &str) -> anyhow::Result<harness::schema::ProbeSummary> {
     // Name what the caller actually sent. Diagnosing a URL as a missing
@@ -658,7 +630,7 @@ fn probe_local(source: &str) -> anyhow::Result<harness::schema::ProbeSummary> {
     if let agent_video_core::source::Source::Remote(_) = Source::classify(source) {
         anyhow::bail!(
             "{source} is a URL, and this subcommand takes local files. Download it first \
-             — the `mcp` server handles consent and caching for you — then pass the path."
+             — the `mcp` server does that by itself — then pass the path."
         );
     }
     let path = std::path::Path::new(source);
@@ -672,53 +644,29 @@ fn probe_local(source: &str) -> anyhow::Result<harness::schema::ProbeSummary> {
 fn run_watch(
     source: &str,
     out: &std::path::Path,
-    args: &harness::schema::VideoArgs,
-    yes: bool,
+    from: Option<String>,
+    until: Option<String>,
+    look: Option<LookArg>,
+    strategy: Option<StrategyArg>,
 ) -> anyhow::Result<()> {
     use harness::core_run::{SelfSpawn, run_core};
-    use harness::plan::{Decision, Sink};
+    use harness::plan::Sink;
+    use harness::schema::{GridSpec, TimeValue, WindowSpec};
 
     let dirs = harness::config::BaseDirs::detect();
     let cfg = harness::config::load_config(&dirs)?;
     let probe = probe_local(source)?;
 
-    let (invocation, notices) = match harness::plan::decide(args, &probe, &cfg) {
-        Decision::Run {
-            invocation,
-            notices,
-        } => (invocation, notices),
-        // Consent is a round trip for a model and a flag for a person: the
-        // decision is identical, only its delivery differs. No token
-        // registry here — one-shot processes have nothing to remember.
-        Decision::Confirm {
-            consequence,
-            offers,
-        } => {
-            if !yes {
-                eprintln!("{consequence}");
-                for offer in &offers {
-                    eprintln!("  --yes: {}", offer.effect);
-                }
-                anyhow::bail!("refusing without --yes");
-            }
-            match offers.into_iter().next().map(|o| o.action) {
-                Some(harness::tokens::PendingAction::Core(invocation)) => {
-                    (invocation, vec![consequence])
-                }
-                _ => anyhow::bail!("{consequence}"),
-            }
-        }
-        Decision::Plan(plan) => {
-            println!("{}", serde_json::to_string_pretty(&plan.probe)?);
-            return Ok(());
-        }
-        Decision::Saved { path } => {
-            println!("{}", path.display());
-            return Ok(());
-        }
-        Decision::Reject { message } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("this subcommand takes local files only ({other:?})"),
+    let (from, until) = (from.map(TimeValue::Text), until.map(TimeValue::Text));
+    let grid = GridSpec {
+        window: WindowSpec {
+            from: from.as_ref(),
+            until: until.as_ref(),
+        },
+        look: look.map(Into::into),
+        strategy: strategy.map(Into::into),
     };
+    let run = harness::plan::decide(&grid, &probe, &cfg).map_err(|e| anyhow::anyhow!("{}", e.0))?;
 
     // Reuse landed transcripts; only the server waits on in-flight ones.
     let cache = harness::cache::Cache::new(&cfg.paths.cache, cfg.cache.max_bytes);
@@ -732,13 +680,13 @@ fn run_watch(
     let meta = run_core(
         &SelfSpawn,
         std::path::Path::new(source),
-        &invocation,
+        &run.invocation,
         subtitle.as_deref(),
         &Sink::Dir(out.to_path_buf()),
     )
     .map_err(|e| anyhow::anyhow!("{}", e.message))?;
 
-    for notice in &notices {
+    for notice in &run.notices {
         eprintln!("note: {notice}");
     }
     println!("{}", serde_json::to_string_pretty(&meta)?);
@@ -751,11 +699,7 @@ fn run_probe(source: &str) -> anyhow::Result<()> {
     let cfg = harness::config::load_config(&dirs)?;
     let probe = probe_local(source)?;
     let plan = harness::plan::plan_response(source, &probe, &cfg);
-    let body = harness::schema::VideoBody::Plan {
-        probe: plan.probe,
-        guidance: plan.guidance,
-        recommended_calls: plan.recommended_calls,
-    };
+    let body = harness::schema::VideoBody::Plan(plan);
     println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }

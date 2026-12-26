@@ -8,15 +8,15 @@ Instead of feeding a model one frame at a time, agent-video samples frames,
 drops black, blurry and near-duplicate ones, scores the rest, and packs them into grid
 images sized to a single pixel budget — key frames get larger cells so
 important moments keep their detail. The harness adds a policy layer: a budget
-ladder that bounds what a render emits, consent tokens for expensive actions, URL
+ladder that bounds what a render emits, a size limit on downloads, URL
 sources (direct links and yt-dlp), a shared disk cache, and whisper
 transcription that rides along with every grid.
 
 ## Layout
 
 - `crates/core` — media kernel: decode, sample, score, compose grids.
-- `crates/harness` — policy layer over the kernel: budget ladder, consent
-  tokens, URL sources, disk cache, original sound, whisper transcription; `mcp` module owns
+- `crates/harness` — policy layer over the kernel: budget ladder,
+  URL sources, disk cache, original sound, whisper transcription; `mcp` module owns
   the stdio server.
 - `crates/cli` — the `agent-video` binary. Harness-backed: `watch`, `audio`,
   `transcript`, `probe`, `mcp`. Raw core: `process`, `extract`. Plus `install-asr`, `cookie`.
@@ -134,9 +134,12 @@ If you installed via npm, use the npm shim as the command instead:
 }
 ```
 
-Call `video` with just a `source` first: short videos run immediately, longer
-ones answer with a plan and copyable follow-up calls. Set `want: "transcript"`
-to get a transcript back as timestamped lines; it is cached and rides along
+Call `video` with a `source`, a local path or a URL, and it answers with grids of
+frames; `from`, `until` and `look` choose which. A URL is downloaded on the way,
+as a low-resolution copy. `want: "file"` saves the video itself for the user, in
+the `quality` you name, and `want: "plan"` lists the qualities and their sizes
+without a download. A download past `download.max_bytes` (1 GiB) stops to name
+its size and goes on with `allow_large: true`. Set `want: "transcript"` to get a transcript back as timestamped lines; it is cached and rides along
 with every grid afterwards.
 
 Set `want: "audio"` to get the original sound of `from`/`until` as an MCP
@@ -167,7 +170,7 @@ For login-gated sources, manage cookies with `agent-video cookie import`,
 - [docs/config.md](docs/config.md) — `config.toml` reference: every key, its
   default, validation rule, and what it controls.
 - [docs/protocol.md](docs/protocol.md) — the `video` tool wire contract:
-  response states, consent-token lifecycle, and fault classification.
+  response states, downloads, and fault classification.
 - [docs/shared-cache.md](docs/shared-cache.md) — the three legal cross-process
   sharing patterns for cache and cookie-jar artifacts.
 

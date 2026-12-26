@@ -42,10 +42,10 @@ pub fn part_path(dest: &Path) -> PathBuf {
     PathBuf::from(format!("{}.{}{PART_SUFFIX}", dest.display(), writer_id()))
 }
 
-/// Writer-unique staging directory name for cache key `key`:
+/// Writer-unique staging directory name:
 /// `.staging-<key>-<pid>-<seq>` (docs/shared-cache.md, Pattern 2).
 /// Recognized by [`is_staging_dir`].
-pub fn staging_dir_name(key: &crate::fetch::RipKey) -> String {
+pub fn staging_dir_name(key: &str) -> String {
     format!("{STAGING_PREFIX}{key}-{}", writer_id())
 }
 
@@ -98,9 +98,8 @@ mod tests {
 
     #[test]
     fn staging_dir_names_are_writer_unique() {
-        let key = crate::fetch::RipKey::fixture("k");
-        let name = staging_dir_name(&key);
+        let name = staging_dir_name("k");
         assert!(is_staging_dir(&name));
-        assert_ne!(name, staging_dir_name(&key));
+        assert_ne!(name, staging_dir_name("k"));
     }
 }

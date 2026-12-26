@@ -24,71 +24,33 @@ pub(super) use agent_video_core::wire::Metadata as CoreMetadata;
 // ── argument coercion ──
 // Clients do not reliably enforce additionalProperties; coerce defensively.
 
-/// Argument names accepted by `coerce_args`, derived from the published
-/// input schema — the whitelist cannot drift from what `tools/list`
-/// advertises, because it *is* what `tools/list` advertises.
-fn valid_arg_names() -> &'static [String] {
-    use std::sync::OnceLock;
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| property_names(&crate::schema::video_input_schema()))
-}
-
-fn property_names(schema: &serde_json::Value) -> Vec<String> {
-    schema["properties"]
-        .as_object()
-        .expect("input schemas carry an object of properties by construction")
-        .keys()
-        .cloned()
-        .collect()
-}
-
 /// Reject any key the published schema does not advertise.
-fn reject_unknown(
-    raw: &serde_json::Map<String, serde_json::Value>,
-    valid: &[String],
-) -> Result<(), Fault> {
-    for key in raw.keys() {
-        if !valid.iter().any(|name| name == key) {
-            return Err(Fault::bad_input(format!(
-                "unknown argument \"{key}\"; valid: {}",
-                valid.join(", ")
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// A non-empty string argument, or a `bad_input` naming the example form.
-fn required_string(
-    raw: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    example: &str,
-) -> Result<String, Fault> {
-    match raw.get(key) {
-        Some(serde_json::Value::String(s)) if !s.is_empty() => Ok(s.clone()),
-        _ => Err(Fault::bad_input(format!(
-            "{key} must be a non-empty string, e.g. {example}"
+fn reject_unknown(raw: &serde_json::Map<String, serde_json::Value>) -> Result<(), Fault> {
+    let schema = crate::schema::video_input_schema();
+    let valid = schema["properties"]
+        .as_object()
+        .expect("the schema lists its properties");
+    match raw.keys().find(|key| !valid.contains_key(*key)) {
+        None => Ok(()),
+        Some(key) => Err(Fault::bad_input(format!(
+            "unknown argument \"{key}\"; valid: {}",
+            valid.keys().cloned().collect::<Vec<_>>().join(", ")
         ))),
     }
-}
-
-/// Coerce `video_confirm` arguments into the source and token it names.
-pub(super) fn coerce_confirm_args(
-    raw: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(String, String), Fault> {
-    let valid = property_names(&crate::schema::confirm_input_schema());
-    reject_unknown(raw, &valid)?;
-    let source = required_string(raw, "source", r#"{"source": "/videos/talk.mp4"}"#)?;
-    let token = required_string(raw, "token", r#"{"token": "t1"}"#)?;
-    Ok((source, token))
 }
 
 pub(super) fn coerce_args(
     raw: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<VideoArgs, Fault> {
-    let valid = valid_arg_names();
-    reject_unknown(raw, valid)?;
-    let source = required_string(raw, "source", r#"{"source": "/videos/talk.mp4"}"#)?;
+    reject_unknown(raw)?;
+    let source = match raw.get("source") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+        _ => {
+            return Err(Fault::bad_input(
+                r#"source must be a non-empty string, e.g. {"source": "/videos/talk.mp4"}"#,
+            ));
+        }
+    };
     let time = |key: &str, example: &str| -> Result<Option<TimeValue>, Fault> {
         match raw.get(key) {
             None => Ok(None),
@@ -138,6 +100,15 @@ pub(super) fn coerce_args(
             ))
         })?),
     };
+    let quality = string(
+        "quality",
+        r#"quality must be a string, e.g. {"want": "file", "quality": "720p"}"#,
+    )?;
+    let allow_large = match raw.get("allow_large") {
+        None => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return Err(Fault::bad_input("allow_large must be true or false")),
+    };
     let raw_arg = string(
         "raw",
         r#"raw must be a string of core CLI arguments, e.g. {"raw": "process --strategy keyframes"}"#,
@@ -149,6 +120,8 @@ pub(super) fn coerce_args(
         look,
         strategy,
         want,
+        quality,
+        allow_large,
         raw: raw_arg,
     })
 }
@@ -178,20 +151,6 @@ pub(super) fn foreign_scheme(source: &str) -> Option<&str> {
 }
 
 // ── result rendering ──
-
-/// The evicted-underfoot fault: a rip that resolved from the cache and
-/// then vanished before it could be used — a concurrent process's
-/// eviction, never the caller's arguments. Transient by the repo's own
-/// taxonomy (retrying the same call, after a re-download, succeeds), and
-/// the healing action rides in the prose. One constructor, so no call
-/// site can misfile the race under another kind.
-pub(super) fn evicted_rip() -> Fault {
-    Fault::transient(
-        "the cached rip for this URL is gone (evicted underfoot by a concurrent process). \
-         Call again with just the URL to re-download; a finished transcript stays in the \
-         shared cache and is adopted without re-running whisper.",
-    )
-}
 
 pub(super) fn failed(fault: &Fault) -> CallToolResult {
     let body = VideoBody::Failed {
@@ -389,9 +348,9 @@ pub(super) fn pending_result(pace: &Pace) -> CallToolResult {
     json_result(&VideoBody::Pending {
         message: format!(
             "{head}. This call already waited {waited} for it, and the transfer continues in \
-             the background — nothing failed and nothing was lost. Call again with just the \
-             same source: that call waits the same {waited} and returns the finished result \
-             the moment it lands. No argument you can pass makes it faster, so a poll buys \
+             the background — nothing failed and nothing was lost. Repeat this same call: it \
+             waits the same {waited} and gives the finished answer the moment it lands. No \
+             argument you can pass makes it faster, so a poll buys \
              only a fresh byte count — if the numbers above say the wait is long, report the \
              progress to the user or do other work first, and poll after."
         ),

@@ -1,31 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Download execution: start the fetch on its own thread, wait out a sync
-//! grace window (fast downloads answer inline, slow ones detach into the
-//! tracker), verify coverage before caching, sweep, and shape the analysis
-//! or keep response. The tracker is the one channel between the download
-//! thread and the protocol: progress and the final result both land there,
-//! and the inline waiter is just the slot's first poller. Authority flows
-//! the same way: the slot owns the job's cancel signal, and the keep
-//! receipt rides the settlement, so a job that lost its slot can neither
-//! keep working nor record anything.
+//! Download execution: find what is already there, else fetch it on a thread
+//! of its own and wait out a sync grace window. The tracker is the one
+//! channel between the download thread and the protocol; the waiter that
+//! started a job is just its slot's first poller.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use rmcp::model::CallToolResult;
-
 use super::deps::{Notifier, ServerDeps};
-use super::handler::offer_transcription_plan;
-use super::probe_cache::cached_probe;
-use super::tracker::{Admission, DownloadKey, Poll, Settlement};
-use super::wire::{failed, json_result, pending_result};
+use super::tracker::{DownloadKey, Poll};
 use crate::cache::source::SourceId;
 use crate::fault::Fault;
-use crate::fetch::{Attempt, CancelSignal, DownloadIo, Downloaded, ProgressFn, Shortfall, rip_key};
-use crate::plan::{format_bytes, plan_response, size_label};
-use crate::schema::{RecommendedCall, VideoArgs, VideoBody};
-use crate::tokens::{Dest, DownloadPlan, Token};
+use crate::fetch::{
+    Attempt, CancelSignal, Dest, DownloadIo, DownloadPlan, Downloaded, ProgressFn, Shortfall,
+    rip_key,
+};
+use crate::plan::{format_bytes, plan_download};
 
 /// A job with no progress for this long is presumed wedged and abandoned on
 /// the next poll — and abandonment has teeth: dropping the slot trips the
@@ -78,26 +69,11 @@ const _: () = assert!(HEARTBEAT_TICK.as_secs() < DOWNLOAD_ABANDON_LIMIT.as_secs(
 // Each downloader's stall bound must sit inside the tracker's abandon
 // limit, so a network-stalled download always dies (yt-dlp: the watchdog
 // kills the child; direct: the stall guard unblocks the read) before its
-// slot is given up. What the bounds cannot cover — a thread wedged outside
-// its network loop — is defused instead: abandonment trips the slot's
-// cancel signal, and the settlement (keep receipt included) of a job that
-// lost its slot is dropped by the tracker unexecuted.
+// slot is given up.
 const _: () =
     assert!(crate::fetch::ytdlp::NO_PROGRESS_LIMIT.as_secs() <= DOWNLOAD_ABANDON_LIMIT.as_secs());
 const _: () =
     assert!(crate::fetch::direct::IDLE_LIMIT.as_secs() <= DOWNLOAD_ABANDON_LIMIT.as_secs());
-
-/// Tracker slot key for one download job. An analysis rip and a keep
-/// download of the same URL are different jobs — different destinations,
-/// different consent tokens — so they must not share a state machine: a
-/// keep confirm during a running analysis download starts (or observes)
-/// the keep job, never the analysis one.
-pub(super) fn slot_key(source: &str, dest: Dest) -> DownloadKey {
-    DownloadKey {
-        source: SourceId::from_spelling(source),
-        dest,
-    }
-}
 
 /// Progress line for MCP notifications and pending bodies.
 pub(super) fn progress_message(downloaded: u64, total: Option<u64>) -> String {
@@ -123,16 +99,66 @@ impl Pace {
     }
 }
 
-pub(super) enum Waited {
-    Vacant,
-    Settled(CallToolResult),
-    Running(Pace),
-    Abandoned,
+/// What a call gets for its download.
+pub(super) enum Obtained {
+    Ready(Downloaded),
+    Pending(Pace),
 }
 
-/// Wait out the grace window on `key`, forwarding progress. Every
-/// observer waits, so a poll costs wall clock instead of being free.
-pub(super) fn wait_out(key: &DownloadKey, deps: &Arc<ServerDeps>, notify: &Notifier) -> Waited {
+/// Get `source` to `dest`: join the job that is running, else take what an
+/// earlier one left, else probe the URL and start one.
+pub(super) fn obtain(
+    source: &str,
+    dest: Dest,
+    allow_large: bool,
+    deps: &Arc<ServerDeps>,
+    notify: &Notifier,
+) -> Result<Obtained, Fault> {
+    let key = DownloadKey {
+        source: SourceId::from_spelling(source),
+        dest,
+    };
+    if let Some(found) = wait_out(source, &key, deps, notify)? {
+        return Ok(found);
+    }
+    let info = deps
+        .fetcher
+        .probe_url(source, &deps.config, deps.relay()?)?;
+    let plan = plan_download(source, &key.dest, allow_large, info, &deps.config)?;
+    if let Some(reporter) = deps.downloads.admit(&key, DOWNLOAD_ABANDON_LIMIT) {
+        let (key, deps) = (key.clone(), Arc::clone(deps));
+        std::thread::spawn(move || {
+            let cancel = reporter.cancel_signal();
+            let mut progress = |bytes: u64, total: Option<u64>| reporter.progress(bytes, total);
+            let result = perform_download(&plan, &key, &deps, &cancel, &mut progress);
+            reporter.settle(result);
+        });
+    }
+    wait_out(source, &key, deps, notify)?.ok_or_else(|| {
+        Fault::transient("this download failed, and another call took the reason — call again")
+    })
+}
+
+/// What an earlier job left at `key`, if it is still there.
+fn landed(source: &str, key: &DownloadKey, deps: &ServerDeps) -> Option<PathBuf> {
+    match key.dest {
+        Dest::Cache => deps.cache.find_download(&rip_key(source, &deps.config)),
+        Dest::File { .. } => {
+            let saved = deps.saved.lock().expect("saved files poisoned");
+            saved.get(key).filter(|path| path.is_file()).cloned()
+        }
+    }
+}
+
+/// Wait out the grace window on `key`, forwarding progress, then look for
+/// what the job left: with two waiters, only one is handed the result.
+/// `None` = nothing runs and nothing is there.
+fn wait_out(
+    source: &str,
+    key: &DownloadKey,
+    deps: &ServerDeps,
+    notify: &Notifier,
+) -> Result<Option<Obtained>, Fault> {
     let window = Duration::from_secs(u64::from(deps.config.download.sync_wait_seconds.get()));
     let started = Instant::now();
     let deadline = started + window;
@@ -140,9 +166,21 @@ pub(super) fn wait_out(key: &DownloadKey, deps: &Arc<ServerDeps>, notify: &Notif
     let mut first: Option<(Instant, u64)> = None;
     loop {
         match deps.downloads.poll(key, DOWNLOAD_ABANDON_LIMIT) {
-            Poll::Vacant => return Waited::Vacant,
-            Poll::Settled(result) => return Waited::Settled(result),
-            Poll::Abandoned => return Waited::Abandoned,
+            Poll::Vacant => {
+                return Ok(landed(source, key, deps).map(|path| {
+                    Obtained::Ready(Downloaded {
+                        path,
+                        warning: None,
+                    })
+                }));
+            }
+            Poll::Settled(result) => return result.map(|done| Some(Obtained::Ready(done))),
+            Poll::Abandoned => {
+                return Err(Fault::transient(
+                    "the background download stopped reporting progress and was abandoned — \
+                     call again to start over",
+                ));
+            }
             Poll::Running { downloaded, total } => {
                 // MCP progress must not go backwards; a coverage retry
                 // rewinds the byte count, so only growth is reported.
@@ -157,12 +195,12 @@ pub(super) fn wait_out(key: &DownloadKey, deps: &Arc<ServerDeps>, notify: &Notif
                 let (since, base) = *first.get_or_insert((Instant::now(), downloaded));
                 let now = Instant::now();
                 if now >= deadline {
-                    return Waited::Running(Pace {
+                    return Ok(Some(Obtained::Pending(Pace {
                         downloaded,
                         total,
                         rate: rate_of(downloaded.saturating_sub(base), now - since),
                         waited: now - started,
-                    });
+                    })));
                 }
             }
         }
@@ -174,130 +212,52 @@ fn rate_of(bytes: u64, span: Duration) -> Option<f64> {
     (bytes > 0 && span >= Duration::from_secs(1)).then_some(bytes as f64 / span.as_secs_f64())
 }
 
-/// Start the download on its own thread, then wait out a sync grace window:
-/// fast downloads answer inline, slow ones detach into the tracker and are
-/// polled by later calls.
-pub(super) fn execute_download(
-    source: &str,
-    plan: DownloadPlan,
-    token: Token,
-    deps: &Arc<ServerDeps>,
-    notify: &Notifier,
-) -> CallToolResult {
-    // Idempotent redemption: a re-confirmed analysis download serves the
-    // rip that already landed instead of fetching it again.
-    if plan.dest == Dest::Cache
-        && let Some(cached) = deps.cache.find_download(&rip_key(&plan.url, &deps.config))
-    {
-        return analysis_response(source, &cached, None, deps);
-    }
-    let key = slot_key(source, plan.dest);
-    match deps.downloads.admit(&key, DOWNLOAD_ABANDON_LIMIT) {
-        Admission::Started(reporter) => {
-            let deps = Arc::clone(deps);
-            let source = source.to_string();
-            std::thread::spawn(move || {
-                let cancel = reporter.cancel_signal();
-                let mut progress = |bytes: u64, total: Option<u64>| reporter.progress(bytes, total);
-                let settlement =
-                    perform_download(&source, &plan, &token, &deps, &cancel, &mut progress);
-                reporter.settle(settlement);
-            });
-        }
-        Admission::Running { .. } => {}
-        Admission::Settled(result) => return result,
-    }
-    match wait_out(&key, deps, notify) {
-        Waited::Settled(result) => result,
-        Waited::Running(pace) => pending_result(&pace),
-        Waited::Abandoned => failed(&Fault::transient(
-            "the download thread died before reporting a result — call again to retry",
-        )),
-        Waited::Vacant => failed(&Fault::transient(
-            "this download was resolved by a concurrent call for the same source — call again",
-        )),
-    }
-}
-
-/// The blocking download flow: fetch, verify coverage, respond, sweep;
-/// known errors become `Failed`. Returns a [`Settlement`] because the one
-/// durable side effect — the keep receipt — must ride with the result: the
-/// tracker executes it only if this job still owns its slot.
+/// The blocking download flow of a job's thread: fetch, sweep, record.
 fn perform_download(
-    source: &str,
     plan: &DownloadPlan,
-    token: &Token,
-    deps: &Arc<ServerDeps>,
+    key: &DownloadKey,
+    deps: &ServerDeps,
     cancel: &CancelSignal,
     progress: ProgressFn<'_>,
-) -> Settlement {
-    let relay = match deps.relay() {
-        Ok(r) => r,
-        Err(e) => return failed(&e).into(),
-    };
-    let mut fetch = |progress: ProgressFn<'_>| -> Result<Attempt, Fault> {
-        match plan.dest {
-            Dest::Cache => deps
-                .cache
-                .ensure_downloads_dir()
-                .map_err(|e| {
-                    Fault::environment(format!("cannot create the downloads directory: {e}"))
-                })
-                .and_then(|dir| {
-                    let key = rip_key(&plan.url, &deps.config);
-                    deps.fetcher.download(
-                        plan,
-                        DownloadIo::Cache { dir, key: &key },
-                        &deps.config,
-                        relay,
-                        cancel,
-                        progress,
-                    )
-                }),
-            Dest::Keep => std::fs::create_dir_all(&deps.config.paths.keep)
-                .map_err(|e| {
-                    Fault::environment(format!(
-                        "cannot create {}: {e}",
-                        deps.config.paths.keep.display()
-                    ))
-                })
-                .and_then(|()| {
-                    deps.fetcher.download(
-                        plan,
-                        DownloadIo::Keep {
-                            dir: &deps.config.paths.keep,
-                        },
-                        &deps.config,
-                        relay,
-                        cancel,
-                        progress,
-                    )
-                }),
+) -> Result<Downloaded, Fault> {
+    // Another call's job may have come and gone while this one probed.
+    if let Some(path) = landed(&plan.url, key, deps) {
+        return Ok(Downloaded {
+            path,
+            warning: None,
+        });
+    }
+    let relay = deps.relay()?;
+    let rip = rip_key(&plan.url, &deps.config);
+    let io = match &key.dest {
+        Dest::Cache => DownloadIo::Cache {
+            dir: deps.cache.ensure_downloads_dir().map_err(|e| {
+                Fault::environment(format!("cannot create the downloads directory: {e}"))
+            })?,
+            key: &rip,
+        },
+        Dest::File { dir, .. } => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| Fault::environment(format!("cannot create {}: {e}", dir.display())))?;
+            DownloadIo::File { dir }
         }
     };
+    let mut fetch = |progress: ProgressFn<'_>| {
+        deps.fetcher
+            .download(plan, io, &deps.config, relay, cancel, progress)
+    };
     let mut beat = Beat::new(progress);
-    let Downloaded { path, warning } =
-        match fetch_complete(plan.dest, cancel, &mut beat, &mut fetch, RETRIES) {
-            Ok(d) => d,
-            Err(e) => return failed(&e).into(),
-        };
-    // Sweep before building the response, which describes files on disk. The
-    // rip that just landed survives via the eviction grace window.
+    let done = fetch_complete(&key.dest, cancel, &mut beat, &mut fetch, RETRIES)?;
+    // The rip that just landed survives via the eviction grace window.
     let _ = deps.cache.evict(SystemTime::now());
     // Record the probe's title against the landed bytes: transcription
-    // derives its whisper prompt (and thus the transcript's cache key)
-    // from content identity alone, so the title must be recoverable from
-    // the file with no URL in hand — a kept file re-analyzed by path
-    // included. First writer wins (`put_title` is write-once): a
-    // re-download under a retitled upload must not shift the derived
-    // prompt. Best-effort: a rip without a recorded title only loses
-    // the derived prompt, never the download — but the loss must be
-    // observable, because it is not local: an untitled rip derives a
-    // different transcript id than titled rips of the same content on
-    // other machines, splitting the shared transcript cache and
-    // re-running whisper for identical bytes.
+    // derives its whisper prompt (and thus the transcript's cache key) from
+    // content identity alone, with no URL in hand. Best-effort, but the loss
+    // must be observable: an untitled rip derives a different transcript id
+    // than titled rips of the same content on other machines, splitting the
+    // shared transcript cache.
     if let Some(title) = &plan.title
-        && let Ok(fp) = crate::identity::fingerprint_file(&path)
+        && let Ok(fp) = crate::identity::fingerprint_file(&done.path)
         && fp.stable
         && let Err(e) = deps.cache.put_title(&fp.id, title)
     {
@@ -307,35 +267,11 @@ fn perform_download(
              untitled prompt on this machine, splitting the shared transcript cache"
         );
     }
-    match plan.dest {
-        Dest::Cache => analysis_response(source, &path, warning.as_deref(), deps).into(),
-        Dest::Keep => {
-            // The receipt makes later echoes of this token replays instead
-            // of duplicate rips; truncation warnings still fulfill, since
-            // the file belongs to the user. It rides the settlement as an
-            // owned effect, so a disowned job can never write it. The
-            // disowned compensation mirrors it: a file published by a job
-            // that then lost its slot is removed, so the file exists iff
-            // its settlement was adopted (up to a process crash).
-            let response = keep_response(&path, warning.as_deref(), deps);
-            let unadopted = path.clone();
-            let receipt = {
-                // A `Tokens` handle, never `Arc<ServerDeps>`: this closure
-                // is queued into a channel owned by `deps.downloads`, so
-                // capturing the deps graph would close a strong cycle
-                // (deps → tracker → queued settlement → deps) that leaks
-                // the whole graph and defuses the drop bomb below forever.
-                // `Tokens` owns no tracker, so no cycle is constructible.
-                let tokens = deps.tokens.clone();
-                let source = source.to_string();
-                let token = token.clone();
-                move || tokens.fulfill(&source, &token, path)
-            };
-            Settlement::with_owned_effect(response, receipt).or_disowned(move || {
-                let _ = std::fs::remove_file(&unadopted);
-            })
-        }
+    if matches!(key.dest, Dest::File { .. }) {
+        let mut saved = deps.saved.lock().expect("saved files poisoned");
+        saved.insert(key.clone(), done.path.clone());
     }
+    Ok(done)
 }
 
 /// The job's voice to the tracker, and its memory of what it last said.
@@ -367,8 +303,7 @@ impl<'a> Beat<'a> {
     /// last byte count — never backwards from the caller's view, since the
     /// sync waiter forwards growth only.
     ///
-    /// Returns whether the job still owns itself: a disowned job stops
-    /// waiting and stops retrying.
+    /// Returns false once the job was given up.
     fn wait(&mut self, delay: Duration, cancel: &CancelSignal) -> bool {
         let deadline = Instant::now() + delay;
         loop {
@@ -399,16 +334,13 @@ enum Setback {
 ///
 /// The loop sits above both downloaders because only a new invocation
 /// re-extracts, and only re-extraction changes the signed URL a flaky CDN
-/// backend pinned the rip to. It sits below the protocol because the job is
-/// already detached behind the tracker: retrying here costs the caller a
-/// pending poll, not a consent round-trip per attempt.
+/// backend pinned the rip to.
 ///
 /// A short rip that nonetheless landed is kept as the fallback: retries
 /// adopt over the same cache names, so a failed retry still leaves the
-/// first copy, and a caller who asked to keep a file is told what is
-/// wrong with it rather than having it second-guessed.
+/// first copy.
 fn fetch_complete(
-    dest: Dest,
+    dest: &Dest,
     cancel: &CancelSignal,
     beat: &mut Beat<'_>,
     fetch: &mut dyn for<'p> FnMut(ProgressFn<'p>) -> Result<Attempt, Fault>,
@@ -425,9 +357,9 @@ fn fetch_complete(
             match fetch(&mut report) {
                 Ok(Attempt::Complete(done)) => return Ok(done),
                 Ok(Attempt::Short { evidence, landed }) => {
-                    // Keep destinations belong to the user: a landed file is
-                    // reported, never re-fetched behind their back.
-                    if landed.is_some() && dest == Dest::Keep {
+                    // A file for the user is reported as it is: another
+                    // attempt would put a second one beside it.
+                    if landed.is_some() && matches!(dest, Dest::File { .. }) {
                         return Ok(short_landing(landed, evidence, attempts)
                             .expect("a landed rip yields a landing"));
                     }
@@ -505,7 +437,7 @@ fn verdict(
 /// the wait is the whole advice, and it is the part every immediate retry
 /// in the wild got wrong.
 const RETRY_HINT: &str = "the attempts above were already spread over that window, so this \
-     fault outlasts an immediate retry — wait a few minutes before confirming again";
+     fault outlasts an immediate retry — wait a few minutes before calling again";
 
 /// Serve an incomplete rip that landed anyway, with the evidence attached:
 /// the file is real and usable up to where its tracks end, and saying so
@@ -551,71 +483,6 @@ fn join_warning(existing: Option<String>, note: String) -> Option<String> {
     })
 }
 
-/// Prefix for a degraded-but-successful download: the note leads the
-/// guidance so the model sees what is missing (and why) before the next
-/// steps, instead of retrying a download that already succeeded.
-fn warning_prefix(warning: Option<&str>) -> String {
-    warning
-        .map(|w| format!("Warning: {w}\n"))
-        .unwrap_or_default()
-}
-
-/// Analysis rip landed in the evictable cache; answer with the next plan.
-fn analysis_response(
-    source: &str,
-    filepath: &Path,
-    warning: Option<&str>,
-    deps: &Arc<ServerDeps>,
-) -> CallToolResult {
-    let (probe, _) = match cached_probe(filepath, deps) {
-        Ok(v) => v,
-        Err(e) => return failed(&e),
-    };
-    let mut next = plan_response(source, &probe, &deps.config);
-    next.guidance = format!(
-        "{}Analysis rip downloaded ({}, cached, evictable). The URL now resolves to it \
-         automatically. {}",
-        warning_prefix(warning),
-        size_label(probe.size_bytes),
-        next.guidance
-    );
-    offer_transcription_plan(source, &mut next, deps);
-    json_result(&VideoBody::Plan {
-        probe: next.probe,
-        guidance: next.guidance,
-        recommended_calls: next.recommended_calls,
-    })
-}
-
-/// Full-quality download landed in the keep dir; the file belongs to the
-/// user. Also the replay body when a fulfilled keep token is echoed again.
-pub(super) fn keep_response(
-    filepath: &Path,
-    warning: Option<&str>,
-    deps: &Arc<ServerDeps>,
-) -> CallToolResult {
-    let (probe, _) = match cached_probe(filepath, deps) {
-        Ok(v) => v,
-        Err(e) => return failed(&e),
-    };
-    let size = size_label(probe.size_bytes);
-    json_result(&VideoBody::Plan {
-        guidance: format!(
-            "{}Saved to {} ({size}). This file belongs to the user: hand the path over if they \
-             want to watch it, and they may move or rename it freely. To analyze it, call \
-             again with the (possibly moved) path as source — probe results are keyed by \
-             content, so a move stays a cache hit.",
-            warning_prefix(warning),
-            filepath.display()
-        ),
-        probe,
-        recommended_calls: vec![RecommendedCall {
-            call: VideoArgs::bare(&filepath.to_string_lossy()),
-            note: "analyze the saved file".to_string(),
-        }],
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,7 +507,7 @@ mod tests {
 
     /// Drive `fetch_complete` over a scripted sequence of attempts;
     /// returns its verdict and how many attempts it spent.
-    fn run(dest: Dest, script: Vec<Result<Attempt, Fault>>) -> (Result<Downloaded, Fault>, usize) {
+    fn run(dest: &Dest, script: Vec<Result<Attempt, Fault>>) -> (Result<Downloaded, Fault>, usize) {
         let mut script = script.into_iter();
         let mut spent = 0;
         let mut sink = |_, _| {};
@@ -653,10 +520,17 @@ mod tests {
         (result, spent)
     }
 
+    fn file() -> Dest {
+        Dest::File {
+            quality: crate::schema::Quality::Best,
+            dir: "/keep".into(),
+        }
+    }
+
     #[test]
     fn retries_a_short_rip_without_the_caller() {
         let (result, attempts) = run(
-            Dest::Cache,
+            &Dest::Cache,
             vec![
                 short(None),
                 short(None),
@@ -676,7 +550,7 @@ mod tests {
 
     #[test]
     fn reports_an_exhausted_burst_with_its_shape() {
-        let (result, attempts) = run(Dest::Cache, vec![short(None), short(None), short(None)]);
+        let (result, attempts) = run(&Dest::Cache, vec![short(None), short(None), short(None)]);
 
         assert_eq!(attempts, 3, "the ladder bounds the attempts");
         let fault = result.expect_err("nothing landed");
@@ -695,7 +569,7 @@ mod tests {
     #[test]
     fn serves_a_short_rip_that_landed_when_retries_run_out() {
         let (result, _) = run(
-            Dest::Cache,
+            &Dest::Cache,
             vec![short(Some(landed("first.mp4"))), short(None), short(None)],
         );
 
@@ -710,21 +584,18 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_landed_file_without_second_guessing_the_user() {
-        let (result, attempts) = run(Dest::Keep, vec![short(Some(landed("user.mp4")))]);
+    fn a_short_file_for_the_user_is_not_fetched_twice() {
+        let (result, attempts) = run(&file(), vec![short(Some(landed("user.mp4")))]);
 
-        assert_eq!(
-            attempts, 1,
-            "a keep file belongs to the user, not to the retry loop"
-        );
+        assert_eq!(attempts, 1);
         let served = result.expect("the file landed");
         assert!(served.warning.expect("disclosed").contains("truncated"));
     }
 
     #[test]
-    fn retries_a_keep_download_that_landed_nothing() {
+    fn retries_a_file_that_landed_nothing() {
         let (result, attempts) = run(
-            Dest::Keep,
+            &file(),
             vec![short(None), Ok(Attempt::Complete(landed("user.mp4")))],
         );
 
@@ -738,7 +609,7 @@ mod tests {
     #[test]
     fn refuses_to_retry_a_fault_no_re_extraction_can_heal() {
         let (result, attempts) = run(
-            Dest::Cache,
+            &Dest::Cache,
             vec![Err(Fault::environment("yt-dlp is not installed"))],
         );
 
@@ -750,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn stops_retrying_once_the_job_is_disowned() {
+    fn stops_retrying_once_the_job_is_given_up() {
         let cancel = CancelSignal::new();
         let mut sink = |_, _| {};
         let mut beat = Beat::new(&mut sink);
@@ -761,7 +632,7 @@ mod tests {
             short(None)
         };
 
-        let result = fetch_complete(Dest::Cache, &cancel, &mut beat, &mut fetch, RETRIES);
+        let result = fetch_complete(&Dest::Cache, &cancel, &mut beat, &mut fetch, RETRIES);
 
         assert_eq!(spent, 1, "a job that lost its slot must not keep working");
         assert!(result.is_err());
@@ -789,7 +660,7 @@ mod tests {
     #[test]
     fn a_spent_ladder_reports_the_cause_that_ended_it() {
         let (result, _) = run(
-            Dest::Cache,
+            &Dest::Cache,
             vec![
                 Err(Fault::transient("connection reset by peer")),
                 Err(Fault::transient("connection reset by peer")),

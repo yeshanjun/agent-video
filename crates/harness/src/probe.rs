@@ -172,13 +172,13 @@ pub fn coverage_shortfall(file: &Path) -> Option<CoverageShortfall> {
 /// header (moov etc.) without downloading the payload; `size_bytes` is
 /// unknown (the caller may fill it via HEAD). Fails when the URL is not
 /// direct media (HTML pages land here) or the probe exceeds
-/// [`URL_PROBE_TIMEOUT`].
+/// [`URL_PROBE_TIMEOUT`]. `None` is media that reports no duration.
 ///
 /// `relay` routes libav's connection through the policy relay via the
 /// `http_proxy` demuxer option, so the demuxer's own hostname resolution
 /// and redirect-following are re-screened per connection rather than
 /// trusted from the up-front [`crate::netguard::vet`].
-pub fn probe_media_url(url: &str, relay: &PolicyRelay) -> Result<ProbeSummary, Fault> {
+pub fn probe_media_url(url: &str, relay: &PolicyRelay) -> Result<Option<ProbeSummary>, Fault> {
     let source = Source::classify(url);
     // A deadline token arms libav's interrupt callback, turning a stalled
     // open/read into AVERROR_EXIT after the timeout. The context's own
@@ -186,15 +186,18 @@ pub fn probe_media_url(url: &str, relay: &PolicyRelay) -> Result<ProbeSummary, F
     let stop = media::Stop::after(URL_PROBE_TIMEOUT);
     let proxy = relay.url();
     let ictx = media::open_input(&source, &stop, &[("http_proxy", &proxy)])?;
+    if media::duration_seconds(&ictx, &source).is_err() {
+        return Ok(None);
+    }
     let summary = media::summarize_input(&ictx, &source)?;
-    Ok(ProbeSummary {
+    Ok(Some(ProbeSummary {
         duration: round_centis(summary.duration),
         width: summary.width,
         height: summary.height,
         size_bytes: None,
         container: Some(container_label(&summary.container)),
         subtitles: describe_subtitles(&summary),
-    })
+    }))
 }
 
 #[cfg(test)]

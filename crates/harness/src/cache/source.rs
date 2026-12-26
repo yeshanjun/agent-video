@@ -2,8 +2,8 @@
 //! Canonical source identity.
 //!
 //! The one definition of "same source" that every keyed surface derives
-//! from: the consent-token registry keys offer sets on [`SourceId`] values
-//! and the disk cache hashes [`SourceId::cache_key`], so the two sides
+//! from: the download tracker keys jobs on [`SourceId`] values and the disk
+//! cache hashes [`SourceId::cache_key`], so the two sides
 //! cannot disagree about which spellings name one source — there is no
 //! second normalization to drift from this one.
 //!

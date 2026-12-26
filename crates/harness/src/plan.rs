@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Decision engine.
+//! Decision engine: pure `(arguments, facts, config) → action`.
 //!
-//! Pure `(args, probe, config) → action`; consent state lives in the passed
-//! [`Tokens`]. Grid count picks extract vs process; the budget ladder
-//! gates on stretch and consent. Never panics on model input — invalid input
-//! becomes a `Reject` with a model-presentable message.
+//! Chunk count picks extract vs process and widens what is past the ceiling;
+//! a download is picked, and held against the size limit, from what its
+//! source reports. Invalid input becomes a model-presentable error.
 
 use super::config::Config;
+use super::fault::Fault;
+use super::fetch::{Dest, DownloadPlan, Rendition, SizeLimit, SourceInfo};
 use super::look::{LookKnobs, preset_for};
-use super::raw::{RawSubcommand, SanitizedFlags, parse_raw};
-use super::schema::{GridSpec, Intent, Look, ProbeSummary, RecommendedCall, Strategy, VideoArgs};
+use super::raw::{RawInvocation, RawSubcommand, SanitizedFlags};
+use super::schema::{
+    GridSpec, Look, Plan, ProbeSummary, Quality, RecommendedCall, Strategy, VideoArgs, Want,
+};
 use super::time::{ArgError, Window, resolve_window};
-use super::tokens::{DownloadPlan, OfferDraft, PendingAction, Redemption, Token, Tokens};
 use agent_video_core::types::format_ts;
 
 /// Output sink for a core run.
@@ -204,108 +206,15 @@ impl std::fmt::Display for ExtractRange {
     }
 }
 
-/// Probe-only decision; also reused verbatim after analysis downloads.
+/// A core run, and what its answer has to say about it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PlanDecision {
-    pub probe: ProbeSummary,
-    pub guidance: String,
-    pub recommended_calls: Vec<RecommendedCall>,
+pub struct Run {
+    pub invocation: CoreInvocation,
+    pub notices: Vec<String>,
 }
 
-/// What a `video` call does.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Decision {
-    Run {
-        invocation: CoreInvocation,
-        notices: Vec<String>,
-    },
-    Download {
-        plan: DownloadPlan,
-        /// The redeemed token, so a completed keep download can be recorded
-        /// back into the registry ([`Tokens::fulfill`]) as a receipt.
-        token: Token,
-        notices: Vec<String>,
-    },
-    /// A keep token echoed after its download already completed: the file
-    /// at `path` is the answer, no work left to authorize.
-    Saved {
-        path: std::path::PathBuf,
-    },
-    Plan(PlanDecision),
-    /// Record the original sound of a window.
-    Audio {
-        window: Window,
-        notices: Vec<String>,
-    },
-    /// Consent required: the drafts carry the model-facing effect lines
-    /// and the actions to register — the caller commits them on render,
-    /// and the registry mints the tokens ([`Tokens::commit`]).
-    Confirm {
-        consequence: String,
-        offers: Vec<OfferDraft>,
-    },
-    Reject {
-        message: String,
-    },
-}
-
-/// Decide what a video call does; invalid input becomes `Reject`. Pure:
-/// consent offers ride the returned decision, the caller commits them.
-pub fn decide(args: &VideoArgs, probe: &ProbeSummary, cfg: &Config) -> Decision {
-    match decide_inner(args, probe, cfg) {
-        Ok(d) => d,
-        Err(ArgError(message)) => Decision::Reject { message },
-    }
-}
-
-/// Redeem a consent token: a lookup against the pending store, no probe
-/// needed (a URL source may not exist locally until its download runs).
-pub fn redeem(source: &str, token: &str, store: &Tokens) -> Decision {
-    let token = Token::new(token);
-    let Some(redemption) = store.take(source, &token) else {
-        return Decision::Reject {
-            message: format!(
-                "token \"{token}\" is unknown or stale for this source. Tokens stay valid \
-                 until a newer plan replaces them; call video again for the current plan \
-                 and its tokens."
-            ),
-        };
-    };
-    let notices = vec![format!("confirmed: {token}")];
-    match redemption {
-        Redemption::Fresh(PendingAction::Core(invocation)) => Decision::Run {
-            invocation,
-            notices,
-        },
-        Redemption::Fresh(PendingAction::Download(plan)) => Decision::Download {
-            plan,
-            token,
-            notices,
-        },
-        Redemption::Fulfilled(path) => Decision::Saved { path },
-    }
-}
-
-fn decide_inner(
-    args: &VideoArgs,
-    probe: &ProbeSummary,
-    cfg: &Config,
-) -> Result<Decision, ArgError> {
-    let grid = match args.intent()? {
-        Intent::Raw(raw) => return decide_raw(raw, probe, cfg),
-        Intent::Plan => {
-            return Ok(Decision::Plan(plan_response(&args.source, probe, cfg)));
-        }
-        // The caller routes transcription before deciding; one reaching here
-        // is out of band and decides as a bare grid call.
-        Intent::Transcript(_) => GridSpec::default(),
-        Intent::Audio(spec) => {
-            let (window, notices) = resolve_window(spec.from, spec.until, probe.duration)?;
-            return Ok(Decision::Audio { window, notices });
-        }
-        Intent::Grid(grid) => grid,
-    };
-
+/// Decide the core run of a grid view.
+pub fn decide(grid: &GridSpec<'_>, probe: &ProbeSummary, cfg: &Config) -> Result<Run, ArgError> {
     let (window, mut notices) =
         resolve_window(grid.window.from, grid.window.until, probe.duration)?;
     let look = preset_for(grid.look);
@@ -314,14 +223,10 @@ fn decide_inner(
     // from above and never predicts it.
     let chunks = ((span / look.chunk_seconds()).ceil() as u32).max(1);
 
-    // Planning before decoding earns its keep only where there is a
-    // download to avoid; that path reaches `plan_response` directly once
-    // the rip lands.
-
     // An explicit strategy is a temporal-selection request extract's dense
     // range sampling would ignore, so it stays on the process path.
     if chunks == 1 && grid.strategy.is_none() {
-        return Ok(Decision::Run {
+        return Ok(Run {
             invocation: CoreInvocation {
                 args: CoreArgs::Extract {
                     look,
@@ -334,87 +239,144 @@ fn decide_inner(
     }
 
     let max = cfg.budget.max.get();
-    if chunks <= max {
-        return Ok(Decision::Run {
-            invocation: process_invocation(look, grid.strategy, None, window),
-            notices,
-        });
-    }
-
-    // `span > 0` makes the ceiling at least 1, as core requires.
-    let stretched = (span / f64::from(max)).ceil() as u32;
-    let invocation = process_invocation(look, grid.strategy, Some(stretched), window);
-    // The degradation floor (budget.max_stretch_seconds): past it, chunks
-    // are too thin to run without consent.
-    if stretched <= cfg.budget.max_stretch_seconds.get() {
+    // `span > 0` makes the widened length at least 1, as core requires.
+    let widened = (chunks > max).then(|| (span / f64::from(max)).ceil() as u32);
+    if let Some(seconds) = widened {
         notices.push(format!(
             "budget: the requested density would cut this window into {chunks} chunks, past \
-             the {max}-grid ceiling; chunks are widened to ~{stretched}s each, so the frames \
+             the {max}-grid ceiling; chunks are widened to ~{seconds}s each, so the frames \
              below are spread thinner in time. Zoom into a range with from/until for full \
              density."
         ));
-        return Ok(Decision::Run {
-            invocation,
-            notices,
-        });
     }
-
-    // Even widened, the chunks would be absurdly thin: require consent.
-    Ok(Decision::Confirm {
-        consequence: format!(
-            "covering {} inside the {max}-grid ceiling means each chunk spans ~{} minutes — \
-             likely too thin to be useful. Better: survey sub-windows with from/until \
-             (look=overview), or rely on subtitles for long talks.",
-            format_ts(span as f32),
-            (f64::from(stretched) / 60.0).round()
-        ),
-        offers: vec![OfferDraft {
-            effect: format!("run anyway: ~{stretched}s of video per chunk, at most {max} grids"),
-            action: PendingAction::Core(invocation),
-        }],
+    Ok(Run {
+        invocation: process_invocation(look, grid.strategy, widened, window),
+        notices,
     })
 }
 
-fn decide_raw(raw: &str, probe: &ProbeSummary, cfg: &Config) -> Result<Decision, ArgError> {
-    let raw = parse_raw(raw)?;
-    if raw.subcommand == RawSubcommand::Extract {
-        return Ok(Decision::Run {
-            invocation: CoreInvocation {
-                args: CoreArgs::Raw {
-                    subcommand: RawSubcommand::Extract,
-                    flags: raw.flags,
-                },
-                subtitle: raw.subtitle,
+/// Hold a raw run against the chunk ceiling. Its own flags decide its shape,
+/// so one past the ceiling is refused instead of widened.
+pub fn decide_raw(raw: RawInvocation, probe: &ProbeSummary, cfg: &Config) -> Result<Run, ArgError> {
+    if raw.subcommand == RawSubcommand::Process {
+        let (window, _) = resolve_window(raw.from.as_ref(), raw.until.as_ref(), probe.duration)?;
+        let chunks = (window.span() / raw.chunk_seconds).ceil() as u32;
+        let max = cfg.budget.max.get();
+        if chunks > max {
+            return Err(ArgError(format!(
+                "this raw run cuts {} into {chunks} chunks, past the ceiling of {max}. Narrow it \
+                 with --from/--until, or pass --chunk-seconds {}",
+                format_ts(window.span() as f32),
+                (window.span() / f64::from(max)).ceil()
+            )));
+        }
+    }
+    Ok(Run {
+        invocation: CoreInvocation {
+            args: CoreArgs::Raw {
+                subcommand: raw.subcommand,
+                flags: raw.flags,
             },
-            notices: Vec::new(),
-        });
-    }
-    let predicted = ((probe.duration / raw.chunk_seconds).ceil() as u32).max(1);
-    let invocation = CoreInvocation {
-        args: CoreArgs::Raw {
-            subcommand: RawSubcommand::Process,
-            flags: raw.flags,
+            subtitle: raw.subtitle,
         },
-        subtitle: raw.subtitle,
-    };
-    let max = cfg.budget.max.get();
-    if predicted <= max {
-        return Ok(Decision::Run {
-            invocation,
-            notices: Vec::new(),
-        });
-    }
-    Ok(Decision::Confirm {
-        consequence: format!(
-            "this raw plan cuts {} into {predicted} chunks — far past the {max}-grid ceiling \
-             and likely to flood your context.",
-            format_ts(probe.duration as f32)
-        ),
-        offers: vec![OfferDraft {
-            effect: format!("run anyway, over all {predicted} chunks"),
-            action: PendingAction::Core(invocation),
-        }],
+        notices: Vec::new(),
     })
+}
+
+/// Pick what to download for `dest`, or refuse with the choices there are.
+pub fn plan_download(
+    url: &str,
+    dest: &Dest,
+    allow_large: bool,
+    info: SourceInfo,
+    cfg: &Config,
+) -> Result<DownloadPlan, Fault> {
+    let mut smaller = String::new();
+    let rendition = match dest {
+        Dest::Cache => info.analysis,
+        Dest::File { quality, .. } => {
+            let fits = |r: &Rendition| match *quality {
+                Quality::Best => true,
+                Quality::AtMost(max) => r.height.is_some_and(|h| h <= max.get()),
+            };
+            let Some(at) = info.files.iter().position(fits) else {
+                let available = match info.files.as_slice() {
+                    [] => "no video formats".to_string(),
+                    files => list(files),
+                };
+                return Err(Fault::bad_input(format!(
+                    "no rendition fits this quality. The source has: {available}. Nothing was \
+                     downloaded."
+                )));
+            };
+            if at + 1 < info.files.len() {
+                smaller = format!(
+                    " A lower quality is smaller: {}.",
+                    list(&info.files[at + 1..])
+                );
+            }
+            info.files[at].clone()
+        }
+    };
+    let limit = (!allow_large).then_some(SizeLimit {
+        max_bytes: cfg.download.max_bytes.get(),
+        smaller,
+    });
+    if let (Some(limit), Some(bytes)) = (&limit, rendition.bytes) {
+        limit.check(bytes, "estimated")?;
+    }
+    Ok(DownloadPlan {
+        url: url.to_string(),
+        recipe: rendition.recipe,
+        title: info.title,
+        limit,
+    })
+}
+
+fn list(files: &[Rendition]) -> String {
+    let each: Vec<String> = files
+        .iter()
+        .map(|r| format!("{} ({})", r.quality(), size_label(r.bytes)))
+        .collect();
+    each.join(", ")
+}
+
+/// The plan of a URL: what a view would fetch, and the files there are.
+pub fn url_plan(source: &str, info: &SourceInfo, cfg: &Config) -> Plan {
+    let max_bytes = cfg.download.max_bytes.get();
+    let size = |bytes: Option<u64>| match bytes {
+        Some(n) if n > max_bytes => {
+            format!(
+                "~{}, past the limit: needs allow_large: true",
+                format_bytes(n)
+            )
+        }
+        n => size_label(n),
+    };
+    let watch = RecommendedCall {
+        call: VideoArgs::bare(source),
+        note: format!(
+            "watch it: fetches the analysis copy ({}) and answers with grids; add want, from, \
+             until or look for another view",
+            size(info.analysis.bytes)
+        ),
+    };
+    let files = info.files.iter().map(|file| RecommendedCall {
+        call: VideoArgs {
+            want: Some(Want::File),
+            quality: Some(file.quality()),
+            ..VideoArgs::bare(source)
+        },
+        note: format!("save the file for the user ({})", size(file.bytes)),
+    });
+    Plan {
+        probe: None,
+        guidance: format!(
+            "{}. Nothing was downloaded. Pick a call below (copy the args verbatim).",
+            info.headline
+        ),
+        recommended_calls: std::iter::once(watch).chain(files).collect(),
+    }
 }
 
 fn process_invocation(
@@ -434,8 +396,8 @@ fn process_invocation(
     }
 }
 
-/// Plan response for a bare source: probe summary plus verbatim next calls.
-pub fn plan_response(source: &str, probe: &ProbeSummary, cfg: &Config) -> PlanDecision {
+/// The plan of a local file: probe summary plus verbatim next calls.
+pub fn plan_response(source: &str, probe: &ProbeSummary, cfg: &Config) -> Plan {
     let max = cfg.budget.max.get();
     let chunks = (probe.duration / preset_for(Some(Look::Overview)).chunk_seconds()).ceil() as u32;
 
@@ -468,8 +430,8 @@ pub fn plan_response(source: &str, probe: &ProbeSummary, cfg: &Config) -> PlanDe
         note: overview_note,
     }];
 
-    PlanDecision {
-        probe: probe.clone(),
+    Plan {
+        probe: Some(probe.clone()),
         guidance: format!(
             "{} video, {}x{}, {}.{subs} Pick a call below (copy the args verbatim), or answer \
              from metadata alone if that already satisfies the user.",
@@ -482,7 +444,7 @@ pub fn plan_response(source: &str, probe: &ProbeSummary, cfg: &Config) -> PlanDe
     }
 }
 
-/// [`format_bytes`] for possibly-unknown sizes.
+/// [`format_bytes`] for a size that may be unknown.
 pub fn size_label(n: Option<u64>) -> String {
     match n {
         Some(n) => format_bytes(n),
@@ -490,7 +452,7 @@ pub fn size_label(n: Option<u64>) -> String {
     }
 }
 
-/// Human-readable byte sizes for consequence text: `1.2 GiB`, `34 MiB`,
+/// Human-readable byte sizes: `1.2 GiB`, `34 MiB`,
 /// `12 KiB`.
 pub fn format_bytes(n: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -510,7 +472,8 @@ pub fn format_bytes(n: u64) -> String {
 mod tests {
     use super::*;
     use crate::config::{default_config, test_dirs};
-    use crate::schema::TimeValue;
+    use crate::fetch::{Recipe, ytdlp::YtdlpRecipe};
+    use crate::schema::{Intent, TimeValue};
     use std::path::Path;
 
     fn cfg() -> Config {
@@ -528,16 +491,28 @@ mod tests {
         }
     }
 
-    fn decide_bare(source_duration: f64, args: VideoArgs) -> Decision {
-        decide(&args, &probe(source_duration), &cfg())
+    fn run(duration: f64, args: VideoArgs) -> Result<Run, ArgError> {
+        match args.intent()? {
+            Intent::Grid(grid) => decide(&grid, &probe(duration), &cfg()),
+            Intent::Raw(raw) => decide_raw(raw, &probe(duration), &cfg()),
+            other => panic!("{other:?} runs no core"),
+        }
+    }
+
+    fn invocation(duration: f64, args: VideoArgs) -> CoreInvocation {
+        run(duration, args).expect("runs").invocation
+    }
+
+    fn raw(text: &str) -> VideoArgs {
+        VideoArgs {
+            raw: Some(text.to_string()),
+            ..VideoArgs::bare("/v.mp4")
+        }
     }
 
     #[test]
     fn bare_short_video_runs_immediately() {
-        let d = decide_bare(90.0, VideoArgs::bare("/v.mp4"));
-        let Decision::Run { invocation, .. } = d else {
-            panic!("expected Run, got {d:?}");
-        };
+        let invocation = invocation(90.0, VideoArgs::bare("/v.mp4"));
         let CoreArgs::Process { window, .. } = invocation.args else {
             panic!("expected a process run, got {:?}", invocation.args);
         };
@@ -546,14 +521,10 @@ mod tests {
 
     #[test]
     fn bare_long_video_runs_stretched_rather_than_answering_with_a_menu() {
-        let d = decide_bare(3600.0, VideoArgs::bare("/v.mp4"));
-        let Decision::Run {
+        let Run {
             invocation,
             notices,
-        } = d
-        else {
-            panic!("expected Run, got {d:?}");
-        };
+        } = run(3600.0, VideoArgs::bare("/v.mp4")).expect("runs");
         let CoreArgs::Process { chunk_seconds, .. } = invocation.args else {
             panic!("expected a process run, got {:?}", invocation.args);
         };
@@ -589,10 +560,7 @@ mod tests {
             until: Some(TimeValue::Text("1:30".into())),
             ..VideoArgs::bare("/v.mp4")
         };
-        let d = decide_bare(3600.0, args);
-        let Decision::Run { invocation, .. } = d else {
-            panic!("expected Run, got {d:?}");
-        };
+        let invocation = invocation(3600.0, args);
         let CoreArgs::Extract { range, .. } = invocation.args else {
             panic!("expected an extract run, got {:?}", invocation.args);
         };
@@ -606,10 +574,7 @@ mod tests {
             until: Some(TimeValue::Number(300.0)),
             ..VideoArgs::bare("/v.mp4")
         };
-        let d = decide_bare(3600.0, args);
-        let Decision::Run { invocation, .. } = d else {
-            panic!("expected Run, got {d:?}");
-        };
+        let invocation = invocation(3600.0, args);
         let CoreArgs::Process { window, .. } = invocation.args else {
             panic!("expected a process run, got {:?}", invocation.args);
         };
@@ -624,14 +589,10 @@ mod tests {
             ..VideoArgs::bare("/v.mp4")
         };
         // 1200s at 60s chunks = 20 grids > 8; stretched = ceil(1200/8) = 150s.
-        let d = decide_bare(1200.0, args);
-        let Decision::Run {
+        let Run {
             invocation,
             notices,
-        } = d
-        else {
-            panic!("expected Run, got {d:?}");
-        };
+        } = run(1200.0, args).expect("runs");
         let CoreArgs::Process { chunk_seconds, .. } = invocation.args else {
             panic!("expected a process run, got {:?}", invocation.args);
         };
@@ -640,61 +601,22 @@ mod tests {
     }
 
     #[test]
-    fn absurd_stretch_requires_consent() {
-        // 6000s per grid > 600s floor.
-        let args = VideoArgs {
-            look: Some(Look::Overview),
-            ..VideoArgs::bare("/v.mp4")
+    fn a_very_long_video_still_runs_inside_the_ceiling() {
+        let invocation = invocation(48000.0, VideoArgs::bare("/v.mp4"));
+        let CoreArgs::Process { chunk_seconds, .. } = invocation.args else {
+            panic!("expected a process run, got {:?}", invocation.args);
         };
-        let d = decide(&args, &probe(48000.0), &cfg());
-        let Decision::Confirm { offers, .. } = d else {
-            panic!("expected Confirm, got {d:?}");
-        };
-        assert!(
-            offers[0].effect.contains("8 grids"),
-            "the effect line spells out the consequence: {}",
-            offers[0].effect
-        );
-
-        // The echoed token authorizes exactly the committed invocation.
-        let store = Tokens::default();
-        let committed = store.commit("/v.mp4", offers);
-        let redeemed = redeem("/v.mp4", committed[0].token.as_str(), &store);
-        assert!(matches!(redeemed, Decision::Run { .. }), "{redeemed:?}");
-    }
-
-    #[test]
-    fn stretch_floor_is_config_not_code() {
-        // The same video that needs consent under the default floor runs
-        // once the operator raises budget.max_stretch_seconds: the floor
-        // is the third rung of the config ladder, not a code constant.
-        let args = VideoArgs {
-            look: Some(Look::Overview),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let mut cfg = cfg();
-        cfg.budget.max_stretch_seconds = std::num::NonZeroU32::new(6000).expect("non-zero");
-        // 48000s / 8 grids = 6000s per grid, exactly at the raised floor.
-        let d = decide(&args, &probe(48000.0), &cfg);
-        assert!(matches!(d, Decision::Run { .. }), "{d:?}");
+        assert_eq!(chunk_seconds, Some(6000), "8 chunks, however thin");
     }
 
     #[test]
     fn raw_extract_runs_unbudgeted() {
-        let args = VideoArgs {
-            raw: Some("extract --range 10-20".into()),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let d = decide_bare(48000.0, args);
-        assert!(matches!(d, Decision::Run { .. }), "{d:?}");
+        run(48000.0, raw("extract --range 10-20")).expect("no ceiling applies");
     }
 
     #[test]
     fn a_dir_sink_spells_the_output_flag_and_never_json() {
-        let d = decide_bare(90.0, VideoArgs::bare("/v.mp4"));
-        let Decision::Run { invocation, .. } = d else {
-            panic!("expected Run, got {d:?}");
-        };
+        let invocation = invocation(90.0, VideoArgs::bare("/v.mp4"));
         let dir = std::path::PathBuf::from("/out");
         let argv = invocation.argv(Path::new("/v.mp4"), None, &Sink::Dir(dir));
         assert!(
@@ -723,45 +645,111 @@ mod tests {
     }
 
     #[test]
-    fn raw_over_budget_requires_consent() {
-        let args = VideoArgs {
-            raw: Some("process".into()),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let d = decide_bare(3600.0, args); // 60 chunks
-        let Decision::Confirm { offers, .. } = d else {
-            panic!("expected Confirm, got {d:?}");
-        };
-        assert!(
-            offers[0].effect.contains("60 chunks"),
-            "the effect line spells out the consequence: {}",
-            offers[0].effect
-        );
+    fn raw_over_the_ceiling_names_the_ways_to_fit() {
+        let ArgError(message) = run(3600.0, raw("process")).expect_err("60 chunks");
+        for part in [
+            "60 chunks",
+            "ceiling of 8",
+            "--from/--until",
+            "--chunk-seconds 450",
+        ] {
+            assert!(message.contains(part), "{part:?} in {message}");
+        }
+        run(3600.0, raw("process --chunk-seconds 450")).expect("the named length fits");
     }
 
     #[test]
-    fn raw_with_intent_rejects() {
+    fn raw_is_budgeted_over_its_own_window() {
+        run(3600.0, raw("process --from 600 --until 900")).expect("5 chunks");
+        run(3600.0, raw("process --from 3300 --until 9000")).expect("clamped to the end");
+        run(3600.0, raw("process --from 600 --until 1800")).expect_err("20 chunks");
+        run(3600.0, raw("process --from 4000")).expect_err("past the end");
+    }
+
+    fn rendition(height: u32, bytes: Option<u64>) -> Rendition {
+        Rendition {
+            height: Some(height),
+            bytes,
+            recipe: Recipe::Ytdlp(YtdlpRecipe {
+                format: format!("{height}"),
+            }),
+        }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn info() -> SourceInfo {
+        SourceInfo {
+            headline: "\"Talk\" \u{2014} 10:00".to_string(),
+            title: None,
+            analysis: rendition(480, Some(GIB / 8)),
+            files: vec![
+                rendition(1080, Some(2 * GIB)),
+                rendition(720, Some(GIB / 2)),
+                rendition(360, None),
+            ],
+        }
+    }
+
+    fn pick(quality: &str, allow_large: bool) -> Result<DownloadPlan, Fault> {
         let args = VideoArgs {
-            raw: Some("process".into()),
-            look: Some(Look::Overview),
-            ..VideoArgs::bare("/v.mp4")
+            want: Some(Want::File),
+            quality: Some(quality.to_string()),
+            ..VideoArgs::bare("https://ex.com/v")
         };
-        let d = decide_bare(60.0, args);
-        assert!(matches!(d, Decision::Reject { .. }), "{d:?}");
+        let Ok(Intent::File(quality)) = args.intent() else {
+            panic!("a file call");
+        };
+        let dir = "/keep".into();
+        plan_download(
+            &args.source,
+            &Dest::File { quality, dir },
+            allow_large,
+            info(),
+            &cfg(),
+        )
     }
 
     #[test]
-    fn raw_with_strategy_rejects() {
-        let args = VideoArgs {
-            raw: Some("process".into()),
-            strategy: Some(Strategy::Uniform),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let d = decide_bare(60.0, args);
-        let Decision::Reject { message } = d else {
-            panic!("expected Reject, got {d:?}");
-        };
-        assert!(message.contains("strategy"), "{message}");
+    fn a_file_is_the_best_rendition_at_or_under_the_height() {
+        for (quality, height) in [("1000p", 720), ("720", 720), ("500p", 360)] {
+            let plan = pick(quality, false).expect("a rendition fits");
+            assert_eq!(plan.recipe, rendition(height, None).recipe, "{quality}");
+        }
+        let fault = pick("240p", true).expect_err("nothing is that small");
+        assert_eq!(fault.kind, crate::fault::FaultKind::BadInput);
+        for part in [
+            "1080p (2.0 GiB)",
+            "720p (512 MiB)",
+            "Nothing was downloaded",
+        ] {
+            assert!(fault.message.contains(part), "{part:?} in {fault}");
+        }
+    }
+
+    #[test]
+    fn a_large_estimate_needs_allow_large() {
+        let fault = pick("best", false).expect_err("2 GiB is past 1 GiB");
+        assert_eq!(fault.kind, crate::fault::FaultKind::BadInput);
+        for part in ["2.0 GiB", "1.0 GiB", "allow_large: true", "720p (512 MiB)"] {
+            assert!(fault.message.contains(part), "{part:?} in {fault}");
+        }
+        let plan = pick("best", true).expect("allowed");
+        assert_eq!(plan.limit, None, "nor does the limit stop the transfer");
+    }
+
+    #[test]
+    fn a_url_plan_offers_the_view_and_every_file() {
+        let plan = url_plan("https://ex.com/v", &info(), &cfg());
+        assert_eq!(plan.probe, None);
+        let qualities: Vec<_> = plan
+            .recommended_calls
+            .iter()
+            .map(|c| c.call.quality.as_deref())
+            .collect();
+        assert_eq!(qualities, [None, Some("1080p"), Some("720p"), Some("360p")]);
+        assert!(plan.recommended_calls[1].note.contains("allow_large"));
+        assert!(plan.recommended_calls[2].note.contains("512 MiB"));
     }
 
     #[test]
@@ -771,10 +759,7 @@ mod tests {
             until: Some(TimeValue::Number(300.0)),
             ..VideoArgs::bare("/v.mp4")
         };
-        let d = decide_bare(3600.0, args);
-        let Decision::Run { invocation, .. } = d else {
-            panic!("expected Run, got {d:?}");
-        };
+        let invocation = invocation(3600.0, args);
         assert_eq!(invocation.args.subcommand(), RawSubcommand::Process);
         let argv = invocation.argv(Path::new("/v.mp4"), None, &Sink::Json);
         assert!(
@@ -785,18 +770,14 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_strategy_adds_no_flag_but_counts_as_intent() {
-        // Explicit adaptive on a long video: skips the plan gate (intent),
-        // but the invocation carries no --strategy so core stays lenient.
+    fn adaptive_strategy_adds_no_flag() {
+        // Core honors an explicit --strategy strictly, so it stays unspoken.
         let args = VideoArgs {
             strategy: Some(Strategy::Adaptive),
             until: Some(TimeValue::Number(300.0)),
             ..VideoArgs::bare("/v.mp4")
         };
-        let d = decide_bare(3600.0, args);
-        let Decision::Run { invocation, .. } = d else {
-            panic!("expected Run, got {d:?}");
-        };
+        let invocation = invocation(3600.0, args);
         let argv = invocation.argv(Path::new("/v.mp4"), None, &Sink::Json);
         assert!(
             !argv.contains(&"--strategy".to_string()),
@@ -812,10 +793,7 @@ mod tests {
             strategy: Some(Strategy::Keyframes),
             ..VideoArgs::bare("/v.mp4")
         };
-        let d = decide_bare(3600.0, args);
-        let Decision::Run { invocation, .. } = d else {
-            panic!("expected Run, got {d:?}");
-        };
+        let invocation = invocation(3600.0, args);
         let CoreArgs::Process {
             strategy, window, ..
         } = invocation.args
@@ -839,9 +817,7 @@ mod tests {
             until: Some(TimeValue::Number(300.0)),
             ..VideoArgs::bare("/v.mp4")
         };
-        let Decision::Run { invocation, .. } = decide_bare(3600.0, args) else {
-            panic!("expected Run");
-        };
+        let invocation = invocation(3600.0, args);
         assert_eq!(
             invocation.argv(Path::new("/v.mp4"), Some(Path::new("/t.srt")), &Sink::Json),
             [
@@ -869,9 +845,7 @@ mod tests {
             until: Some(TimeValue::Text("1:30".into())),
             ..VideoArgs::bare("/v.mp4")
         };
-        let Decision::Run { invocation, .. } = decide_bare(3600.0, args) else {
-            panic!("expected Run");
-        };
+        let invocation = invocation(3600.0, args);
         assert_eq!(
             invocation.argv(Path::new("/v.mp4"), None, &Sink::Json),
             [
@@ -890,13 +864,8 @@ mod tests {
 
     #[test]
     fn renders_raw_argv_with_vetted_tail_verbatim() {
-        let args = VideoArgs {
-            raw: Some("process --strategy keyframes --min-gap 0.2".into()),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let Decision::Run { invocation, .. } = decide_bare(60.0, args) else {
-            panic!("expected Run");
-        };
+        let args = raw("process --strategy keyframes --min-gap 0.2");
+        let invocation = invocation(60.0, args);
         assert_eq!(
             invocation.argv(Path::new("/v.mp4"), None, &Sink::Json),
             [
@@ -909,16 +878,6 @@ mod tests {
                 "--json",
             ]
         );
-    }
-
-    #[test]
-    fn unknown_token_rejects_with_refresh_hint() {
-        let store = Tokens::default();
-        let d = redeem("/v.mp4", "nope", &store);
-        let Decision::Reject { message } = d else {
-            panic!("expected Reject, got {d:?}");
-        };
-        assert!(message.contains("stale"), "{message}");
     }
 
     #[test]

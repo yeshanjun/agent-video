@@ -1,55 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The `yt-dlp -J` probe document: its wire model, the pure reduction to
-//! site facts ([`site_info`]), and the offer built from those facts
-//! ([`site_source_info`]). Nothing here spawns a process — the parent
+//! The `yt-dlp -J` probe document: its wire model, and the pure reduction to
+//! source facts ([`site_info`]). Nothing here spawns a process — the parent
 //! module owns yt-dlp itself.
 
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::super::{DownloadOption, Recipe, SourceInfo, estimate_label};
+use super::super::{Recipe, Rendition, SourceInfo};
 use super::YtdlpRecipe;
-use crate::config::Config;
-use crate::plan::format_bytes;
-use crate::tokens::Dest;
 use agent_video_core::types::format_ts;
 
-/// How many keep tiers (distinct heights) to offer at most.
-pub const KEEP_TIER_LIMIT: usize = 3;
-
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct YtdlpFormat {
-    /// `Some` = the rendition's pixel height. Live streams and some HLS
-    /// variants report none (`null`); a non-positive value dies at this
-    /// boundary too, so no consumer ever compares against 0.
+    /// `Some` = the rendition's pixel height. Some HLS variants report none
+    /// (`null`); a non-positive value dies at this boundary too, so no
+    /// consumer ever compares against 0.
     #[serde(default, deserialize_with = "positive_height")]
     pub height: Option<u32>,
-    /// `Some` = the format carries video. yt-dlp encodes absence as the
-    /// literal string `"none"`; that sentinel dies at this boundary.
-    #[serde(default, deserialize_with = "none_is_absent")]
-    pub vcodec: Option<String>,
-    /// `Some` = the format carries audio; same sentinel rule as `vcodec`.
-    #[serde(default, deserialize_with = "none_is_absent")]
-    pub acodec: Option<String>,
+    /// Whether the format carries video. As in yt-dlp's own selectors, only
+    /// the codec `"none"` says no: a page's bare media link names no codec.
+    #[serde(default = "unnamed", rename = "vcodec", deserialize_with = "carried")]
+    pub video: bool,
+    /// Whether the format carries audio; same rule as `video`.
+    #[serde(default = "unnamed", rename = "acodec", deserialize_with = "carried")]
+    pub audio: bool,
     #[serde(default)]
     pub filesize: Option<f64>,
     #[serde(default)]
     pub filesize_approx: Option<f64>,
 }
 
-/// Map yt-dlp's `"none"` codec sentinel to a plain absent value, so no
-/// in-memory consumer ever compares against the magic string.
-fn none_is_absent<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+/// A codec the document leaves out counts as carried.
+fn unnamed() -> bool {
+    true
+}
+
+/// Reduce a codec to whether its stream exists, so no in-memory consumer
+/// ever compares against the magic string `"none"`.
+fn carried<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value.filter(|v| v != "none"))
+    Ok(value.as_deref() != Some("none"))
 }
 
 /// Map an absent, `null`, or non-positive height to a plain absent value;
-/// like the codec sentinel above, it dies at the wire boundary.
+/// like the codec sentinel above, that dies at the wire boundary.
 fn positive_height<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -70,30 +68,10 @@ pub struct YtdlpJson {
     pub subtitles: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(default)]
     pub formats: Option<Vec<YtdlpFormat>>,
-}
-
-/// One keep tier derived from a site's format list.
-#[derive(Debug, Clone, PartialEq)]
-pub struct KeepTier {
-    /// Pixel height, when the site reports one; renditions without it
-    /// (live streams, some HLS variants) form their own tier rather than
-    /// vanish from the offer.
-    pub height: Option<u32>,
-    pub estimated_bytes: Option<u64>,
-}
-
-/// A site page probed via `yt-dlp -J`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SiteUrlInfo {
-    pub title: String,
-    /// Seconds; live streams may not report one.
-    pub duration: Option<f64>,
-    pub subtitle_langs: Vec<String>,
-    /// Distinct available renditions, best first, already capped in count;
-    /// a tier may lack a reported height.
-    pub keep_tiers: Vec<KeepTier>,
-    /// Estimate for the analysis rip (best video ≤ cap plus audio).
-    pub analysis_estimated_bytes: Option<u64>,
+    #[serde(default)]
+    pub is_live: Option<bool>,
+    #[serde(default)]
+    pub live_status: Option<String>,
 }
 
 fn size_of(f: &YtdlpFormat) -> Option<u64> {
@@ -101,14 +79,6 @@ fn size_of(f: &YtdlpFormat) -> Option<u64> {
         .or(f.filesize_approx)
         .filter(|&n| n > 0.0)
         .map(|n| n as u64)
-}
-
-fn is_video(f: &YtdlpFormat) -> bool {
-    f.vcodec.is_some()
-}
-
-fn is_audio_only(f: &YtdlpFormat) -> bool {
-    f.acodec.is_some() && f.vcodec.is_none()
 }
 
 /// Largest known size among `fmts`, or `None` when none reports one.
@@ -126,35 +96,48 @@ fn estimate<'a>(
     audio_size: Option<u64>,
 ) -> Option<u64> {
     let (size, muxed) = pool
-        .filter_map(|f| size_of(f).map(|s| (s, f.acodec.is_some())))
+        .filter_map(|f| size_of(f).map(|s| (s, f.audio)))
         .max_by_key(|&(s, _)| s)?;
     Some(size + if muxed { 0 } else { audio_size.unwrap_or(0) })
 }
 
-/// Reduce a `-J` document to [`SiteUrlInfo`]; pure. Size estimates mirror
-/// download selectors: keep = best video at tier + best audio, analysis =
-/// best video-only rendition at or under `analysis_max_height`, plus audio.
-pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> SiteUrlInfo {
-    let empty = Vec::new();
-    let formats = doc.formats.as_ref().unwrap_or(&empty);
-    let video: Vec<&YtdlpFormat> = formats.iter().filter(|f| is_video(f)).collect();
-    let audio_size = max_size(formats.iter().filter(|f| is_audio_only(f)));
+fn recipe(format: String) -> Recipe {
+    Recipe::Ytdlp(YtdlpRecipe { format })
+}
 
-    // Distinct heights, best first; renditions without a reported height
-    // form one trailing tier instead of vanishing from the offer.
+/// Reduce a `-J` document to what the source holds; pure. `None` = a live
+/// stream, now or announced. Size estimates mirror the format selectors: a
+/// file = best video at its height + best audio, analysis = best video-only
+/// rendition at or under `analysis_max_height`, plus audio.
+pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Option<SourceInfo> {
+    let live_status = doc.live_status.as_deref();
+    if doc.is_live == Some(true) || matches!(live_status, Some("is_live" | "is_upcoming")) {
+        return None;
+    }
+    let formats = doc.formats.as_deref().unwrap_or_default();
+    let video: Vec<&YtdlpFormat> = formats.iter().filter(|f| f.video).collect();
+    let audio_size = max_size(formats.iter().filter(|f| f.audio && !f.video));
+
+    // One file per distinct height, best first. Renditions that report no
+    // height cannot be told apart, so they count only when no other exists.
     let mut heights: Vec<Option<u32>> = video.iter().map(|f| f.height).collect();
-    heights.sort_unstable_by_key(|&h| (h.is_none(), std::cmp::Reverse(h)));
+    heights.sort_unstable_by_key(|&h| std::cmp::Reverse(h));
     heights.dedup();
-    heights.truncate(KEEP_TIER_LIMIT);
-
-    let keep_tiers: Vec<KeepTier> = heights
+    if heights.len() > 1 {
+        heights.retain(Option::is_some);
+    }
+    let files = heights
         .into_iter()
-        .map(|height| KeepTier {
+        .map(|height| Rendition {
             height,
-            estimated_bytes: estimate(
+            bytes: estimate(
                 video.iter().copied().filter(|f| f.height == height),
                 audio_size,
             ),
+            recipe: recipe(match height {
+                Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*[height<={h}]"),
+                None => "bv*+ba/b".to_string(),
+            }),
         })
         .collect();
 
@@ -164,7 +147,7 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> SiteUrlInfo {
     let video_only: Vec<&YtdlpFormat> = video
         .iter()
         .copied()
-        .filter(|f| under_cap(f) && f.acodec.is_none())
+        .filter(|f| under_cap(f) && !f.audio)
         .collect();
     let pool: Vec<&YtdlpFormat> = if video_only.is_empty() {
         video.iter().copied().filter(under_cap).collect()
@@ -175,127 +158,74 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> SiteUrlInfo {
     // estimate reads the same slice; all-unknown heights leave the whole
     // pool in play.
     let best_height = pool.iter().filter_map(|f| f.height).max();
-    let analysis_estimated_bytes = estimate(
+    let analysis_bytes = estimate(
         pool.iter()
             .copied()
             .filter(|f| best_height.is_none() || f.height == best_height),
         audio_size,
     );
 
-    SiteUrlInfo {
-        title: doc
-            .title
-            .clone()
-            .or_else(|| doc.id.clone())
-            .unwrap_or_else(|| "untitled".to_string()),
-        duration: doc.duration.filter(|&d| d > 0.0),
-        subtitle_langs: doc
-            .subtitles
-            .as_ref()
-            .map(|s| s.keys().cloned().collect())
-            .unwrap_or_default(),
-        keep_tiers,
-        analysis_estimated_bytes,
-    }
-}
-
-/// Turn site facts into the source info: analysis rip plus keep tiers.
-pub fn site_source_info(info: &SiteUrlInfo, cfg: &Config) -> SourceInfo {
-    let h = cfg.download.analysis_max_height.get();
-    let duration = info
+    let h = analysis_max_height;
+    let title = doc.title.as_deref().or(doc.id.as_deref());
+    let title = title.unwrap_or("untitled").to_string();
+    let duration = doc
         .duration
-        .map(|d| format_ts(d as f32))
-        .unwrap_or_else(|| "unknown duration".to_string());
-    let subs = if info.subtitle_langs.is_empty() {
+        .filter(|&d| d > 0.0)
+        .map_or("unknown duration".to_string(), |d| format_ts(d as f32));
+    let langs: Vec<&str> = doc
+        .subtitles
+        .iter()
+        .flat_map(|s| s.keys().map(String::as_str))
+        .collect();
+    let subtitles = if langs.is_empty() {
         "no subtitles listed".to_string()
     } else {
-        format!("subtitles: {}", info.subtitle_langs.join(", "))
+        format!("subtitles: {}", langs.join(", "))
     };
-
-    let mut options = vec![DownloadOption {
-        dest: Dest::Cache,
-        label: match info.analysis_estimated_bytes {
-            Some(n) => format!("analysis rip ({})", format_bytes(n)),
-            None => "analysis rip".to_string(),
+    Some(SourceInfo {
+        headline: format!("\"{title}\" — {duration}, {subtitles}"),
+        title: Some(title),
+        analysis: Rendition {
+            height: best_height,
+            bytes: analysis_bytes,
+            recipe: recipe(format!(
+                "bv[height<={h}]+ba/bv*[height<={h}]+ba/b[height<={h}]/b"
+            )),
         },
-        effect: format!(
-            "download a rip (≤{h}p video + audio, {}) plus subtitles into the analysis cache \
-             (evictable)",
-            estimate_label(info.analysis_estimated_bytes)
-        ),
-        estimated_bytes: info.analysis_estimated_bytes,
-        recipe: Recipe::Ytdlp(YtdlpRecipe {
-            format: format!("bv[height<={h}]+ba/bv*[height<={h}]+ba/b[height<={h}]/b"),
-            subs: true,
-        }),
-    }];
-    for tier in &info.keep_tiers {
-        // A tier without a reported height is still downloadable: the plain
-        // best selector fetches it, and the offer states what is known.
-        let (name, bound, selector) = match tier.height {
-            Some(h) => (
-                format!("{h}p"),
-                format!("≤{h}p"),
-                format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
-            ),
-            None => (
-                "best available".to_string(),
-                "the source's best quality (height unreported)".to_string(),
-                "bv*+ba/b".to_string(),
-            ),
-        };
-        options.push(DownloadOption {
-            dest: Dest::Keep,
-            label: match tier.estimated_bytes {
-                Some(n) => format!("{name} ({})", format_bytes(n)),
-                None => name,
-            },
-            effect: format!(
-                "save best audio+video at {bound} ({}) to {} for the user",
-                estimate_label(tier.estimated_bytes),
-                cfg.paths.keep.display()
-            ),
-            estimated_bytes: tier.estimated_bytes,
-            recipe: Recipe::Ytdlp(YtdlpRecipe {
-                format: selector,
-                subs: false,
-            }),
-        });
-    }
-
-    SourceInfo {
-        headline: format!(
-            "\"{}\" — {duration}, {subs}. Nothing is downloaded yet.",
-            info.title
-        ),
-        title: Some(info.title.clone()),
-        options,
-    }
+        files,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
-    /// Mirrors the wire boundary: `"none"` codecs arrive as absent, and so
-    /// does a missing height.
+    fn info(doc: &YtdlpJson) -> SourceInfo {
+        site_info(doc, 480).expect("not live")
+    }
+
+    fn heights(info: &SourceInfo) -> Vec<Option<u32>> {
+        info.files.iter().map(|f| f.height).collect()
+    }
+
     fn fmt(height: Option<u32>, vcodec: &str, acodec: &str, size: Option<f64>) -> YtdlpFormat {
         YtdlpFormat {
             height,
-            vcodec: (vcodec != "none").then(|| vcodec.to_string()),
-            acodec: (acodec != "none").then(|| acodec.to_string()),
+            video: vcodec != "none",
+            audio: acodec != "none",
             filesize: size,
             filesize_approx: None,
         }
     }
 
     #[test]
-    fn codec_none_sentinel_deserializes_to_absent() {
+    fn only_the_codec_none_means_no_stream() {
         let f: YtdlpFormat =
             serde_json::from_str(r#"{"vcodec":"none","acodec":"opus"}"#).expect("valid json");
-        assert_eq!(f.vcodec, None, "sentinel dies at the wire");
-        assert_eq!(f.acodec.as_deref(), Some("opus"));
+        assert!(!f.video && f.audio);
+        // What the generic extractor reports for a page's bare media link.
+        let doc = serde_json::from_str(r#"{"formats":[{"vcodec":null,"ext":"mp4"}]}"#);
+        assert_eq!(heights(&info(&doc.expect("valid json"))), [None]);
     }
 
     #[test]
@@ -309,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn reduces_formats_to_keep_tiers_descending() {
+    fn lists_every_height_as_a_file_best_first() {
         let doc = YtdlpJson {
             title: Some("T".into()),
             formats: Some(vec![
@@ -321,47 +251,45 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let info = site_info(&doc, 480);
-        let heights: Vec<Option<u32>> = info.keep_tiers.iter().map(|t| t.height).collect();
+        let info = info(&doc);
         assert_eq!(
-            heights,
-            [Some(1440), Some(1080), Some(720)],
-            "top 3 distinct, descending"
+            heights(&info),
+            [Some(1440), Some(1080), Some(720), Some(360)]
         );
         // Video-only tiers add best audio.
-        assert_eq!(info.keep_tiers[0].estimated_bytes, Some(205));
+        assert_eq!(info.files[0].bytes, Some(205));
     }
 
     #[test]
-    fn heightless_video_format_still_forms_a_keep_tier() {
-        // A live/HLS rendition with a codec but no reported height must not
-        // vanish from the offer: it becomes its own tier.
-        let doc = YtdlpJson {
-            formats: Some(vec![fmt(None, "avc1", "mp4a", Some(50.0))]),
+    fn a_heightless_rendition_is_a_file_only_when_no_other_exists() {
+        let bare = || fmt(None, "avc1", "mp4a", Some(50.0));
+        let mut doc = YtdlpJson {
+            formats: Some(vec![bare()]),
             ..Default::default()
         };
-        let info = site_info(&doc, 480);
-        assert_eq!(
-            info.keep_tiers,
-            [KeepTier {
-                height: None,
-                estimated_bytes: Some(50),
-            }]
-        );
+        let only = info(&doc);
+        assert_eq!(heights(&only), [None]);
+        assert_eq!(only.files[0].bytes, Some(50));
+        assert_eq!(only.files[0].quality(), "best");
+        assert_eq!(only.files[0].recipe, recipe("bv*+ba/b".to_string()));
+
+        let sized = fmt(Some(720), "avc1", "none", Some(50.0));
+        doc.formats = Some(vec![bare(), sized]);
+        assert_eq!(heights(&info(&doc)), [Some(720)]);
     }
 
     #[test]
-    fn heightless_tier_sorts_after_known_heights() {
-        let doc = YtdlpJson {
-            formats: Some(vec![
-                fmt(None, "avc1", "none", Some(40.0)),
-                fmt(Some(720), "avc1", "none", Some(50.0)),
-            ]),
-            ..Default::default()
-        };
-        let info = site_info(&doc, 480);
-        let heights: Vec<Option<u32>> = info.keep_tiers.iter().map(|t| t.height).collect();
-        assert_eq!(heights, [Some(720), None], "known quality outranks unknown");
+    fn a_live_stream_is_no_source() {
+        for json in [
+            r#"{"is_live":true}"#,
+            r#"{"live_status":"is_live"}"#,
+            r#"{"live_status":"is_upcoming"}"#,
+        ] {
+            let doc = serde_json::from_str(json).expect("valid json");
+            assert!(site_info(&doc, 480).is_none(), "{json}");
+        }
+        let doc = serde_json::from_str(r#"{"is_live":false,"live_status":"was_live"}"#);
+        assert!(site_info(&doc.expect("valid json"), 480).is_some());
     }
 
     #[test]
@@ -376,8 +304,8 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let info = site_info(&doc, 480);
-        assert_eq!(info.analysis_estimated_bytes, Some(45));
+        let info = info(&doc);
+        assert_eq!(info.analysis.bytes, Some(45));
     }
 
     #[test]
@@ -394,8 +322,8 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let info = site_info(&doc, 480);
-        assert_eq!(info.keep_tiers[0].estimated_bytes, Some(105));
+        let info = info(&doc);
+        assert_eq!(info.files[0].bytes, Some(105));
     }
 
     #[test]
@@ -407,8 +335,8 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let info = site_info(&doc, 480);
-        assert_eq!(info.keep_tiers[0].estimated_bytes, Some(80));
+        let info = info(&doc);
+        assert_eq!(info.files[0].bytes, Some(80));
     }
 
     #[test]
@@ -422,8 +350,8 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let info = site_info(&doc, 480);
-        assert_eq!(info.analysis_estimated_bytes, Some(35));
+        let info = info(&doc);
+        assert_eq!(info.analysis.bytes, Some(35));
     }
 
     #[test]
@@ -432,8 +360,8 @@ mod tests {
             formats: Some(vec![fmt(Some(480), "avc1", "mp4a", Some(60.0))]),
             ..Default::default()
         };
-        let info = site_info(&doc, 480);
-        assert_eq!(info.analysis_estimated_bytes, Some(60));
+        let info = info(&doc);
+        assert_eq!(info.analysis.bytes, Some(60));
     }
 
     #[test]
@@ -442,63 +370,27 @@ mod tests {
             id: Some("abc123".into()),
             ..Default::default()
         };
-        assert_eq!(site_info(&doc, 480).title, "abc123");
-        assert_eq!(site_info(&YtdlpJson::default(), 480).title, "untitled");
+        assert_eq!(info(&doc).title.as_deref(), Some("abc123"));
+        let bare = info(&YtdlpJson::default());
+        assert_eq!(bare.title.as_deref(), Some("untitled"));
     }
 
     #[test]
-    fn source_info_offers_analysis_plus_tiers() {
-        let cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        let info = SiteUrlInfo {
-            title: "Talk".into(),
-            duration: Some(90.0),
-            subtitle_langs: vec!["en".into()],
-            keep_tiers: vec![KeepTier {
-                height: Some(1080),
-                estimated_bytes: Some(1024 * 1024),
-            }],
-            analysis_estimated_bytes: Some(512 * 1024),
-        };
-        let si = site_source_info(&info, &cfg);
-        assert_eq!(si.options.len(), 2);
-        assert_eq!(si.options[0].dest, Dest::Cache);
-        assert_eq!(si.options[1].dest, Dest::Keep);
-        assert!(
-            si.options[1].effect.contains("≤1080p"),
-            "{}",
-            si.options[1].effect
-        );
-        assert!(si.headline.contains("\"Talk\""));
-        assert!(si.headline.contains("subtitles: en"));
-        let Recipe::Ytdlp(r) = &si.options[0].recipe else {
-            panic!("analysis recipe is ytdlp");
-        };
+    fn describes_the_video_and_caps_the_analysis_copy() {
+        let doc: YtdlpJson = serde_json::from_str(
+            r#"{"title":"Talk","duration":90,"subtitles":{"en":[]},
+                "formats":[{"height":1080,"vcodec":"avc1","acodec":"none"}]}"#,
+        )
+        .expect("valid json");
+        let info = info(&doc);
+        assert_eq!(info.headline, "\"Talk\" — 01:30, subtitles: en");
         assert_eq!(
-            r.format,
-            "bv[height<=480]+ba/bv*[height<=480]+ba/b[height<=480]/b"
+            info.analysis.recipe,
+            recipe("bv[height<=480]+ba/bv*[height<=480]+ba/b[height<=480]/b".to_string())
         );
-        assert!(r.subs);
-    }
-
-    #[test]
-    fn offers_a_heightless_tier_with_the_plain_best_selector() {
-        let cfg = crate::config::default_config(&crate::config::test_dirs(Path::new("/home/u")));
-        let info = SiteUrlInfo {
-            title: "Live".into(),
-            duration: None,
-            subtitle_langs: vec![],
-            keep_tiers: vec![KeepTier {
-                height: None,
-                estimated_bytes: None,
-            }],
-            analysis_estimated_bytes: None,
-        };
-        let si = site_source_info(&info, &cfg);
-        assert_eq!(si.options[1].dest, Dest::Keep);
-        assert_eq!(si.options[1].label, "best available");
-        let Recipe::Ytdlp(r) = &si.options[1].recipe else {
-            panic!("keep recipe is ytdlp");
-        };
-        assert_eq!(r.format, "bv*+ba/b", "no height cap without a height");
+        assert_eq!(
+            info.files[0].recipe,
+            recipe("bv*[height<=1080]+ba/b[height<=1080]/bv*[height<=1080]".to_string())
+        );
     }
 }

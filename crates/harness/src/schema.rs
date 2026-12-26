@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single source of truth for the `video` tool.
 //!
-//! Defines the argument types, the input schema handed to MCP `tools/list`
-//! (hand-written JSON, byte-compatible with the TS harness it replaces),
+//! Defines the argument types, the input schema handed to MCP `tools/list`,
 //! and the result family serialized back to the model.
+
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::time::ArgError;
+use super::raw::{RawInvocation, parse_raw};
+use super::time::{ArgError, resolve_window};
 
 /// Which view of the source a call asks for. The discriminant of the
 /// argument sum type: `from`/`until` window every view, `look`/`strategy`
@@ -23,19 +25,50 @@ pub enum Want {
     Transcript,
     /// The original sound over the window, as an audio block.
     Audio,
-    /// Probe metadata and follow-up calls; decodes nothing.
+    /// Metadata and follow-up calls; decodes nothing, and downloads nothing.
     Plan,
+    /// The video file itself, saved for the user.
+    File,
 }
 
 impl Want {
     /// Variant count, witnessed by an exhaustive match; same drift guard as
     /// [`Look::COUNT`].
     const COUNT: usize = match Want::Grids {
-        Want::Grids | Want::Transcript | Want::Audio | Want::Plan => 4,
+        Want::Grids | Want::Transcript | Want::Audio | Want::Plan | Want::File => 5,
     };
 
     /// Every view, in the order the schema advertises them.
-    pub const ALL: [Want; Self::COUNT] = [Want::Grids, Want::Transcript, Want::Audio, Want::Plan];
+    pub const ALL: [Want; Self::COUNT] = [
+        Want::Grids,
+        Want::Transcript,
+        Want::Audio,
+        Want::Plan,
+        Want::File,
+    ];
+}
+
+/// Which rendition a file for the user takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Quality {
+    Best,
+    /// The best one at or under this height.
+    AtMost(NonZeroU32),
+}
+
+impl Quality {
+    fn parse(text: &str) -> Result<Quality, ArgError> {
+        if text == "best" {
+            return Ok(Quality::Best);
+        }
+        match text.strip_suffix('p').unwrap_or(text).parse() {
+            Ok(height) => Ok(Quality::AtMost(height)),
+            Err(_) => Err(ArgError(format!(
+                "quality must be \"best\" or the largest height to accept, such as \"720p\" \
+                 \u{2014} got \"{text}\""
+            ))),
+        }
+    }
 }
 
 /// Intent-level presets; mapped to core parameters in `look.rs`.
@@ -152,6 +185,12 @@ pub struct VideoArgs {
     /// Which view to return; omit = grids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub want: Option<Want>,
+    /// Which rendition `want: "file"` takes; omit = best.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// Download past `download.max_bytes`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_large: bool,
     /// Expert escape hatch: verbatim core CLI arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
@@ -167,35 +206,52 @@ impl VideoArgs {
             look: None,
             strategy: None,
             want: None,
+            quality: None,
+            allow_large: false,
             raw: None,
         }
     }
 
-    /// Refine the loose wire struct into its one valid reading.
-    ///
-    /// `want` names the view; the window rides every view, so only `raw` —
-    /// which owns core's whole argument tail — still excludes anything. The
+    /// Refine the loose wire struct into its one valid reading. Everything that
+    /// can be refused without the video is refused here, before a download. The
     /// error message goes to the model verbatim.
     pub fn intent(&self) -> Result<Intent<'_>, ArgError> {
         let window = WindowSpec {
             from: self.from.as_ref(),
             until: self.until.as_ref(),
         };
+        let shaped = !window.is_bare() || self.look.is_some() || self.strategy.is_some();
         if let Some(raw) = &self.raw {
-            if self.want.is_some()
-                || self.look.is_some()
-                || self.strategy.is_some()
-                || !window.is_bare()
-            {
+            if self.want.is_some() || self.quality.is_some() || shaped {
                 return Err(ArgError(RAW_EXCLUSIVE.to_string()));
             }
-            return Ok(Intent::Raw(raw));
+            return parse_raw(raw).map(Intent::Raw);
         }
-        Ok(match self.want.unwrap_or_default() {
+        let want = self.want.unwrap_or_default();
+        if want == Want::File {
+            if shaped {
+                return Err(ArgError(
+                    "want: \"file\" saves the whole video, so it takes no from, until, look or \
+                     strategy; leave them out"
+                        .to_string(),
+                ));
+            }
+            let quality = self.quality.as_deref().unwrap_or("best");
+            return Quality::parse(quality).map(Intent::File);
+        }
+        if self.quality.is_some() {
+            return Err(ArgError(
+                "quality belongs to want: \"file\"; a view always reads the analysis copy"
+                    .to_string(),
+            ));
+        }
+        // The real end is not known yet; every other fault of a window is.
+        resolve_window(window.from, window.until, f64::INFINITY)?;
+        Ok(match want {
             Want::Transcript => Intent::Transcript(window),
             Want::Audio => Intent::Audio(window),
             Want::Plan => Intent::Plan,
-            Want::Grids => Intent::Grid(GridSpec {
+            Want::File | Want::Grids => Intent::Grid(GridSpec {
                 window,
                 look: self.look,
                 strategy: self.strategy,
@@ -204,14 +260,14 @@ impl VideoArgs {
     }
 }
 
-/// Rejection for `raw` combined with any other argument.
-pub const RAW_EXCLUSIVE: &str = "raw is mutually exclusive with want/from/until/look/strategy: \
+/// Rejection for `raw` combined with an argument that picks a view.
+pub const RAW_EXCLUSIVE: &str = "raw is mutually exclusive with want/from/until/look/strategy/quality: \
                                  raw callers own core's arguments entirely";
 
 /// The one valid reading of a `video` call, refined from [`VideoArgs`] by
 /// [`VideoArgs::intent`] — a combination that mixes views is not
 /// constructible here.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Intent<'a> {
     /// Frame grids over the window.
     Grid(GridSpec<'a>),
@@ -219,10 +275,12 @@ pub enum Intent<'a> {
     Transcript(WindowSpec<'a>),
     /// The original sound over the window.
     Audio(WindowSpec<'a>),
-    /// Probe metadata only; decodes nothing.
+    /// Metadata only; decodes nothing.
     Plan,
+    /// The video file, for the user.
+    File(Quality),
     /// Verbatim core CLI passthrough.
-    Raw(&'a str),
+    Raw(RawInvocation),
 }
 
 /// The window every view shares; absent bounds mean the whole source.
@@ -247,15 +305,8 @@ pub struct GridSpec<'a> {
     pub strategy: Option<Strategy>,
 }
 
-impl GridSpec<'_> {
-    /// Whether no field carries model intent.
-    pub fn is_bare(&self) -> bool {
-        self.window.is_bare() && self.look.is_none() && self.strategy.is_none()
-    }
-}
-
 /// Single-line tool description shown in the tool list.
-pub const VIDEO_TOOL_DESCRIPTION: &str = "Watch a video (local path or URL): `want` picks the view \u{2014} grids of timestamped frames (default), the spoken transcript, the original sound, or probe metadata alone. `from`/`until` window any of them. Local files render on the spot; a URL answers with download options to confirm first.";
+pub const VIDEO_TOOL_DESCRIPTION: &str = "Watch a video (local path or URL): `want` picks the view \u{2014} grids of timestamped frames (default), the spoken transcript, the original sound, or metadata alone. `from`/`until` window any of them. A URL is fetched on the first call as a low-resolution analysis copy; `want: \"file\"` saves the video for the user instead.";
 
 /// JSON Schema for MCP `tools/list`, kept in sync with [`VideoArgs`].
 pub fn video_input_schema() -> Value {
@@ -264,7 +315,7 @@ pub fn video_input_schema() -> Value {
         "properties": {
             "source": {
                 "type": "string",
-                "description": "Local video file path or URL. Call with only `source` first; the response tells you what to do next."
+                "description": "Local video file path or URL."
             },
             "from": {
                 "anyOf": [{ "type": "string" }, { "type": "number" }],
@@ -287,41 +338,22 @@ pub fn video_input_schema() -> Value {
             "want": {
                 "type": "string",
                 "enum": Want::ALL,
-                "description": "Which view to return over the window: grids (default \u{2014} frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (probe metadata and follow-up calls, decoding nothing). For a long video, transcript first is the cheapest way to find what is worth looking at."
+                "description": "Which view to return over the window: grids (default \u{2014} frame grids you read directly), transcript (the spoken text as \"MM:SS text\" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (metadata and follow-up calls, decoding nothing; for a URL, the qualities a file can have with their sizes, downloading nothing), file (save the video file for the user and return its path; URL only, no window; never hand the user the analysis copy). For a long video, transcript first is the cheapest way to find what is worth looking at."
+            },
+            "quality": {
+                "type": "string",
+                "description": "For `want: \"file\"`: \"best\" (default), or the largest height to accept, such as \"720p\"."
+            },
+            "allow_large": {
+                "type": "boolean",
+                "description": "Download a file past the size limit. Set it only after an answer named the size."
             },
             "raw": {
                 "type": "string",
-                "description": "Expert escape hatch: verbatim agent-video core CLI arguments starting with the subcommand, e.g. \"process --strategy keyframes --base-fps 0.2\". Mutually exclusive with every other argument. Input/output plumbing is injected by the server."
+                "description": "Expert escape hatch: verbatim agent-video core CLI arguments starting with the subcommand, e.g. \"process --strategy keyframes --base-fps 0.2\". Mutually exclusive with every other argument except `allow_large`. Input/output plumbing is injected by the server."
             }
         },
         "required": ["source"],
-        "additionalProperties": false
-    })
-}
-
-/// Single-line description of the consent tool.
-pub const CONFIRM_TOOL_DESCRIPTION: &str = "Authorize one pending action a `video` response asked for. Pass the source it concerned and one token copied from that response's `tokens`.";
-
-/// JSON Schema for the `video_confirm` tool.
-///
-/// Consent is its own tool because redeeming a token is a different act
-/// from asking for a view: the tool name carries the discriminant, so the
-/// host's tool dispatch enforces what prose in a shared argument bag only
-/// ever asked for.
-pub fn confirm_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "source": {
-                "type": "string",
-                "description": "The exact source the pending action concerned."
-            },
-            "token": {
-                "type": "string",
-                "description": "One token copied verbatim from a `confirm_required` response. Tokens stay valid until a newer plan for the same source replaces them."
-            }
-        },
-        "required": ["source", "token"],
         "additionalProperties": false
     })
 }
@@ -356,28 +388,22 @@ pub struct RecommendedCall {
     pub note: String,
 }
 
-/// Consent token sent to the model, spelling out its effect.
+/// What the model learns before anything is decoded, and the calls worth
+/// making next.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OfferedToken {
-    pub token: String,
-    pub effect: String,
+pub struct Plan {
+    /// Absent for a URL: only a downloaded file is probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeSummary>,
+    pub guidance: String,
+    pub recommended_calls: Vec<RecommendedCall>,
 }
 
 /// JSON-body responses of the `video` tool (grids are rendered separately).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum VideoBody {
-    /// Probe-only response: summary plus ready-to-paste follow-up calls.
-    Plan {
-        probe: ProbeSummary,
-        guidance: String,
-        recommended_calls: Vec<RecommendedCall>,
-    },
-    /// Request requires explicit consent; retry with `confirm`.
-    ConfirmRequired {
-        consequence: String,
-        tokens: Vec<OfferedToken>,
-    },
+    Plan(Plan),
     /// The product of `want: "transcript"`: the transcript itself, whole, as
     /// `MM:SS text` cue lines. It is also cached and rides along with every
     /// grid afterwards, sliced per grid.
@@ -386,8 +412,18 @@ pub enum VideoBody {
         guidance: String,
         recommended_calls: Vec<RecommendedCall>,
     },
-    /// A download continues in the background; poll with the same source.
-    Pending { message: String },
+    /// The product of `want: "file"`: a video file that belongs to the user.
+    Saved {
+        path: String,
+        probe: ProbeSummary,
+        guidance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
+    /// A download continues in the background; repeat the same call.
+    Pending {
+        message: String,
+    },
     /// The call failed; `error` is the prose, `kind` the machine-readable
     /// class (`bad_input`: fix the arguments; `environment`: this
     /// installation lacks something — tell the user; `transient`: retrying
@@ -407,7 +443,7 @@ mod tests {
         let args: VideoArgs = serde_json::from_str(r#"{"source":"/v.mp4"}"#).expect("valid");
         assert_eq!(args.source, "/v.mp4");
         assert!(
-            matches!(args.intent(), Ok(Intent::Grid(g)) if g.is_bare()),
+            matches!(args.intent(), Ok(Intent::Grid(g)) if g == GridSpec::default()),
             "a bare source refines to a bare grid"
         );
     }
@@ -433,13 +469,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn strategy_counts_as_intent() {
-        let args: VideoArgs =
-            serde_json::from_str(r#"{"source":"v","strategy":"uniform"}"#).expect("valid");
-        assert!(matches!(args.intent(), Ok(Intent::Grid(g)) if !g.is_bare()));
-    }
-
     fn expect_rejection(args: &VideoArgs, message: &str) {
         assert_eq!(args.intent(), Err(ArgError(message.to_string())));
     }
@@ -451,11 +480,7 @@ mod tests {
             strategy: Some(Strategy::Uniform),
             ..VideoArgs::bare("v")
         };
-        expect_rejection(
-            &args,
-            "raw is mutually exclusive with want/from/until/look/strategy: raw callers own \
-             core's arguments entirely",
-        );
+        expect_rejection(&args, RAW_EXCLUSIVE);
     }
 
     #[test]
@@ -471,6 +496,37 @@ mod tests {
         ));
         assert!(matches!(args(Want::Audio).intent(), Ok(Intent::Audio(_))));
         assert!(matches!(args(Want::Grids).intent(), Ok(Intent::Grid(_))));
+    }
+
+    #[test]
+    fn a_file_takes_a_quality_and_nothing_else() {
+        let file = |quality: Option<&str>| VideoArgs {
+            want: Some(Want::File),
+            quality: quality.map(String::from),
+            ..VideoArgs::bare("v")
+        };
+        let at_most = |h| Quality::AtMost(NonZeroU32::new(h).expect("non-zero"));
+        for (text, quality) in [
+            (None, Quality::Best),
+            (Some("best"), Quality::Best),
+            (Some("720p"), at_most(720)),
+            (Some("720"), at_most(720)),
+        ] {
+            assert_eq!(file(text).intent(), Ok(Intent::File(quality)), "{text:?}");
+        }
+        for junk in ["", "0p", "hd", "720pp"] {
+            assert!(file(Some(junk)).intent().is_err(), "{junk:?}");
+        }
+        let windowed = VideoArgs {
+            from: Some(TimeValue::Number(60.0)),
+            ..file(None)
+        };
+        assert!(windowed.intent().is_err(), "it would save the whole video");
+        let view = VideoArgs {
+            want: Some(Want::Grids),
+            ..file(Some("720p"))
+        };
+        assert!(view.intent().is_err(), "a view has no quality");
     }
 
     #[test]
@@ -494,7 +550,7 @@ mod tests {
             raw: Some("extract --range 1-2".into()),
             ..VideoArgs::bare("v")
         };
-        assert_eq!(raw.intent(), Ok(Intent::Raw("extract --range 1-2")));
+        assert!(matches!(raw.intent(), Ok(Intent::Raw(_))));
     }
 
     #[test]
@@ -506,12 +562,11 @@ mod tests {
 
     #[test]
     fn serializes_status_tags_snake_case() {
-        let body = VideoBody::ConfirmRequired {
-            consequence: "big".into(),
-            tokens: vec![],
+        let body = VideoBody::Pending {
+            message: "downloading".into(),
         };
         let v = serde_json::to_value(&body).expect("serializable");
-        assert_eq!(v["status"], "confirm_required");
+        assert_eq!(v["status"], "pending");
     }
 
     #[test]
@@ -547,23 +602,9 @@ mod tests {
     fn pinned_surface_schema_is_current() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../surfaces/video.schema.json");
-        // The golden copy is the whole tool set: a second tool that no
-        // surface knows about is the drift this test exists to catch.
         let expected = json!({
             "description": VIDEO_TOOL_DESCRIPTION,
             "inputSchema": video_input_schema(),
-            "tools": [
-                {
-                    "name": "video",
-                    "description": VIDEO_TOOL_DESCRIPTION,
-                    "inputSchema": video_input_schema(),
-                },
-                {
-                    "name": "video_confirm",
-                    "description": CONFIRM_TOOL_DESCRIPTION,
-                    "inputSchema": confirm_input_schema(),
-                },
-            ],
         });
         if std::env::var_os("UPDATE_SURFACES").is_some() {
             let doc = serde_json::to_string_pretty(&expected).expect("serializable");
