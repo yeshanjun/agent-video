@@ -111,8 +111,9 @@ pub fn kill_tree(child: &mut Child) {
 /// Interrupt `child` — and, on Unix, the process group it leads — with
 /// SIGINT first, giving cleanup duties `grace` to finish: yt-dlp's
 /// KeyboardInterrupt path saves rotated cookies back to its jar and ffmpeg
-/// finalizes its container. A child still alive past the grace is taken
-/// down by [`kill_tree`]. Non-Unix has no group signal: hard kill at once.
+/// finalizes its container. Then [`kill_tree`] takes what is left: a child
+/// alive past the grace, or a grandchild that outlived it and holds the
+/// pipes. Non-Unix has no group signal: hard kill at once.
 pub fn kill_tree_graceful(child: &mut Child, grace: Duration) {
     #[cfg(unix)]
     {
@@ -122,11 +123,25 @@ pub fn kill_tree_graceful(child: &mut Child, grace: Duration) {
         unsafe {
             libc::kill(-(child.id() as i32), libc::SIGINT);
         }
-        // On expiry `wait_with_deadline` escalates to [`kill_tree`] itself.
-        let _ = wait_with_deadline(child, grace);
+        let start = Instant::now();
+        while !has_exited(child) && start.elapsed() < grace {
+            std::thread::sleep(POLL);
+        }
     }
-    #[cfg(not(unix))]
     kill_tree(child);
+}
+
+/// Whether `child` has exited, leaving it unreaped: its pid still names the
+/// group, so [`kill_tree`] can signal that safely.
+#[cfg(unix)]
+fn has_exited(child: &Child) -> bool {
+    // SAFETY: `info` is plain data that outlives the call, zeroed as POSIX
+    // asks so that `si_pid` stays 0 while the child runs.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 || info.si_pid() != 0
+    }
 }
 
 /// One in-flight pipe drain: the capture arrives on `rx`; a caller that
