@@ -11,9 +11,10 @@
 use std::num::NonZeroUsize;
 
 use crate::error::{Error, ErrorCode};
+use crate::layout::grid_capacity;
 use crate::probe::SampleStrategy;
 use crate::score::Weights;
-use crate::types::{CanvasSpec, Detail, Quality, SceneDiff};
+use crate::types::{Aspect, CanvasSpec, Detail, Quality, SceneDiff};
 
 /// Default dedup sliding window, in kept frames.
 const DEFAULT_DEDUP_WINDOW: NonZeroUsize = NonZeroUsize::new(8).unwrap();
@@ -176,9 +177,11 @@ pub struct StrategyOpts {
     /// then an error rather than a fall back.
     #[cfg_attr(feature = "clap", arg(long, value_enum))]
     pub strategy: Option<SampleStrategy>,
-    /// Gap threshold (seconds) for adaptive sparse region fill.
-    #[cfg_attr(feature = "clap", arg(long, default_value_t = Self::DEFAULT_GAP_THRESHOLD))]
-    pub gap_threshold: f32,
+    /// Longest time (seconds) between keyframes that adaptive leaves without
+    /// fixed-fps fill [default: 5, or the time that one cell of a grid stands
+    /// for when that is longer].
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub gap_threshold: Option<f32>,
     /// Minimum keyframes required for keyframes/adaptive strategies.
     #[cfg_attr(feature = "clap", arg(long, default_value_t = Self::DEFAULT_MIN_KEYFRAMES))]
     pub min_keyframes: usize,
@@ -197,6 +200,8 @@ impl StrategyOpts {
     /// fixed-fps, so a bare `process` gets high information density on typical
     /// edited video while still degrading gracefully on keyframe-poor sources.
     pub const DEFAULT_STRATEGY: SampleStrategy = SampleStrategy::Adaptive;
+    /// Floor of the defaulted gap threshold; [`Config::gap_threshold`] has the
+    /// rest of the rule.
     pub const DEFAULT_GAP_THRESHOLD: f32 = 5.0;
     pub const DEFAULT_MIN_KEYFRAMES: usize = 10;
     pub const DEFAULT_MAX_DURATION: f32 = 3600.0;
@@ -206,7 +211,7 @@ impl Default for StrategyOpts {
     fn default() -> Self {
         Self {
             strategy: None,
-            gap_threshold: Self::DEFAULT_GAP_THRESHOLD,
+            gap_threshold: None,
             min_keyframes: Self::DEFAULT_MIN_KEYFRAMES,
             max_duration: Self::DEFAULT_MAX_DURATION,
             force: false,
@@ -374,11 +379,15 @@ struct StrategyCfg {
 }
 
 impl StrategyCfg {
-    fn new(opts: StrategyOpts) -> crate::error::Result<Self> {
-        if !opts.gap_threshold.is_finite() || opts.gap_threshold <= 0.0 {
+    /// `cell_seconds` is how much time one grid cell stands for.
+    fn new(opts: StrategyOpts, cell_seconds: f32) -> crate::error::Result<Self> {
+        let gap_threshold = opts
+            .gap_threshold
+            .unwrap_or_else(|| StrategyOpts::DEFAULT_GAP_THRESHOLD.max(cell_seconds));
+        if !gap_threshold.is_finite() || gap_threshold <= 0.0 {
             return invalid(
                 "gap_threshold",
-                format!("{} (must be finite and > 0)", opts.gap_threshold),
+                format!("{gap_threshold} (must be finite and > 0)"),
             );
         }
         if !opts.max_duration.is_finite() || opts.max_duration <= 0.0 {
@@ -396,7 +405,7 @@ impl StrategyCfg {
         Ok(Self {
             strategy: opts.strategy.unwrap_or(StrategyOpts::DEFAULT_STRATEGY),
             explicit: opts.strategy.is_some(),
-            gap_threshold: opts.gap_threshold,
+            gap_threshold,
             min_keyframes: opts.min_keyframes,
             max_duration: opts.max_duration,
             force_long_video: opts.force,
@@ -557,15 +566,21 @@ impl Config {
         let detail = resolve!(detail, DEFAULT_DETAIL);
         let tier_fps = detail_fps(detail);
 
+        let canvas = CanvasSpec::new(max_edge, quality_cell_edge(quality))?;
+        let sampling = Sampling::new(
+            resolve!(base_fps, tier_fps),
+            resolve!(base_fps, tier_fps * EXTRACT_FPS_FACTOR),
+            resolve!(chunk_seconds, DEFAULT_CHUNK_SECONDS),
+            resolve!(min_gap, DEFAULT_MIN_GAP),
+            resolve!(score_edge, DEFAULT_SCORE_EDGE),
+        )?;
+        let smallest_cells = CanvasSpec::new(max_edge, quality_cell_edge(Quality::Low))?;
+        let cell_seconds =
+            sampling.chunk_seconds / grid_capacity(&smallest_cells, Aspect::SQUARE) as f32;
+
         Ok(Self {
-            canvas: CanvasSpec::new(max_edge, quality_cell_edge(quality))?,
-            sampling: Sampling::new(
-                resolve!(base_fps, tier_fps),
-                resolve!(base_fps, tier_fps * EXTRACT_FPS_FACTOR),
-                resolve!(chunk_seconds, DEFAULT_CHUNK_SECONDS),
-                resolve!(min_gap, DEFAULT_MIN_GAP),
-                resolve!(score_edge, DEFAULT_SCORE_EDGE),
-            )?,
+            canvas,
+            sampling,
             dedup: DedupCfg::new(
                 resolve!(hash_threshold, DEFAULT_HASH_THRESHOLD),
                 resolve!(dedup_window, DEFAULT_DEDUP_WINDOW),
@@ -583,7 +598,7 @@ impl Config {
                 resolve!(hero_scene_diff, crate::score::DEFAULT_HERO_SCENE_DIFF),
                 resolve!(max_heroes, DEFAULT_MAX_HEROES),
             )?,
-            strategy: StrategyCfg::new(strategy_opts)?,
+            strategy: StrategyCfg::new(strategy_opts, cell_seconds)?,
             quality,
             detail,
         })
@@ -679,7 +694,13 @@ impl Config {
         self.strategy.explicit
     }
 
-    /// Gap threshold (seconds) for adaptive sparse-region fill.
+    /// Longest time (seconds) between keyframes that adaptive leaves without
+    /// fixed-fps fill. Fill decodes every frame of its region, and it cannot
+    /// show where keyframes alone already give each grid cell a frame. So the
+    /// default grows with the time one cell stands for, counted on a grid of
+    /// square cells at [`Quality::Low`], the most that any grid holds. A wide
+    /// video or a higher quality has fewer cells, which leaves its grids frames
+    /// to choose from after dedup.
     pub fn gap_threshold(&self) -> f32 {
         self.strategy.gap_threshold
     }
@@ -988,10 +1009,33 @@ mod tests {
     }
 
     #[test]
+    fn long_chunks_raise_only_the_default_gap_threshold() {
+        let threshold = |quality, chunk_seconds, gap_threshold| {
+            let overrides = Overrides {
+                quality,
+                chunk_seconds,
+                ..Default::default()
+            };
+            let opts = StrategyOpts {
+                gap_threshold,
+                ..Default::default()
+            };
+            Config::new(2048, None, &overrides, opts)
+                .expect("config builds")
+                .gap_threshold()
+        };
+        for quality in [Quality::Low, Quality::Medium, Quality::High] {
+            assert_eq!(threshold(Some(quality), Some(225.0), None), 5.0);
+            assert!(threshold(Some(quality), Some(686.0), None) > 7.0);
+        }
+        assert_eq!(threshold(None, Some(686.0), Some(5.0)), 5.0);
+    }
+
+    #[test]
     fn rejects_invalid_strategy_thresholds() {
         for opts in [
             StrategyOpts {
-                gap_threshold: 0.0,
+                gap_threshold: Some(0.0),
                 ..Default::default()
             },
             StrategyOpts {

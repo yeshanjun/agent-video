@@ -262,15 +262,16 @@ fn open_stream<'a>(
 /// [`SampleSpec::Mixed`]: crate::media::decode::SampleSpec::Mixed
 fn adaptive_stream<'a>(ctx: &RunCtx<'a>, info: &KeyframeInfo) -> Result<sample::FrameStream<'a>> {
     let cfg = ctx.cfg;
+    let threshold = cfg.gap_threshold();
     let fill = merge_regions(
-        info.sparse_regions(cfg.gap_threshold()),
-        cfg.gap_threshold(),
+        info.sparse_regions(threshold),
+        threshold.min(MAX_FILL_BRIDGE),
     );
     ctx.events.event(Event::AdaptiveMode {
         keyframes: info.count(),
         max_gap: info.max_gap(),
         sparse_regions: fill.len(),
-        threshold: cfg.gap_threshold(),
+        threshold,
     });
 
     // When sparse regions dominate, the mixed plan decodes nearly every
@@ -562,6 +563,11 @@ fn reject_empty_run(input: &Source, metas: &[GridMeta]) -> Result<()> {
 fn final_duration(observed: f32, probed: Option<f32>) -> f32 {
     observed.max(probed.unwrap_or(0.0))
 }
+
+/// The longest dense run (seconds) that joins the fill regions around it. It
+/// does not grow with the gap threshold: a threshold raised to decode less
+/// would otherwise join regions and decode more.
+const MAX_FILL_BRIDGE: f32 = 5.0;
 
 /// Merge sparse regions separated by a dense run shorter than `bridge`.
 ///
