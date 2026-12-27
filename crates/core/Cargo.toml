@@ -30,9 +30,9 @@ ffmpeg-next = { version = "9", default-features = false, features = [
     "software-scaling",
     "software-resampling",
 ] }
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 image_hasher = "3"
-imageproc = "0.27"
+imageproc = { version = "0.27", default-features = false, features = ["rayon", "text"] }
 ab_glyph = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
