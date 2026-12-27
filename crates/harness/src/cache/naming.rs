@@ -6,7 +6,7 @@
 //! classifies only the directory.
 //!
 //! Writers ([`crate::fetch::direct`], [`crate::fetch::ytdlp`],
-//! [`crate::transcribe`], and [`crate::install`] for the models directory)
+//! [`crate::transcribe`], and `install-asr` for the models directory)
 //! construct names here; [`crate::cache::Cache::evict`] classifies them
 //! here, so live work is never evicted and crashed work is never missed.
 //!

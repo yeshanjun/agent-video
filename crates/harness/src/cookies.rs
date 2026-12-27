@@ -411,7 +411,7 @@ pub struct CookieError(pub String);
 
 impl CookieError {
     /// Exit code for CLI paths. Core owns decades 10–40 and
-    /// [`crate::install::InstallError`] claims 50; jar operations claim 51
+    /// `install-asr` claims 50; jar operations claim 51
     /// — a malformed import or a locked-out jar is an expected runtime
     /// condition, not the uncoded-bug exit 1.
     pub fn exit_code(&self) -> u8 {
