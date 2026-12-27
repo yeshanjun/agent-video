@@ -16,7 +16,8 @@ use super::schema::{
 };
 use super::time::{ArgError, Window, resolve_window};
 use agent_video_core::pipeline::chunk_count;
-use agent_video_core::types::format_ts;
+use agent_video_core::types::{LayoutKind, format_ts};
+use agent_video_core::wire::Grid;
 
 /// Output sink for a core run.
 #[derive(Debug, Clone, PartialEq)]
@@ -212,6 +213,8 @@ impl std::fmt::Display for ExtractRange {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Run {
     pub invocation: CoreInvocation,
+    /// The window the grids cover.
+    pub window: Window,
     pub notices: Vec<String>,
 }
 
@@ -232,6 +235,7 @@ pub fn decide(grid: &GridSpec<'_>, probe: &ProbeSummary, cfg: &Config) -> Result
                 },
                 subtitle: None,
             },
+            window,
             notices,
         });
     }
@@ -249,6 +253,7 @@ pub fn decide(grid: &GridSpec<'_>, probe: &ProbeSummary, cfg: &Config) -> Result
     }
     Ok(Run {
         invocation: process_invocation(look, grid.strategy, widened, window),
+        window,
         notices,
     })
 }
@@ -274,8 +279,8 @@ fn fitting_chunk_seconds(window: Window, max: u32) -> u32 {
 /// Hold a raw run against the chunk ceiling. Its own flags decide its shape,
 /// so one past the ceiling is refused instead of widened.
 pub fn decide_raw(raw: RawInvocation, probe: &ProbeSummary, cfg: &Config) -> Result<Run, ArgError> {
+    let (window, _) = resolve_window(raw.from.as_ref(), raw.until.as_ref(), probe.duration)?;
     if raw.subcommand == RawSubcommand::Process {
-        let (window, _) = resolve_window(raw.from.as_ref(), raw.until.as_ref(), probe.duration)?;
         let chunks = chunks_in(window, raw.chunk_seconds);
         let max = cfg.budget.max.get();
         if chunks > max {
@@ -295,8 +300,43 @@ pub fn decide_raw(raw: RawInvocation, probe: &ProbeSummary, cfg: &Config) -> Res
             },
             subtitle: raw.subtitle,
         },
+        window,
         notices: Vec::new(),
     })
+}
+
+/// The time of the last picture of a grid. A static entry covers its whole
+/// stretch with the first frame of it.
+fn last_picture(grid: &Grid) -> f32 {
+    match grid.layout {
+        LayoutKind::Static => grid.time_range.start(),
+        _ => grid.time_range.end(),
+    }
+}
+
+/// Warn about a gap longer than both an adaptive sampling interval (5 s)
+/// and a time slot (about a third of the window on a small grid). Similarity
+/// is one possible cause; a strategy can also miss or skip black frames.
+pub fn quiet_end(window: Window, meta: &CoreDocument) -> Option<String> {
+    const END_SECONDS: f64 = 2.0;
+    let last = f64::from(meta.grids.iter().map(last_picture).reduce(f32::max)?);
+    let end = window.end();
+    if end - last <= (window.span() / 3.0).max(5.0) {
+        return None;
+    }
+    let look = if window.reaches_end() {
+        format!("from: -{END_SECONDS}")
+    } else {
+        let from = format_ts((end - END_SECONDS) as f32);
+        format!("from: {from}, until: {}", format_ts(end as f32))
+    };
+    Some(format!(
+        "the last frame shown is at {}, and this window goes on to {}. Frames that look like \
+         earlier ones are left out, so a small change after it, such as new text, can be \
+         missing. To check the end, call again with only {look}.",
+        format_ts(last as f32),
+        format_ts(end as f32)
+    ))
 }
 
 /// Pick what to download for `dest`, or refuse with the choices there are.
@@ -327,6 +367,7 @@ pub fn plan_download(
         url: url.to_string(),
         recipe: rendition.recipe,
         title: info.title,
+        note: info.note,
         limit,
     })
 }
@@ -587,6 +628,7 @@ mod tests {
         let Run {
             invocation,
             notices,
+            ..
         } = run(3600.0, VideoArgs::bare("/v.mp4")).expect("runs");
         let CoreArgs::Process { chunk_seconds, .. } = invocation.args else {
             panic!("expected a process run, got {:?}", invocation.args);
@@ -732,6 +774,7 @@ mod tests {
         SourceInfo {
             headline: "\"Talk\" \u{2014} 10:00".to_string(),
             title: None,
+            note: None,
             analysis: rendition(480, Some(GIB / 8)),
             files: vec![
                 rendition(1080, Some(2 * GIB)),

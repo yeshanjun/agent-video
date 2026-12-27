@@ -94,8 +94,8 @@ pub fn probe_local_file(file: &Path) -> Result<ProbeSummary, Fault> {
     let size = std::fs::metadata(file).ok().map(|m| m.len());
     // A local file cannot stall like a dead peer; a manual token that
     // never trips satisfies the open's stall-guard contract.
-    let ictx = media::open_input(&source, &media::Stop::new(), &[])?;
-    let summary = media::summarize_input(&ictx, &source)?;
+    let mut ictx = media::open_input(&source, &media::Stop::new(), &[])?;
+    let summary = media::summarize_input(&mut ictx, &source)?;
     Ok(ProbeSummary {
         duration: round_centis(summary.duration),
         width: summary.width,
@@ -185,11 +185,11 @@ pub fn probe_media_url(url: &str, relay: &PolicyRelay) -> Result<Option<ProbeSum
     // clone keeps the deadline live for every later header read.
     let stop = media::Stop::after(URL_PROBE_TIMEOUT);
     let proxy = relay.url();
-    let ictx = media::open_input(&source, &stop, &[("http_proxy", &proxy)])?;
-    if media::duration_seconds(&ictx, &source).is_err() {
+    let mut ictx = media::open_input(&source, &stop, &[("http_proxy", &proxy)])?;
+    if media::declared_seconds(&ictx, &source).is_err() {
         return Ok(None);
     }
-    let summary = media::summarize_input(&ictx, &source)?;
+    let summary = media::summarize_input(&mut ictx, &source)?;
     Ok(Some(ProbeSummary {
         duration: round_centis(summary.duration),
         width: summary.width,

@@ -233,6 +233,7 @@ fn upload_and_parse(
 fn parse_verbose_json(body: &str, span: Range<SamplePos>) -> Result<Vec<Cue>, Fault> {
     #[derive(serde::Deserialize)]
     struct Response {
+        text: Option<String>,
         segments: Option<Vec<Segment>>,
     }
     #[derive(serde::Deserialize)]
@@ -245,29 +246,31 @@ fn parse_verbose_json(body: &str, span: Range<SamplePos>) -> Result<Vec<Cue>, Fa
     let resp: Response = serde_json::from_str(body)
         .map_err(|e| Fault::internal(format!("parsing API response: {e}")))?;
 
+    let spoken = |text: &str| !text.trim().is_empty();
+    // Missing text counts as silence only with an explicit segment list.
+    let mut heard = resp.text.as_deref().map_or(resp.segments.is_none(), spoken);
+    let segments = resp.segments.unwrap_or_default();
+    heard |= segments.iter().any(|segment| spoken(&segment.text));
+
     let offset_s = span.start.seconds();
     let duration = span.end.seconds() - offset_s;
-    let cues = resp
-        .segments
-        .unwrap_or_default()
+    let centis = |at: f64| ((at.clamp(0.0, duration) + offset_s) * 100.0).round() as i64;
+    let cues: Vec<Cue> = segments
         .into_iter()
-        .filter_map(|seg| {
-            let text = seg.text.trim().to_string();
-            if text.is_empty() || !seg.start.is_finite() || !seg.end.is_finite() {
-                return None;
-            }
-            let start = seg.start.clamp(0.0, duration);
-            let end = seg.end.clamp(0.0, duration);
-            if end <= start {
-                return None;
-            }
-            Some(Cue {
-                start_cs: ((start + offset_s) * 100.0).round() as i64,
-                end_cs: ((end + offset_s) * 100.0).round() as i64,
-                text,
-            })
+        .map(|seg| Cue {
+            start_cs: centis(seg.start),
+            end_cs: centis(seg.end),
+            text: seg.text.trim().to_string(),
         })
+        .filter(Cue::survives_srt)
         .collect();
+    if heard && cues.is_empty() {
+        return Err(Fault::environment(
+            "the transcription API answered with text but without a segment that has a usable \
+             time, so the text cannot be placed in the video; whisper.api_url must name an \
+             endpoint that supports response_format=verbose_json",
+        ));
+    }
     Ok(cues)
 }
 

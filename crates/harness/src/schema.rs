@@ -337,12 +337,12 @@ pub fn video_input_schema() -> Value {
             "look": {
                 "type": "string",
                 "enum": Look::ALL,
-                "description": "How to look: overview (fast triage), detailed (miss nothing), read_text (few large frames to read on-screen text/UI), track_motion (dense small frames for fast action). Subtitle text always rides along in metadata regardless; this only affects frame size/density. Omit for a balanced default."
+                "description": "How to look: overview (fast triage), detailed (denser sampling), read_text (few large frames to read on-screen text/UI), track_motion (dense small frames for fast action). Every look drops frames that look alike, so a small change of text can be missing. Subtitles ride along regardless. Omit for a balanced default."
             },
             "strategy": {
                 "type": "string",
                 "enum": Strategy::ALL,
-                "description": "Which moments become frames: adaptive (default: keyframes plus fill in sparse stretches, right for most footage), keyframes (cheapest scan, frames land on cuts — triage for edited footage, blind to changes inside static shots), uniform (evenly spaced in time — use when keyframes mislead: screen recordings, slides, long static takes). Orthogonal to look, which sets frame size/density."
+                "description": "Which moments become frames: adaptive (default: keyframes plus fill in sparse stretches, right for most footage), keyframes (cheapest scan, frames land on cuts — triage for edited footage, blind to changes inside static shots), uniform (evenly spaced samples — use when keyframes mislead: screen recordings, slides, long static takes). Orthogonal to look."
             },
             "want": {
                 "type": "string",
@@ -413,9 +413,10 @@ pub struct Plan {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum VideoBody {
     Plan(Plan),
-    /// The product of `want: "transcript"`: the transcript itself, whole, as
-    /// `MM:SS text` cue lines. It is also cached and rides along with every
-    /// grid afterwards, sliced per grid.
+    /// The product of `want: "transcript"`: the lines of the window, as
+    /// `MM:SS text`. All of it is cached and rides along with every grid
+    /// afterwards, sliced per grid. A video without speech gives no lines, and
+    /// the guidance says so.
     Transcript {
         transcript: String,
         guidance: String,

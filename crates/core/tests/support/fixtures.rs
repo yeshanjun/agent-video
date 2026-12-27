@@ -90,6 +90,65 @@ pub fn fixed_gop(duration: f32, fps: u32, gop: u32) -> Option<Fixture> {
     })
 }
 
+/// Six seconds of a small moving pattern at 10 fps with a keyframe every two
+/// seconds, on a container clock that starts `offset` seconds late. `sound`
+/// adds a tone that plays for eight seconds. The extension of `name` picks the
+/// container; `x264` has more encoder options, such as `&["-bf", "3"]`.
+pub fn offset_clock(name: &str, offset: f64, sound: bool, x264: &[&str]) -> Option<Fixture> {
+    require_ffmpeg()?;
+    let mut args = strings(&["-f", "lavfi", "-i"]);
+    args.push("testsrc2=duration=6:size=128x72:rate=10".into());
+    if sound {
+        args.extend(strings(&["-f", "lavfi", "-i", "sine=duration=8"]));
+        args.extend(strings(&["-c:a", "aac"]));
+    }
+    args.extend(strings(&["-c:v", "libx264", "-g", "20"]));
+    args.extend(strings(&["-sc_threshold", "0", "-pix_fmt", "yuv420p"]));
+    args.extend(strings(x264));
+    args.extend(strings(&["-output_ts_offset", &offset.to_string(), name]));
+    let dir = cached("offset-clock", &args, &[name], |scratch| {
+        run_ffmpeg(scratch, &args);
+    });
+    Some(Fixture {
+        media: dir.join(name),
+        sidecar: None,
+        duration: if sound { 8.0 } else { 6.0 },
+    })
+}
+
+/// Twelve seconds of MPEG-2 at 1 fps in a TS, one GOP with B-frames: the
+/// packet that ends last is not among the last ones in the file.
+pub fn reordered_end() -> Option<Fixture> {
+    require_ffmpeg()?;
+    let args = strings(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=128x72:duration=12:rate=1",
+        "-c:v",
+        "mpeg2video",
+        "-threads",
+        "1",
+        "-g",
+        "12",
+        "-bf",
+        "2",
+        "-sc_threshold",
+        "0",
+        "-muxdelay",
+        "0",
+        "reordered.ts",
+    ]);
+    let dir = cached("reordered-end", &args, &["reordered.ts"], |scratch| {
+        run_ffmpeg(scratch, &args)
+    });
+    Some(Fixture {
+        media: dir.join("reordered.ts"),
+        sidecar: None,
+        duration: 12.0,
+    })
+}
+
 /// Nine seconds that show something only between seconds 3 and 6; black before
 /// and after.
 pub fn framed_by_black() -> Option<Fixture> {
@@ -119,6 +178,21 @@ pub fn framed_by_black() -> Option<Fixture> {
     })
 }
 
+/// `before` seconds of a pattern, `black` seconds of black, and `after` seconds
+/// of the pattern.
+pub fn black_between(before: f32, black: f32, after: f32) -> Option<Fixture> {
+    let duration = before + black + after;
+    let made = drawn(
+        "black-between",
+        &format!("testsrc2=duration={duration}:size=640x360:rate=30"),
+        &format!(
+            "drawbox=c=black:t=fill:enable='gte(t,{before})*lt(t,{})'",
+            before + black
+        ),
+    )?;
+    Some(Fixture { duration, ..made })
+}
+
 /// Six seconds of a moving pattern under a bright logo. From second 2 the
 /// pattern is dimmed to a luma of about 30; the logo stays bright.
 pub fn dimmed_under_logo() -> Option<Fixture> {
@@ -146,7 +220,20 @@ pub fn title_after_white() -> Option<Fixture> {
     )
 }
 
-/// Six seconds of a lavfi `source` with `filters` drawn on it.
+/// Eighteen seconds of a still picture; a small mark appears at second 9.
+pub fn small_late_change() -> Option<Fixture> {
+    let still = drawn(
+        "small-late-change",
+        "smptebars=duration=18:size=640x360:rate=4",
+        "drawbox=300:100:12:12:black:fill:enable='gte(t,9)'",
+    )?;
+    Some(Fixture {
+        duration: 18.0,
+        ..still
+    })
+}
+
+/// A lavfi `source` of six seconds with `filters` drawn on it.
 fn drawn(tag: &str, source: &str, filters: &str) -> Option<Fixture> {
     require_ffmpeg()?;
     let args = strings(&[

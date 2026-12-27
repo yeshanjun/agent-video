@@ -182,6 +182,7 @@ impl Default for FakeFetcher {
             probed: Probed::Recording(SourceInfo {
                 headline: "A video".to_string(),
                 title: None,
+                note: None,
                 analysis: rendition(480, 1024),
                 files: vec![rendition(1080, 4096), rendition(720, 2048)],
             }),
@@ -430,6 +431,7 @@ pub(crate) fn live_fetcher() -> FakeFetcher {
     FakeFetcher {
         probed: Probed::Live(live::LiveInfo {
             title: "Harbour: cam/1".to_string(),
+            note: None,
             analysis: rendition(480),
             files: vec![rendition(1080), rendition(480)],
         }),

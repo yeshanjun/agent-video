@@ -165,14 +165,16 @@ pub fn process(
         events,
     } = opts;
     validate_input(input)?;
+    // First of all the work: a directory this run may not write to must not
+    // cost a probe or a decode.
+    let session = OutputSession::open(sink, &run_inputs(input, subs))?;
     // One door: window resolution, probe, keyframe-poor degradation, and
     // validation fold into a single plan. Two adjustments can move a
     // defaulted keyframe/adaptive request onto fixed-fps: a window (pairing
     // can't survive a seek) and a keyframe-poor source. An explicit
     // --strategy is honored and validated instead.
     let plan = resolve_plan(input, cfg, window, &stop, events)?;
-    // Before any side effect: a subtitle failure must not leave grids on
-    // disk without metadata.
+    // Before the decode: a subtitle failure must not cost one.
     let subs = Subtitles::resolve(input, subs, &stop, events)?;
 
     let mut builder = rayon::ThreadPoolBuilder::new();
@@ -206,7 +208,6 @@ pub fn process(
         events,
     };
     // Every strategy reduces to one decode pass; the tail is shared.
-    let session = OutputSession::open(sink)?;
     let stream = open_stream(&ctx, &plan, window)?;
     process_stream(&ctx, session, stream, window)
 }
@@ -478,6 +479,15 @@ pub(crate) fn validate_input(input: &Source) -> Result<()> {
         .with_context(ErrorContext::default().with_input(path)));
     }
     Ok(())
+}
+
+/// The files a run reads: its video, and the subtitle file named for it.
+fn run_inputs<'a>(input: &'a Source, subs: SubtitleSource<'a>) -> Vec<&'a Path> {
+    let mut inputs = vec![input.as_path()];
+    if let SubtitleSource::File(path) = subs {
+        inputs.push(path);
+    }
+    inputs
 }
 
 /// Drive a single-stream pipeline: judge candidates in batches, drain them

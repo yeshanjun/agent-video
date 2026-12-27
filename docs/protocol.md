@@ -40,13 +40,39 @@ return a text block followed by media blocks, not a tagged body.
 | `status` | Shape | Meaning | What the caller does |
 |----------|-------|---------|----------------------|
 | `plan` | `probe`, `guidance`, `recommended_calls` | The product of `want: "plan"`: metadata plus ready-to-paste follow-up calls. For a URL, `probe` is absent, nothing is downloaded, and the calls are the watch call and one `want: "file"` call for each rendition, with its size in the note. | Pick a recommended call and copy its args verbatim, or answer from the metadata alone. |
-| `transcript` | `transcript`, `guidance`, `recommended_calls` | The product of `want: "transcript"`: the whole transcript as `MM:SS text` cue lines. It is also cached and rides along with every grid afterwards, sliced per grid. | Read the text; render grids to pair it with frames. |
-| `saved` | `path`, `probe`, `started_at`, `ended_at`, `guidance`, `warning` | The product of `want: "file"`: a video file that belongs to the user. `started_at` and `ended_at` (RFC 3339, UTC, whole seconds) are there for a part of a live stream. `warning` is there when something is wrong with it. | Hand the path over. |
+| `transcript` | `transcript`, `guidance`, `recommended_calls` | The product of `want: "transcript"`: the lines of the window as `MM:SS text`. The first call transcribes the whole track; the result is cached and rides along with every grid afterwards, sliced per grid. See [the transcript](#the-transcript) for a video without speech. | Read the text; render grids to pair it with frames. |
+| `saved` | `path`, `probe`, `started_at`, `ended_at`, `guidance`, `warning` | The product of `want: "file"`: a video file that belongs to the user. `started_at` and `ended_at` (RFC 3339, UTC, whole seconds) are there for a part of a live stream. `warning` is there when something is wrong with it, or when its page has more videos. | Hand the path over. |
 | `pending` | `message`, `call` | A download or a capture continues in the background after the sync grace window elapsed. `call` is there for a capture. | For a download, repeat the same call; it answers with its own view once the download is there. For a capture, make the call in `call`: the URL would start another capture. |
 | `failed` | `error`, `kind` | The call failed. `error` is model-presentable prose; `kind` is the machine-readable class (see fault taxonomy). This is the one body rendered as an MCP *error* result. | Branch on `kind`: fix arguments, tell the user, retry, or report a bug. |
 
 A ready grid response (not a `VideoBody`) carries one text block — ranges, key
 frames, subtitles, and any notices — followed by one image block per grid.
+
+Two notices are about time:
+
+- **More grids than fit** in `budget.max_response_bytes`: the last ones are
+  dropped, and the notice names the `from` of the next page. That is one second
+  before the first dropped picture, because times are given to the nearest
+  second. It is always later than the `from` of this page, so the pages come to
+  an end, and two pages can repeat a frame or a subtitle. What the next page
+  cannot show is in this answer:
+  - A subtitle of a dropped grid that begins before the next page is in the
+    text, under `[dropped grids]`.
+  - A dropped picture that begins where this page begins can be on no later
+    page. The notice says so and names the `from` and `until` that show it.
+  - A dropped STATIC grid does not move the next page, which can lack it: black
+    frames are left out beside other pictures. The notice says from when to when
+    the sampled frames looked alike, which does not rule out a small change, and
+    names a `from` and `until` of at most 5 s inside that time that show one. A span under 3 s has no such window, because
+    its times are rounded; the notice then gives the span alone.
+
+  When nothing else was dropped, there is no next page.
+- **A quiet end:** the last frame shown is more than a third of the window, and
+  more than 5 s, before the end of it. Frames that look like earlier ones are
+  left out under every `look` and `strategy`, so a small change, such as new
+  text, can be missing there. The notice names the call that shows the last 2 s.
+  It is there for a `raw` run too, `extract` included, whose `--range` is held
+  against the length of the video like `from` and `until`.
 
 A view of a URL says that it comes from the analysis copy, and how large that
 copy is. Grids and audio carry that as a notice; `transcript` carries it in
@@ -61,6 +87,28 @@ video is served without them.
 Grids over a window, with `strategy: "uniform"`, or of a video with few
 keyframes decode every second they cover, so one call covers at most an hour.
 A longer one is `bad_input` and names that limit.
+
+### The transcript
+
+A transcription has three results, and only the first two are cached:
+
+- **Speech:** `transcript` holds the lines of the window. The transcript is
+  listed as a subtitle source and rides along with every grid. A window without
+  a line gives an empty `transcript`.
+- **No speech:** `transcript` is empty and `guidance` says "No speech found". It
+  is no subtitle source, and no answer recommends another transcription. An
+  empty transcript file, also one of an older version, is this and nothing else
+  is.
+- **Failure:** the call is `failed`. This includes a reply of the API with text
+  but without one segment whose times leave a subtitle after clipping to the
+  sound and rounding. That is `environment`: the endpoint does not support
+  `verbose_json`.
+
+A cached transcript that is there but cannot be read is `environment` and names
+the file; the sound is not sent again. A grid or plan answer goes on without it
+and says so. A file with content but without a subtitle is damaged, and the next
+call transcribes again. Nothing is sent when the media was replaced during the
+call: that is `bad_input`.
 
 ### The audio clip
 
@@ -101,7 +149,14 @@ and starts a job. Two calls that wait on one job both get their view.
 - **Files for the user** land in `paths.keep`. A download is staged in the cache and
   renamed when it is complete; an existing file is never overwritten. The same
   call repeated answers with the same file while it exists unchanged, for as
-  long as the server runs.
+  long as the server runs. A file that was replaced counts as gone, also for the
+  first call after `pending`.
+- **A page with several videos** is its first video, for every view and for a
+  file. Each answer says so, also one from the cached copy: how many videos the
+  page has, which one this is, and that a direct link to another one shows that
+  one. yt-dlp is asked for item 1 alone, so for a site that lists its videos page
+  by page the number is not known, and the answer says that there can be more. A
+  playlist that holds one video is that video.
 - **A file that does not open as a video**, such as an error page behind a media
   link, is `bad_input`, and nothing is kept.
 
@@ -141,9 +196,12 @@ on the URL captures anew. A call with the path always reads the same snapshot.
 - **The answer** names the snapshot path and its UTC start and end, in a note of
   each view, or in `started_at` and `ended_at` of `saved`. A capture takes whole
   segments, so it can be some seconds longer than the window. In the snapshot
-  `from` and `until` count from its start. Every call on the path tells the times
-  again while the server runs. A view that fails after the capture, such as
-  `want: "audio"` on a stream without sound, names the path and the times too.
+  `from` and `until` count from its start. Every call on the path tells the
+  times again while the server runs. Once the file is gone or another one has
+  taken the path, every call on it is `bad_input` with the reason, whatever it
+  wants, before anything is shown, sent or captured. A view that fails after the
+  capture, such as `want: "audio"` on a stream without sound, names the path and
+  the times too.
 - **Holes.** 00:00 of the file is its UTC start, and a time in the file added to
   it is the UTC time. The file starts with its first picture; sound before it is
   left out. A part that is missing stays a hole, so nothing behind it

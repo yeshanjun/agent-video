@@ -42,6 +42,7 @@ dependencies = [
  "agent-video-core",
  "agent-video-harness",
  "anyhow",
+ "base64 0.23.1",
  "clap",
  "libc",
  "same-file",

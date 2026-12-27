@@ -115,6 +115,23 @@ success.
   retitle → new transcript id → re-transcription fragmentation window. A
   blank title is never published. An existing sidecar is never replaced.
 
+## Eviction: one key, one fate
+
+The files of a download key (`<key>.<ext>` media, its subtitles, `<key>.note.txt`)
+live and go together. `Cache::evict` ranks keys, not files: the newest mtime of a
+key's files is the clock of all of them, so a hit refreshes the media alone.
+
+- **Order.** A publication puts the media in place last, and an eviction removes
+  it first. So media that is there has its subtitles and its note, and an answer
+  from it says what it must, such as that its page has several videos.
+- **Races.** Each removal checks again that the mtime is the listed one. A hit on
+  the media in between keeps the whole key; a sibling that another writer has
+  just published stays, and so does what follows it.
+
+A cached transcript that cannot be read is an error, not a miss: a miss is paid
+for with an upload. One without a subtitle in its content is a miss, and the
+next transcription replaces it.
+
 ## Pattern 3 — Three-way merge protocol
 
 **When it applies:** genuinely shared *mutable* state that several processes

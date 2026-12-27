@@ -2,7 +2,10 @@
 //! Output writing: the per-run output session, staged-commit file lifecycle,
 //! and metadata assembly.
 
-use std::fs;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fs::{self, File, TryLockError};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
@@ -16,56 +19,82 @@ use crate::wire::METADATA_FILENAME;
 
 use super::OutputSink;
 
-/// Staging stays inside the output directory so publication uses same-filesystem renames.
-const STAGING_DIR: &str = ".staging.tmp";
+/// Inside the output directory, so that publication can link files.
+const STAGING_DIR: &str = ".agent-video.staging";
+
+/// Locked for as long as a session is open. The file itself stays: removing
+/// it would let two runs hold locks on two different files of this name.
+const LOCK_FILE: &str = ".agent-video.lock";
+
+const SUBTITLES_FILENAME: &str = "subtitles.txt";
 
 /// One run's output-directory lifecycle, with a staged commit.
 ///
 /// Grids and statics are written into staging as they finish; the previous
-/// run's artifacts are destroyed only inside [`OutputSession::commit`], once
-/// the new run is complete in staging. At every instant the directory holds
-/// either the previous completed run or the new one mid-promotion. Leftover
-/// staging is removed on drop (unless it is the new run's only copy) and
-/// at the next `open`. Files this tool never writes are left untouched; in
-/// JSON mode the session touches no files at all.
+/// run's files are removed only inside [`OutputSession::commit`], once the
+/// new run is complete in staging.
+///
+/// A name alone does not prove that a file is the tool's. In the output
+/// directory the only proof is the `metadata.json` there, which lists what its
+/// run wrote; any other file under one of the tool's names refuses the run,
+/// and a refusal removes nothing. What is in staging proves nothing about the
+/// files outside it.
+///
+/// So a run that is killed while it publishes leaves files that no record
+/// covers. The next run refuses, and names the staging directory, which still
+/// holds the complete result.
+///
+/// Nothing is ever written over: a file that appears meanwhile stays. An
+/// exclusive lock keeps a second run out of the directory for the whole
+/// session. In JSON mode the session touches no files at all.
 pub struct OutputSession<'a> {
     sink: Sink<'a>,
-    /// Set at the commit's point of no return, just before the sweep: from
-    /// then on the staging directory holds the only complete copy of the new
-    /// run, and [`Drop`] must preserve it instead of cleaning it up.
-    preserve_staging: bool,
 }
 
 /// Where emitted images go: a staging directory awaiting promotion into its
 /// output directory, or base64 blobs in the JSON payload. The one-of is
 /// structural: a JSON session has no directory or staging path to misuse.
 enum Sink<'a> {
-    Files { dir: &'a Path, staging: PathBuf },
+    Files {
+        dir: &'a Path,
+        staging: Staging,
+        /// Declared after `staging`, so released once that is cleaned up.
+        _lock: File,
+    },
     Json,
 }
 
 impl<'a> OutputSession<'a> {
-    /// Open the session: create the output and staging directories so an
-    /// unwritable destination fails before any frame work. A staging
-    /// directory left behind by a crashed run is discarded here.
-    pub fn open(sink: OutputSink<'a>) -> Result<Self> {
+    /// Open the session, before any probe or decode: create the output
+    /// directory, lock it, and refuse it when it holds files this run could
+    /// not replace. `inputs` are the files the run reads; one that sits where
+    /// the run would write refuses too, even if an earlier run made it.
+    ///
+    /// Staging left behind by an earlier run is emptied here, after all checks.
+    pub fn open(sink: OutputSink<'a>, inputs: &[&Path]) -> Result<Self> {
         let sink = match sink {
             OutputSink::JsonStdout => Sink::Json,
             OutputSink::Files(dir) => {
-                let staging = dir.join(STAGING_DIR);
                 fs::create_dir_all(dir).map_err(|e| dir_error(dir, "creating", e))?;
-                if staging.exists() {
-                    fs::remove_dir_all(&staging)
-                        .map_err(|e| dir_error(dir, "clearing stale staging in", e))?;
+                let lock = lock(dir)?;
+                refuse_own_inputs(dir, inputs)?;
+                let staging = dir.join(STAGING_DIR);
+                let leftover = leftover_files(dir)?;
+                let previous = previous_files(dir);
+                if is_complete(&staging, &leftover) {
+                    previous.context(preserved(&staging))?;
+                } else {
+                    previous?;
                 }
-                fs::create_dir(&staging).map_err(|e| dir_error(dir, "creating staging in", e))?;
-                Sink::Files { dir, staging }
+                remove(&staging, &leftover)?;
+                Sink::Files {
+                    dir,
+                    staging: Staging::create(staging)?,
+                    _lock: lock,
+                }
             }
         };
-        Ok(Self {
-            sink,
-            preserve_staging: false,
-        })
+        Ok(Self { sink })
     }
 
     /// Emit one image artifact (grid or static entry) and return its metadata
@@ -77,7 +106,7 @@ impl<'a> OutputSession<'a> {
     pub fn emit_image(&self, name: &str, jpeg: &[u8]) -> Result<GridImage> {
         match &self.sink {
             Sink::Files { staging, .. } => {
-                write_file(staging, name, jpeg)?;
+                staging.write(name, jpeg)?;
                 Ok(GridImage::File(name.to_string()))
             }
             Sink::Json => {
@@ -89,52 +118,47 @@ impl<'a> OutputSession<'a> {
 
     /// Commit the run. JSON mode prints the metadata to stdout instead.
     ///
-    /// File mode orders the steps so every abort window is safe:
+    /// File mode:
     /// 1. `subtitles.txt` (when given) and `metadata.json` land in staging —
     ///    the new run is now complete on disk;
-    /// 2. stale artifacts of the previous run are swept — the only
-    ///    destructive step, gated on step 1;
-    /// 3. staged files are renamed into place, `metadata.json` last — its
-    ///    presence keeps marking a completed run;
+    /// 2. the files of the previous run are removed, its `metadata.json` last,
+    ///    after a second look for files that are not the tool's;
+    /// 3. the files of this run are linked into place, `metadata.json` last —
+    ///    its presence marks a completed run;
     /// 4. the staging directory is removed.
     ///
-    /// Steps 2–3 are past the point of no return: staging is the only
-    /// complete copy of the new run, so a failure there preserves it (the
-    /// error names the location) instead of letting drop-cleanup destroy it.
+    /// A failure in step 2 or 3 keeps staging, and the error names it: a
+    /// refusal must not cost the finished work, and after the removal staging
+    /// is the only complete copy of a run.
     ///
     /// `events` receives a [`Event::GridsWritten`] once file-mode promotion
     /// succeeds; JSON mode emits none. Pass [`crate::event::Discard`] for
     /// silence.
     pub fn commit(
         mut self,
-        meta: &wire::Metadata,
+        mut meta: wire::Metadata,
         subtitles_txt: Option<&str>,
         events: &dyn EventSink,
     ) -> Result<()> {
-        let json = serde_json::to_string_pretty(meta).map_err(|e| {
+        if matches!(self.sink, Sink::Files { .. }) {
+            meta.subtitles_file = subtitles_txt.map(|_| SUBTITLES_FILENAME.to_string());
+        }
+        let json = serde_json::to_string_pretty(&meta).map_err(|e| {
             Error::new(
                 ErrorCode::OutputWriteFailed,
                 format!("serializing metadata: {e}"),
             )
             .with_source(e)
         })?;
-        match &self.sink {
-            Sink::Files { dir, staging } => {
-                let (dir, staging) = (*dir, staging.clone());
+        match &mut self.sink {
+            Sink::Files { dir, staging, .. } => {
                 if let Some(text) = subtitles_txt {
-                    write_file(&staging, "subtitles.txt", text.as_bytes())?;
+                    staging.write(SUBTITLES_FILENAME, text.as_bytes())?;
                 }
-                write_file(&staging, METADATA_FILENAME, json.as_bytes())?;
-                // Point of no return: the sweep destroys the previous run,
-                // making staging the only complete copy. Drop must preserve
-                // it from here on.
-                self.preserve_staging = true;
-                let preserved = format!(
-                    "the completed run is preserved in {}; re-running rebuilds it",
-                    staging.display()
-                );
-                sweep_stale(dir).context(&preserved)?;
-                promote(dir, &staging).context(&preserved)?;
+                staging.write(METADATA_FILENAME, json.as_bytes())?;
+                staging.keep = true;
+                replace_files(dir, staging).context(preserved(&staging.path))?;
+                staging.keep = false;
                 events.event(Event::GridsWritten {
                     count: meta.grids.len(),
                     dir,
@@ -146,45 +170,254 @@ impl<'a> OutputSession<'a> {
     }
 }
 
-/// Remove artifacts left by a previous run. Without the sweep, re-running
-/// with settings that produce fewer grids leaves stale `grid_*.jpg` files
-/// that the new `metadata.json` no longer lists.
-fn sweep_stale(dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(dir).map_err(|e| dir_error(dir, "listing", e))? {
-        let entry = entry.map_err(|e| dir_error(dir, "listing", e))?;
-        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-        if is_file && entry.file_name().to_str().is_some_and(is_own_artifact) {
-            fs::remove_file(entry.path()).map_err(|e| dir_error(dir, "cleaning", e))?;
+fn lock(dir: &Path) -> Result<File> {
+    let file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))
+        .map_err(|e| dir_error(dir, "locking", e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::new(
+            ErrorCode::OutputDirRefused,
+            format!(
+                "another agent-video run is writing to {}; wait for it to end or choose another \
+                 output directory",
+                dir.display()
+            ),
+        )
+        .with_context(ErrorContext::default().with_output(dir))),
+        Err(TryLockError::Error(e)) => Err(dir_error(dir, "locking", e)),
+    }
+}
+
+/// The directory a run collects its files in, and the names it wrote there.
+/// Only these are published or removed; a file that somebody else puts in
+/// stays where it is, and the directory with it.
+struct Staging {
+    path: PathBuf,
+    /// In the order of writing, which ends with `metadata.json`.
+    written: RefCell<Vec<String>>,
+    /// Set while the directory may hold the only complete copy of a run.
+    keep: bool,
+}
+
+impl Staging {
+    fn create(path: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&path).map_err(|e| dir_error(&path, "creating", e))?;
+        Ok(Self {
+            path,
+            written: RefCell::default(),
+            keep: false,
+        })
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> Result<()> {
+        let path = self.path.join(name);
+        File::create_new(&path)
+            .and_then(|mut file| {
+                self.written.borrow_mut().push(name.to_string());
+                file.write_all(data)
+            })
+            .map_err(|e| write_error("writing", &path, e))
+    }
+}
+
+impl Drop for Staging {
+    /// Best effort: what stays is checked again by the next `open`.
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = remove(&self.path, self.written.get_mut());
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+/// Refuse a run that would remove or replace one of its own inputs.
+fn refuse_own_inputs(dir: &Path, inputs: &[&Path]) -> Result<()> {
+    let root = fs::canonicalize(dir).map_err(|e| dir_error(dir, "resolving", e))?;
+    for input in inputs {
+        // An input that does not resolve is a URL, or fails later as missing.
+        let Ok(path) = fs::canonicalize(input) else {
+            continue;
+        };
+        let Ok(path) = path.strip_prefix(&root) else {
+            continue;
+        };
+        let name = path.strip_prefix(STAGING_DIR).unwrap_or(path).to_str();
+        if name.is_some_and(is_own_artifact) {
+            let path = path.display().to_string();
+            return Err(refused(dir, &path, "is an input of this run"));
         }
     }
     Ok(())
 }
 
-/// Rename every staged file into the output directory, `metadata.json`
-/// strictly last, then remove the (now empty) staging directory.
-fn promote(dir: &Path, staging: &Path) -> Result<()> {
-    let mut names: Vec<String> = Vec::new();
-    for entry in fs::read_dir(staging).map_err(|e| dir_error(dir, "listing staging in", e))? {
-        let entry = entry.map_err(|e| dir_error(dir, "listing staging in", e))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+/// The names in `dir`, and whether each is a regular file. A name that is not
+/// UTF-8 comes back altered, but never as one of the tool's.
+fn list(dir: &Path) -> Result<Vec<(String, bool)>> {
+    fs::read_dir(dir)
+        .and_then(|entries| {
+            entries
+                .map(|entry| {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    Ok((name, entry.file_type().is_ok_and(|t| t.is_file())))
+                })
+                .collect()
+        })
+        .map_err(|e| dir_error(dir, "listing", e))
+}
+
+/// The files of the previous run in `dir`, `metadata.json` last. Refuses the
+/// directory when anything else there has one of the tool's names.
+///
+/// The record only ever confirms a name found in the directory, so a crafted
+/// `metadata.json` cannot point at anything outside the tool's own names.
+fn previous_files(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for (name, is_file) in list(dir)? {
+        // Where names ignore case, `Subtitles.txt` is the file a run replaces.
+        let is_ours = if cfg!(any(windows, target_os = "macos")) {
+            is_own_artifact(&name.to_ascii_lowercase())
+        } else {
+            is_own_artifact(&name)
+        };
+        if is_ours && !is_file {
+            return Err(refused(dir, &name, "is not a regular file"));
+        }
+        if is_ours {
+            names.push(name);
+        }
+    }
+    // Only now is it certain that the record is no link.
+    let record = recorded_files(dir);
+    if let Some(name) = names.iter().find(|name| !record.contains(*name)) {
+        return Err(unrecorded(dir, name));
+    }
+    names.sort_unstable_by_key(|n| n == METADATA_FILENAME);
+    Ok(names)
+}
+
+/// What the `metadata.json` in `dir` says its run wrote, itself included;
+/// empty when no file-mode run of this tool can have written it.
+fn recorded_files(dir: &Path) -> HashSet<String> {
+    let Some(meta) = fs::read(dir.join(METADATA_FILENAME))
+        .ok()
+        .and_then(|json| serde_json::from_slice::<wire::Metadata>(&json).ok())
+    else {
+        return HashSet::new();
+    };
+    let mut names = HashSet::from([METADATA_FILENAME.to_string()]);
+    for grid in meta.grids {
+        match grid.image {
+            GridImage::File(name) if is_own_image(&name) => names.insert(name),
+            _ => return HashSet::new(),
+        };
+    }
+    match meta.subtitles_file {
+        Some(name) if name != SUBTITLES_FILENAME => return HashSet::new(),
+        name => names.extend(name),
+    }
+    names
+}
+
+/// The files an earlier run left in the staging directory of `dir`, if there
+/// is one. Refuses a link in its place, and anything in it that is not an
+/// artifact.
+fn leftover_files(dir: &Path) -> Result<Vec<String>> {
+    let staging = dir.join(STAGING_DIR);
+    match fs::symlink_metadata(&staging) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(refused(dir, STAGING_DIR, "is not a directory")),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(dir_error(&staging, "reading", e)),
+    }
+    let mut names = Vec::new();
+    for (name, is_file) in list(&staging)? {
+        if !is_file || !is_own_artifact(&name) {
+            let name = format!("{STAGING_DIR}/{name}");
+            return Err(refused(dir, &name, "is no file of agent-video"));
+        }
         names.push(name);
     }
-    // Completion-marker ordering: metadata.json must be the last rename.
-    names.sort_unstable_by_key(|n| n == METADATA_FILENAME);
-    for name in &names {
-        let from = staging.join(name);
-        let to = dir.join(name);
-        fs::rename(&from, &to).map_err(|e| {
-            Error::new(
-                ErrorCode::OutputWriteFailed,
-                format!("finalizing {name}: {e}"),
-            )
-            .with_context(ErrorContext::default().with_output(&to))
-            .with_source(e)
+    Ok(names)
+}
+
+/// Whether `files`, found in `staging`, are all that a finished run wrote.
+fn is_complete(staging: &Path, files: &[String]) -> bool {
+    let record = recorded_files(staging);
+    !record.is_empty() && record.iter().all(|name| files.contains(name))
+}
+
+/// The note on an error that leaves a complete result in `staging`.
+fn preserved(staging: &Path) -> String {
+    format!(
+        "a complete result is in {} until the next run that can start here",
+        staging.display()
+    )
+}
+
+fn remove(dir: &Path, names: &[String]) -> Result<()> {
+    for name in names {
+        match fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(dir_error(dir, "cleaning", e)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `name` in `dir` is in the way of this run; `why` completes the sentence.
+fn refused(dir: &Path, name: &str, why: &str) -> Error {
+    Error::new(
+        ErrorCode::OutputDirRefused,
+        format!(
+            "{name} {why}, and agent-video does not replace such a file; choose another output \
+             directory or move the file"
+        ),
+    )
+    .with_context(ErrorContext::default().with_output(dir.join(name)))
+}
+
+fn unrecorded(dir: &Path, name: &str) -> Error {
+    refused(dir, name, "is not on record as made by an earlier run")
+}
+
+/// Steps 2 and 3 of [`OutputSession::commit`].
+fn replace_files(dir: &Path, staging: &Staging) -> Result<()> {
+    remove(dir, &previous_files(dir)?)?;
+    for name in staging.written.borrow().iter() {
+        let (from, to) = (staging.path.join(name), dir.join(name));
+        match fs::hard_link(&from, &to) {
+            // Not every filesystem has links.
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => copy_new(&from, &to),
+            linked => linked,
+        }
+        .map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => unrecorded(dir, name),
+            _ => write_error("finalizing", &to, e),
         })?;
     }
-    fs::remove_dir(staging).map_err(|e| dir_error(dir, "removing staging in", e))?;
     Ok(())
+}
+
+/// Copy `from` to `to`, which must not exist and does not after a failure.
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut target = File::create_new(to)?;
+    let copied = File::open(from).and_then(|mut from| std::io::copy(&mut from, &mut target));
+    drop(target);
+    copied.map(drop).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
+}
+
+fn write_error(what: &str, path: &Path, e: std::io::Error) -> Error {
+    let name = path.file_name().unwrap_or_default().display();
+    Error::new(ErrorCode::OutputWriteFailed, format!("{what} {name}: {e}"))
+        .with_context(ErrorContext::default().with_output(path))
+        .with_source(e)
 }
 
 fn dir_error(dir: &Path, what: &str, e: std::io::Error) -> Error {
@@ -196,35 +429,19 @@ fn dir_error(dir: &Path, what: &str, e: std::io::Error) -> Error {
     .with_source(e)
 }
 
-impl Drop for OutputSession<'_> {
-    /// Best-effort cleanup of the staging directory when the run aborts
-    /// before `commit` (which removes it itself; this remove then finds
-    /// nothing). The previous run's artifacts are untouched either way.
-    /// Once the commit passed its point of no return, staging is the only
-    /// complete copy of the new run and is preserved instead.
-    fn drop(&mut self) {
-        if self.preserve_staging {
-            return;
-        }
-        if let Sink::Files { staging, .. } = &self.sink {
-            let _ = fs::remove_dir_all(staging);
-        }
-    }
-}
-
 /// Whether `name` is a file this tool writes into the output directory:
 /// grids, static entries, metadata or subtitles.
 fn is_own_artifact(name: &str) -> bool {
+    matches!(name, METADATA_FILENAME | SUBTITLES_FILENAME) || is_own_image(name)
+}
+
+fn is_own_image(name: &str) -> bool {
     let numbered_jpg = |prefix: &str| {
         name.strip_prefix(prefix)
             .and_then(|rest| rest.strip_suffix(".jpg"))
             .is_some_and(|digits| digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit()))
     };
-    matches!(
-        name,
-        METADATA_FILENAME | "subtitles.txt" | "grid_extract.jpg"
-    ) || numbered_jpg("grid_")
-        || numbered_jpg("static_")
+    name == "grid_extract.jpg" || numbered_jpg("grid_") || numbered_jpg("static_")
 }
 
 /// One run's time facts, assembled by the caller and consumed whole at the
@@ -282,23 +499,15 @@ pub fn write_outputs(
     // The SRT payload materializes only for the commit: verbatim sources
     // borrow, embedded cues serialize here and drop with `srt`.
     let srt = subs.map(Subtitles::srt_text);
-    session.commit(&meta, srt.as_deref(), events)
-}
-
-/// Write a staged file, mapping failures into the output error decade.
-fn write_file(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
-    let path = dir.join(name);
-    fs::write(&path, data).map_err(|e| {
-        Error::new(ErrorCode::OutputWriteFailed, format!("writing {name}: {e}"))
-            .with_context(ErrorContext::default().with_output(&path))
-            .with_source(e)
-    })
+    session.commit(meta, srt.as_deref(), events)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::Discard;
+    #[cfg(unix)]
+    use std::collections::BTreeMap;
 
     /// A fresh temp output dir per test, cleaned up by the caller.
     fn test_dir(tag: &str) -> PathBuf {
@@ -307,7 +516,8 @@ mod tests {
         dir
     }
 
-    fn committed_meta() -> wire::Metadata {
+    /// The document of a run that wrote `images`.
+    fn committed_meta(images: &[&str]) -> wire::Metadata {
         wire::Metadata::process(
             "test.mp4".into(),
             1.0,
@@ -316,8 +526,23 @@ mod tests {
                 quality: crate::types::Quality::High,
                 detail: crate::types::Detail::Standard,
             },
-            Vec::new(),
+            images
+                .iter()
+                .map(|name| wire::Grid {
+                    image: GridImage::File(name.to_string()),
+                    time_range: TimeRange::new(0.0, 1.0).expect("valid range"),
+                    total_frames: 1,
+                    key_frames: Vec::new(),
+                    layout: crate::types::LayoutKind::Uniform,
+                    subtitles: None,
+                })
+                .collect(),
         )
+    }
+
+    fn write_record(dir: &Path, images: &[&str]) {
+        let json = serde_json::to_vec(&committed_meta(images)).expect("serialize");
+        fs::write(dir.join(METADATA_FILENAME), json).expect("write record");
     }
 
     #[test]
@@ -352,9 +577,10 @@ mod tests {
         let stale = dir.join("grid_007.jpg");
         let foreign = dir.join("keep.me");
         fs::write(&stale, b"old").expect("write stale grid");
+        write_record(&dir, &["grid_007.jpg"]);
         fs::write(&foreign, b"user data").expect("write foreign file");
 
-        let session = OutputSession::open(OutputSink::Files(&dir)).expect("open session");
+        let session = OutputSession::open(OutputSink::Files(&dir), &[]).expect("open session");
         let image = session.emit_image("grid_001.jpg", b"new").expect("write");
         assert!(
             matches!(image, GridImage::File(name) if name == "grid_001.jpg"),
@@ -370,7 +596,7 @@ mod tests {
         );
 
         session
-            .commit(&committed_meta(), Some("cues"), &Discard)
+            .commit(committed_meta(&["grid_001.jpg"]), Some("cues"), &Discard)
             .expect("commit");
 
         assert!(!stale.exists(), "stale grid swept at commit");
@@ -389,10 +615,10 @@ mod tests {
         let old_grid = dir.join("grid_007.jpg");
         let old_meta = dir.join("metadata.json");
         fs::write(&old_grid, b"old").expect("write old grid");
-        fs::write(&old_meta, b"{}").expect("write old metadata");
+        write_record(&dir, &["grid_007.jpg"]);
 
         {
-            let session = OutputSession::open(OutputSink::Files(&dir)).expect("open session");
+            let session = OutputSession::open(OutputSink::Files(&dir), &[]).expect("open session");
             session.emit_image("grid_001.jpg", b"new").expect("write");
             // Dropped without commit: the run aborted mid-flight.
         }
@@ -417,13 +643,13 @@ mod tests {
 
         let dir = test_dir("promote-fail");
         fs::create_dir_all(&dir).expect("create test dir");
-        let session = OutputSession::open(OutputSink::Files(&dir)).expect("open session");
+        let session = OutputSession::open(OutputSink::Files(&dir), &[]).expect("open session");
         session.emit_image("grid_001.jpg", b"new").expect("write");
 
         // Staging keeps its own permissions, so writes into it still work;
         // only renames into the read-only parent fail.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("make dir read-only");
-        let result = session.commit(&committed_meta(), None, &Discard);
+        let result = session.commit(committed_meta(&["grid_001.jpg"]), None, &Discard);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("restore permissions");
 
         let Err(err) = result else {
@@ -440,27 +666,121 @@ mod tests {
             "unpromoted grids stay in staging"
         );
         assert!(
-            format!("{err:#}").contains("preserved"),
+            format!("{err:#}").contains(STAGING_DIR),
             "error points at the preserved staging: {err:#}"
         );
         fs::remove_dir_all(&dir).expect("cleanup test dir");
     }
 
+    /// Every state that an interrupted run and a user can leave behind.
+    #[cfg(unix)]
     #[test]
-    fn open_discards_staging_left_by_a_crashed_run() {
-        let dir = test_dir("crash");
-        let leftover = dir.join(STAGING_DIR).join("grid_001.jpg");
-        fs::create_dir_all(leftover.parent().expect("staging path has parent"))
-            .expect("create leftover staging");
-        fs::write(&leftover, b"half-written").expect("write leftover");
+    fn a_run_replaces_its_own_files_or_refuses_and_changes_nothing() {
+        for earlier in [false, true] {
+            for users in [false, true] {
+                for staged in ["nothing", "full", "part", "foreign", "link"] {
+                    for stopped in ["before sweep", "in sweep", "in publish", "after"] {
+                        run_in_state(earlier, users, staged, stopped);
+                    }
+                }
+            }
+        }
+    }
 
-        let session = OutputSession::open(OutputSink::Files(&dir)).expect("open session");
+    /// `earlier`: a run had completed before the one that was `stopped`.
+    /// `users`: a file of the user has the name and the bytes of a staged one.
+    #[cfg(unix)]
+    fn run_in_state(earlier: bool, users: bool, staged: &str, stopped: &str) {
+        let state = format!("earlier {earlier}, user's {users}, {staged} staged, {stopped}");
+        let write_run = |dir: &Path, bytes: &str| {
+            fs::create_dir_all(dir).expect("create dir");
+            fs::write(dir.join("grid_001.jpg"), bytes).expect("write grid");
+            fs::write(dir.join("grid_002.jpg"), bytes).expect("write grid");
+            write_record(dir, &["grid_001.jpg", "grid_002.jpg"]);
+        };
+        let (dir, other) = (test_dir("state"), test_dir("state-other"));
+        let staging = dir.join(STAGING_DIR);
+        let files = || -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            [&dir, &staging, &other]
+                .into_iter()
+                .flat_map(|dir| fs::read_dir(dir).into_iter().flatten())
+                .map(|entry| entry.expect("entry").path())
+                .filter(|path| !path.ends_with(LOCK_FILE))
+                .map(|path| (path.clone(), fs::read(path).ok()))
+                .collect()
+        };
 
-        assert!(
-            !leftover.exists(),
-            "a crashed run's staging is discarded at open"
-        );
-        drop(session);
+        write_run(&other, "other");
+        fs::create_dir_all(&dir).expect("create dir");
+        if earlier {
+            write_run(&dir, "earlier");
+        }
+        match stopped {
+            "in sweep" if earlier => fs::remove_file(dir.join("grid_001.jpg")).expect("sweep"),
+            "in publish" => {
+                let _ = fs::remove_file(dir.join("grid_002.jpg"));
+                let _ = fs::remove_file(dir.join(METADATA_FILENAME));
+                fs::write(dir.join("grid_001.jpg"), "staged").expect("publish");
+            }
+            "after" => write_run(&dir, "staged"),
+            _ => {}
+        }
+        match staged {
+            "nothing" => {}
+            "link" => std::os::unix::fs::symlink(&other, &staging).expect("link"),
+            _ => write_run(&staging, "staged"),
+        }
+        match staged {
+            "part" => fs::remove_file(staging.join("grid_002.jpg")).expect("remove"),
+            "foreign" => fs::write(staging.join("notes.txt"), "mine").expect("write"),
+            _ => {}
+        }
+        fs::write(dir.join("notes.txt"), "mine").expect("write");
+        if users {
+            fs::write(dir.join(SUBTITLES_FILENAME), "staged").expect("write");
+        }
+
+        let before = files();
+        let result = OutputSession::open(OutputSink::Files(&dir), &[]).and_then(|session| {
+            session.emit_image("grid_001.jpg", b"new")?;
+            session.commit(committed_meta(&["grid_001.jpg"]), None, &Discard)
+        });
+        let after = files();
+        if users || stopped == "in publish" || matches!(staged, "foreign" | "link") {
+            let refused = result.expect_err(&state);
+            assert_eq!(refused.code, ErrorCode::OutputDirRefused, "{state}");
+            assert_eq!(after, before, "{state}");
+            let told = refused.reason.contains("a complete result is in");
+            assert_eq!(told, staged == "full", "{state}: {refused}");
+        } else {
+            result.expect(&state);
+            let mut expected = before;
+            expected.retain(|path, _| path.starts_with(&other));
+            for (name, bytes) in [("grid_001.jpg", "new"), ("notes.txt", "mine")] {
+                expected.insert(dir.join(name), Some(bytes.into()));
+            }
+            let record = dir.join(METADATA_FILENAME);
+            expected.insert(record.clone(), after.get(&record).cloned().flatten());
+            assert_eq!(after, expected, "{state}");
+            assert_eq!(recorded_files(&dir).len(), 2, "{state}");
+        }
+        for dir in [dir, other] {
+            fs::remove_dir_all(dir).expect("cleanup test dir");
+        }
+    }
+
+    #[test]
+    fn a_copy_never_replaces_a_file() {
+        let dir = test_dir("copy-new");
+        fs::create_dir_all(&dir).expect("create test dir");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::write(&from, b"new").expect("write source");
+        copy_new(&from, &to).expect("copy to a free name");
+        assert_eq!(fs::read(&to).expect("copied"), b"new");
+        fs::write(&to, b"user data").expect("write user file");
+        let error = copy_new(&from, &to).expect_err("the name is taken");
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).expect("still there"), b"user data");
         fs::remove_dir_all(&dir).expect("cleanup test dir");
     }
 
@@ -469,7 +789,7 @@ mod tests {
         let dir = test_dir("json");
         // The directory is never created: open, emit_image, and commit must
         // all stay off the filesystem in JSON mode.
-        let session = OutputSession::open(OutputSink::JsonStdout).expect("open session");
+        let session = OutputSession::open(OutputSink::JsonStdout, &[]).expect("open session");
         let image = session
             .emit_image("grid_001.jpg", b"jpeg")
             .expect("emit touches no files");

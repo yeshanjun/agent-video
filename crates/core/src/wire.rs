@@ -39,6 +39,11 @@ pub struct Metadata {
     pub settings: Settings,
     /// One entry per rendered grid, in time order.
     pub grids: Vec<Grid>,
+    /// The file beside this document with the whole video's subtitles, when
+    /// the run wrote one. Together with the grids' `file` names it is the
+    /// record by which a later run knows the files it may replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitles_file: Option<String>,
 }
 
 impl Metadata {
@@ -50,6 +55,7 @@ impl Metadata {
             range: None,
             settings,
             grids,
+            subtitles_file: None,
         }
     }
 
@@ -62,6 +68,7 @@ impl Metadata {
             range: Some(segment),
             settings,
             grids,
+            subtitles_file: None,
         }
     }
 

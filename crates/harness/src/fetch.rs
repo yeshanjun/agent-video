@@ -36,7 +36,7 @@ use super::schema::Quality;
 /// key still means exactly the bytes it always meant, and keys that
 /// existed only under non-canonical spellings orphan into natural misses
 /// the LRU ages out.
-const RECIPE_VERSION: u32 = 2;
+const RECIPE_VERSION: u32 = 3;
 
 /// Disk identity of an analysis rip, derived from its source and download recipe.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -209,6 +209,9 @@ pub struct SourceInfo {
     /// not vocabulary. Rides into every [`DownloadPlan`] so the download
     /// can record it by content ([`crate::cache::Cache::put_title`]).
     pub title: Option<String>,
+    /// Which video this is, when its page has several. Every answer from it
+    /// says so.
+    pub note: Option<String>,
     /// The low-resolution copy that views read.
     pub analysis: Rendition,
     /// The files a user can have, best first.
@@ -230,6 +233,8 @@ pub struct DownloadPlan {
     pub url: String,
     pub recipe: Recipe,
     pub title: Option<String>,
+    /// [`SourceInfo::note`].
+    pub note: Option<String>,
     /// `None` = the call allowed any size.
     pub limit: Option<SizeLimit>,
 }
@@ -287,7 +292,8 @@ impl CancelSignal {
 /// A completed download: the final media path plus an optional degradation
 /// note. The note reports best-effort side work that failed without
 /// invalidating the media — e.g. subtitles that could not be fetched or
-/// converted — so the caller can inform the model instead of failing.
+/// converted — and which video of its page this is, so the caller can inform
+/// the model instead of failing.
 #[derive(Debug, Clone)]
 pub struct Downloaded {
     pub path: PathBuf,
@@ -418,7 +424,10 @@ pub fn download(
         // yt-dlp takes no cancel signal: its watchdog kills a stalled child
         // within `ytdlp::NO_PROGRESS_LIMIT`, which a compile-time assertion
         // in `mcp::download` keeps inside the tracker's abandon limit.
-        Recipe::Ytdlp(recipe) => ytdlp::download(url, recipe, io, limit, cfg, relay, progress)?,
+        Recipe::Ytdlp(recipe) => {
+            let note = plan.note.clone();
+            ytdlp::download(url, recipe, note, io, limit, cfg, relay, progress)?
+        }
     };
     Ok(verify_coverage(attempt))
 }

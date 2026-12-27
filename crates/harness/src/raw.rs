@@ -183,7 +183,8 @@ pub struct RawInvocation {
     pub subtitle: Option<PathBuf>,
     /// Chunk length implied by the raw args — the grid-count denominator.
     pub chunk_seconds: f64,
-    /// The window implied by the raw args, not yet held against a duration.
+    /// The window implied by the raw args (`--from`/`--until`, or `--range`),
+    /// not yet held against a duration.
     pub from: Option<TimeValue>,
     pub until: Option<TimeValue>,
 }
@@ -264,16 +265,19 @@ pub fn parse_raw(raw: &str) -> Result<RawInvocation, ArgError> {
         }
         chunk_seconds = v;
     }
-    if subcommand == RawSubcommand::Extract {
-        let range = sole_flag(&flags.0, "--range")?.and_then(|o| o.value);
-        parse_range(&range.unwrap_or_default()).map_err(|e| {
-            ArgError(format!(
-                "extract needs --range, e.g. --range 01:23-01:35: {e}"
-            ))
-        })?;
-    }
-    let from = seconds(&flags.0, "--from")?.map(TimeValue::Number);
-    let until = seconds(&flags.0, "--until")?.map(TimeValue::Number);
+    let (from, until) = match subcommand {
+        RawSubcommand::Extract => {
+            let range = sole_flag(&flags.0, "--range")?.and_then(|o| o.value);
+            let range = parse_range(&range.unwrap_or_default()).map_err(|e| {
+                ArgError(format!(
+                    "extract needs --range, e.g. --range 01:23-01:35: {e}"
+                ))
+            })?;
+            (Some(range.start().into()), Some(range.end().into()))
+        }
+        RawSubcommand::Process => (seconds(&flags.0, "--from")?, seconds(&flags.0, "--until")?),
+    };
+    let (from, until) = (from.map(TimeValue::Number), until.map(TimeValue::Number));
     check_window(from.as_ref(), until.as_ref())?;
 
     Ok(RawInvocation {

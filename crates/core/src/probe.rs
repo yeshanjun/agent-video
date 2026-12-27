@@ -2,7 +2,8 @@
 //! Video metadata probing via the in-process demuxer.
 //!
 //! Keyframe timestamps come from a packet-level scan (`packet.is_key()`)
-//! that decodes no pixels. Duration comes from the container header.
+//! that decodes no pixels. Duration comes from the container header, and from
+//! the last packets when the container's clock starts late.
 
 use crate::error::{Error, ErrorCode, ErrorContext, Result};
 use crate::media;
@@ -136,12 +137,12 @@ impl KeyframeInfo {
     }
 }
 
-/// Probe video duration only (container header; no packet scanning).
-/// `stop` bounds the header reads on a stalled source; see
+/// Probe video duration only; see [`media::duration_seconds`].
+/// `stop` bounds the reads on a stalled source; see
 /// [`media::open_input`].
 pub fn probe_duration(input: &Source, stop: &media::Stop) -> Result<f32> {
-    let ictx = media::open_input(input, stop, &[])?;
-    media::duration_seconds(&ictx, input)
+    let mut ictx = media::open_input(input, stop, &[])?;
+    media::duration_seconds(&mut ictx, input)
 }
 
 /// Probe a video for I-frame timestamps and duration.
@@ -153,7 +154,8 @@ pub fn probe_keyframes(input: &Source, stop: &media::Stop) -> Result<KeyframeInf
     use ffmpeg_next as ffmpeg;
 
     let mut ictx = media::open_input(input, stop, &[])?;
-    let duration = media::duration_seconds(&ictx, input)?;
+    // A file without a duration fails here, not after the whole scan.
+    media::declared_seconds(&ictx, input)?;
     let video = media::best_video_stream(&ictx, input)?;
 
     let mut timestamps = Vec::new();
@@ -202,7 +204,8 @@ pub fn probe_keyframes(input: &Source, stop: &media::Stop) -> Result<KeyframeInf
 
     Ok(KeyframeInfo {
         timestamps,
-        duration,
+        // Last, because it moves the read position.
+        duration: media::duration_seconds(&mut ictx, input)?,
     })
 }
 

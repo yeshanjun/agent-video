@@ -107,7 +107,7 @@ pub struct ScoredFrame {
 /// Rank-normalized frame score: finite and in `0..=100` by construction.
 ///
 /// Only the scoring boundary (`crate::score`) mints values; everything
-/// downstream (selection, eviction, layout promotion) reads them via
+/// downstream (selection, eviction, choice of hero neighbours) reads them via
 /// [`Score::get`], so a `-999` or `NaN` score is unrepresentable past that
 /// boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -216,18 +216,6 @@ impl Rect {
         self.h
     }
 
-    /// The rectangle mirrored across the main diagonal — the portrait
-    /// transpose layout uses to turn hero rows into hero columns. Validity is
-    /// preserved: swapping the axes of a valid rect cannot invalidate it.
-    pub fn transposed(self) -> Self {
-        Self {
-            x: self.y,
-            y: self.x,
-            w: self.h,
-            h: self.w,
-        }
-    }
-
     /// Returns true if this rectangle shares any interior area with `other`.
     /// Used by layout tests to assert non-overlapping placement.
     #[cfg(test)]
@@ -241,7 +229,8 @@ impl Rect {
 }
 
 /// Grid layout template. The hero-count names (UNIFORM / HERO_LEFT /
-/// DUAL_HERO / TOP_STRIP) label composed grids for metadata; STATIC marks a
+/// DUAL_HERO / TOP_STRIP) label composed grids for metadata and say nothing
+/// about where the heroes are: cells run in time order. STATIC marks a
 /// static stretch collapsed into a single representative image.
 ///
 /// Serializes as the SCREAMING_SNAKE_CASE name; the wire strings are a
@@ -673,12 +662,6 @@ mod tests {
             "far corner overflows"
         );
         assert!(Rect::new(1, 2, 3, 4).is_some());
-    }
-
-    #[test]
-    fn transposes_rect_across_the_diagonal() {
-        let r = Rect::new(1, 2, 3, 4).expect("valid rect").transposed();
-        assert_eq!((r.x(), r.y(), r.w(), r.h()), (2, 1, 4, 3));
     }
 
     #[test]

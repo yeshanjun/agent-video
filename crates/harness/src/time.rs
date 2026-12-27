@@ -172,6 +172,11 @@ impl Window {
         self.end - self.start
     }
 
+    /// Whether the window goes to the end of the video.
+    pub fn reaches_end(&self) -> bool {
+        self.end == self.duration
+    }
+
     /// Whether the window covers the entire video.
     pub fn is_full(&self) -> bool {
         self.start == 0.0 && self.end == self.duration

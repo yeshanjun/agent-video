@@ -337,7 +337,7 @@ mod tests {
 
     /// A JSON-mode session for tests: opening it touches no files.
     fn json_session() -> OutputSession<'static> {
-        OutputSession::open(super::super::OutputSink::JsonStdout)
+        OutputSession::open(super::super::OutputSink::JsonStdout, &[])
             .expect("json session opens without touching disk")
     }
 

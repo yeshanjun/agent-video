@@ -27,14 +27,12 @@ pub(crate) mod wav;
 
 pub use prompt::{PROMPT_MAX_BYTES, effective_prompt};
 
-use std::path::Path;
-#[cfg(feature = "local-asr")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::config::Config;
 use crate::cache::Cache;
 use crate::fault::Fault;
-use crate::identity::ContentId;
+use crate::identity::{ContentId, fingerprint_file};
 use crate::time::Window;
 use agent_video_core::media::Stop;
 use agent_video_core::media::audio::AudioSamples;
@@ -212,6 +210,89 @@ impl TranscriptId {
     }
 }
 
+/// What a finished transcription found. A failed one leaves nothing to find.
+#[derive(Debug)]
+pub enum Transcript {
+    /// Cues: the SRT file that core takes as subtitles, and its text.
+    Speech { path: PathBuf, srt: String },
+    /// Nobody speaks. The file holds no cue, which core refuses as a
+    /// subtitle source, so its path stays in here.
+    NoSpeech,
+}
+
+impl Transcript {
+    /// The file to hand to core, if there is anything in it.
+    pub fn subtitle(self) -> Option<PathBuf> {
+        match self {
+            Transcript::Speech { path, .. } => Some(path),
+            Transcript::NoSpeech => None,
+        }
+    }
+}
+
+/// The cached transcription of this content under `id`, if one is finished.
+///
+/// Only an empty file means that nobody speaks. One with content but without a
+/// cue is damaged: it is worth nothing, so it counts as none. One that cannot
+/// be read is an error that names it, because its content can still be good.
+pub fn find_transcript(
+    cache: &Cache,
+    fingerprint: &ContentId,
+    id: &TranscriptId,
+) -> Result<Option<Transcript>, Fault> {
+    let path = cache.transcript_path(fingerprint, id);
+    let bytes = cache.find_transcript(fingerprint, id).map_err(|e| {
+        Fault::environment(format!(
+            "the cached transcript {} cannot be read: {e}. Make it readable, or delete it to \
+             transcribe the sound again",
+            path.display()
+        ))
+    })?;
+    Ok(bytes.and_then(|bytes| {
+        if bytes.is_empty() {
+            return Some(Transcript::NoSpeech);
+        }
+        let srt = String::from_utf8(bytes).ok()?;
+        let speech = !core_subtitle::parse_srt(&srt).is_empty();
+        speech.then_some(Transcript::Speech { path, srt })
+    }))
+}
+
+/// The transcription of `media` under `id`: the cached one, else the one that
+/// `run` writes to the path it gets. Also returns what `run` reports.
+///
+/// The only door to a transcription, which can be an upload. `content` is what
+/// the caller looked at; the file can have been replaced since, and then the
+/// sound of another file would be sent and cached under this content.
+pub fn find_or_transcribe(
+    cache: &Cache,
+    media: &Path,
+    content: &ContentId,
+    id: &TranscriptId,
+    run: impl FnOnce(&Path) -> Result<Transcribed, Fault>,
+) -> Result<(Transcript, Option<Transcribed>), Fault> {
+    if let Some(found) = find_transcript(cache, content, id)? {
+        return Ok((found, None));
+    }
+    let now = fingerprint_file(media)
+        .map_err(|e| Fault::bad_input(format!("cannot read {}: {e}", media.display())))?;
+    if now.id != *content {
+        return Err(Fault::bad_input(format!(
+            "{} was replaced by another file during this call, so nothing was transcribed. Call \
+             again for the file that is there now",
+            media.display()
+        )));
+    }
+    let done = run(&cache.transcript_path(content, id))?;
+    let found = find_transcript(cache, content, id)?.ok_or_else(|| {
+        Fault::transient(
+            "the transcript was evicted by a concurrent cache sweep just as it was being read \
+             back — repeat this call to regenerate it",
+        )
+    })?;
+    Ok((found, Some(done)))
+}
+
 /// Render the cached SRT as `MM:SS text` lines, keeping the cues that
 /// overlap `window`. Timestamps stay absolute to the source, so a slice
 /// lines up with the grids of the same range.
@@ -277,6 +358,14 @@ pub struct Cue {
     pub text: String,
 }
 
+impl Cue {
+    /// Whether the cue is still one after a trip through the SRT file. Rounding
+    /// can leave it without a length.
+    fn survives_srt(&self) -> bool {
+        !core_subtitle::parse_srt(&format_srt(std::slice::from_ref(self))).is_empty()
+    }
+}
+
 // ── entry point ──
 
 /// Facts about a finished transcription the caller can judge honesty by.
@@ -287,7 +376,9 @@ pub struct Transcribed {
 }
 
 /// Transcribe `file` into an SRT at `out_srt` (written atomically via
-/// `.part`-then-rename). `prompt` is the effective conditioning text
+/// `.part`-then-rename); without speech it is empty ([`find_transcript`]).
+/// Surfaces call it through [`find_or_transcribe`].
+/// `prompt` is the effective conditioning text
 /// ([`effective_prompt`]); the caller must key `out_srt` by
 /// [`transcript_id`] over the same text. `on_step` receives coarse phase
 /// messages suitable for MCP progress notifications.
@@ -614,6 +705,54 @@ mod tests {
                 "transcript id {id:?} must stay filename-safe"
             );
         }
+    }
+
+    #[test]
+    fn only_a_missing_or_damaged_transcript_of_the_same_file_is_transcribed() {
+        let dir = crate::tempdir::TempDir::new("find-or-transcribe");
+        let cache = Cache::new(&dir, cfg().cache.max_bytes);
+        let media = dir.join("v.mp4");
+        std::fs::write(&media, b"video").expect("media");
+        let content = fingerprint_file(&media).expect("fingerprint").id;
+        let id = TranscriptId::fixture("m");
+        let path = cache.transcript_path(&content, &id);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let ask = || {
+            let mut ran = false;
+            let found = find_or_transcribe(&cache, &media, &content, &id, |out| {
+                ran = true;
+                std::fs::write(out, SRT).expect("write");
+                Ok(Transcribed {
+                    decoded_end_seconds: 1.0,
+                })
+            });
+            (found.map(|(found, _)| found), ran)
+        };
+
+        // A directory in its place cannot be read on any system or as any user.
+        std::fs::create_dir(&path).expect("unreadable entry");
+        let (refused, ran) = ask();
+        let fault = refused.expect_err("cannot be read");
+        assert_eq!(fault.kind, crate::fault::FaultKind::Environment);
+        assert!(fault.message.contains(path.to_str().expect("utf-8")));
+        assert!(!ran);
+        std::fs::remove_dir(&path).expect("clear");
+
+        std::fs::write(&path, b"").expect("silence");
+        assert!(matches!(ask(), (Ok(Transcript::NoSpeech), false)));
+
+        for damaged in [&b"1\n00:00:01,000 --> 00:0"[..], b"\n", b"\xff\xfe\x00"] {
+            std::fs::write(&path, damaged).expect("damage it");
+            assert!(matches!(ask(), (Ok(Transcript::Speech { .. }), true)));
+        }
+        assert!(matches!(ask(), (Ok(Transcript::Speech { .. }), false)));
+
+        std::fs::remove_file(&path).expect("forget it");
+        std::fs::write(&media, b"other").expect("replace the media");
+        let (refused, ran) = ask();
+        let fault = refused.expect_err("another file");
+        assert!(fault.message.contains("replaced"), "{fault}");
+        assert!(!ran && !path.exists());
     }
 
     #[test]

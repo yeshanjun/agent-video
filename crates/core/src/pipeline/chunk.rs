@@ -79,17 +79,16 @@ pub fn process_chunk(
     Ok(GridResult { ci, jpeg, draft })
 }
 
-/// Evict the lowest-scored normal frames until hero enlargement no longer
-/// squeezes cells below the readable floor, and return the final layout.
-///
-/// The floor is ground truth, not cell arithmetic: the justified layout adapts
-/// row shapes to the frame mix, so the only reliable check is to compute the
-/// layout and measure its smallest cell. The bar is what the same frames would
-/// get with no heroes at all (capped at `min_cell_edge`): heroes must pay for
-/// their size by displacing the weakest frames, never by shrinking everyone
-/// below that baseline. A frame that is alone in its time slot goes last, so
-/// heroes do not open the holes that selection just closed. Hero indices are
-/// shifted to stay aligned with `picked`.
+/// Largest share of a grid's frames that enlarged heroes may displace, as a
+/// divisor. Beyond it heroes stay as large as normal cells, with their border.
+const MAX_DISPLACED: usize = 3;
+/// Share of the readable floor that a grid with heroes has to reach. Whole rows
+/// change cell sizes in coarse steps; without this slack a cell that is a few
+/// pixels short costs a whole row of frames.
+const FLOOR_SLACK: f32 = 0.95;
+
+/// Enlarge heroes at the expense of weak frames, never readability. Measure
+/// against the original uniform grid so eviction cannot raise the bar.
 fn evict_for_heroes(
     picked: &mut Vec<ScoredFrame>,
     heroes: &mut [usize],
@@ -97,8 +96,12 @@ fn evict_for_heroes(
     aspect: Aspect,
     spec: &crate::types::CanvasSpec,
 ) -> layout::Layout {
-    // Layout reads scores only to promote normal frames beside a hero; a dark
-    // backdrop earns that cell no more than it earns a hero's.
+    let uniform = layout::uniform(picked.len(), aspect, spec);
+    if heroes.is_empty() {
+        return uniform;
+    }
+    let floor = FLOOR_SLACK * uniform.min_cell_edge.min(spec.min_cell_edge() as f32);
+    let min_kept = picked.len() - picked.len() / MAX_DISPLACED;
     let mut scores: Vec<f32> = picked
         .iter()
         .map(|f| match score::has_dark_backdrop(&f.gray) {
@@ -106,20 +109,27 @@ fn evict_for_heroes(
             false => f.score.get(),
         })
         .collect();
-    if heroes.is_empty() {
-        return layout::compute(&scores, heroes, aspect, spec);
-    }
-    // Fixed bar from the pre-eviction frame set: evicting frames must not
-    // raise the bar, or the loop would chase its own tail.
-    let uniform = layout::compute(&scores, &[], aspect, spec);
-    let baseline = min_short_edge(&uniform).min(spec.min_cell_edge());
 
+    let mut fallback = None;
     loop {
-        let lay = layout::compute(&scores, heroes, aspect, spec);
-        if min_short_edge(&lay) >= baseline {
+        let (lay, equal) = layout::with_heroes(&scores, heroes, aspect, spec, floor);
+        if lay.min_cell_edge >= floor {
             return lay;
         }
-        let slot: Vec<usize> = picked.iter().map(|f| slots.of(f)).collect();
+        // Keep the first readable alternative. Cloning a frame shares its pixels.
+        if let Some(equal) = equal {
+            fallback.get_or_insert_with(|| (equal, picked.clone(), heroes.to_vec()));
+        }
+        if picked.len() <= min_kept
+            && let Some((equal, frames, indices)) = fallback
+        {
+            *picked = frames;
+            heroes.copy_from_slice(&indices);
+            return equal;
+        }
+
+        // The last frame of a time slot goes last, to avoid opening a hole.
+        let slot: Vec<_> = picked.iter().map(|f| slots.of(f)).collect();
         let alone = |i: usize| slot.iter().filter(|&&s| s == slot[i]).count() == 1;
         let Some(victim) = (0..picked.len())
             .filter(|i| !heroes.contains(i))
@@ -128,8 +138,7 @@ fn evict_for_heroes(
                 alone(a).cmp(&alone(b)).then(score(a).total_cmp(&score(b)))
             })
         else {
-            // Only heroes left: nothing to trade away.
-            return lay;
+            return lay; // Only heroes remain.
         };
         picked.remove(victim);
         scores.remove(victim);
@@ -139,17 +148,6 @@ fn evict_for_heroes(
             }
         }
     }
-}
-
-/// Shortest cell edge in a layout, `u32::MAX` for an empty one. A frame the
-/// layout could not place counts as 0 — below any readable floor — so the
-/// eviction loop trades frames away until everything left has a real cell.
-fn min_short_edge(lay: &layout::Layout) -> u32 {
-    lay.rects
-        .iter()
-        .map(|r| r.map_or(0, |r| r.w().min(r.h())))
-        .min()
-        .unwrap_or(u32::MAX)
 }
 
 /// Extract frames at `indices` from `frames` without cloning.
@@ -252,9 +250,9 @@ mod tests {
 
         assert!(picked.len() < 16, "hero displaced some frames");
         assert!(
-            min_short_edge(&lay) >= 512,
+            lay.min_cell_edge >= 512.0,
             "no cell below the readable floor: {}",
-            min_short_edge(&lay)
+            lay.min_cell_edge
         );
         let hero = heroes[0];
         assert!(hero < picked.len(), "hero index stays aligned");
@@ -283,35 +281,37 @@ mod tests {
     }
 
     #[test]
-    fn promotes_no_dark_frame_beside_a_hero() {
+    fn hero_shares_its_row_with_the_lit_neighbour() {
         let spec = crate::types::CanvasSpec::new(8000, 512).expect("valid test spec");
-        let mut picked: Vec<ScoredFrame> = (0..11).map(|i| scored(i as f32, i as f32)).collect();
-        picked[10].gray = Arc::new(GrayImage::new(1, 1));
-        let slots = score::Slots::new(&picked, 11);
         let aspect = Aspect::new(16.0 / 9.0).expect("valid aspect");
+        for (dark, lit) in [(3, 5), (5, 3)] {
+            let mut picked: Vec<ScoredFrame> = (0..12).map(|i| scored(i as f32, 50.0)).collect();
+            // The dark frame scores higher than the lit one.
+            picked[dark].score = crate::types::Score::new(90.0).expect("test score in 0..=100");
+            picked[dark].gray = Arc::new(GrayImage::new(1, 1));
+            let slots = score::Slots::new(&picked, 12);
 
-        let lay = evict_for_heroes(&mut picked, &mut [0], &slots, aspect, &spec);
+            let lay = evict_for_heroes(&mut picked, &mut [4], &slots, aspect, &spec);
 
-        assert_eq!(picked.len(), 11, "no frame evicted");
-        let width = |i: usize| lay.rects[i].expect("placed").w();
-        assert_eq!(width(9), width(0), "the best lit frame joins the hero row");
-        assert!(width(10) < width(0), "the dark one stays small");
+            assert_eq!(picked.len(), 12, "no frame evicted");
+            let width = |i: usize| lay.rects[i].expect("placed").w();
+            assert_eq!(width(lit), width(4), "frame {lit} joins the hero row");
+            assert!(width(dark) < width(4), "dark frame {dark} stays small");
+        }
     }
 
     #[test]
-    fn keeps_all_frames_when_hero_fits_free() {
-        // An under-full grid has slack: the hero enlarges into free space and
-        // nothing needs to go.
-        let spec = crate::types::CanvasSpec::new(1024, 512).expect("valid test spec");
-        let mut picked: Vec<ScoredFrame> =
-            (0..4).map(|i| scored(i as f32, 50.0 + i as f32)).collect();
-        let mut heroes = vec![3];
+    fn keeps_all_frames_when_enlarging_would_cost_too_many() {
+        // Four rows of two fit exactly. A shorter hero row costs three frames.
+        let spec = crate::types::CanvasSpec::new(2048, 512).expect("valid test spec");
+        let aspect = Aspect::new(16.0 / 9.0).expect("valid aspect");
+        let mut picked: Vec<_> = (0..8).map(|i| scored(i as f32, i as f32)).collect();
+        let mut heroes = [4];
+        let slots = score::Slots::new(&picked, 9);
+        let lay = evict_for_heroes(&mut picked, &mut heroes, &slots, aspect, &spec);
 
-        let slots = score::Slots::new(&picked, 4);
-        let lay = evict_for_heroes(&mut picked, &mut heroes, &slots, Aspect::SQUARE, &spec);
-
-        assert_eq!(picked.len(), 4, "no frame evicted");
-        assert_eq!(heroes, vec![3]);
-        assert!(min_short_edge(&lay) >= 512);
+        assert_eq!(picked.len(), 8);
+        assert_eq!(picked[heroes[0]].ts.get(), 4.0);
+        assert!(lay.min_cell_edge >= 512.0);
     }
 }

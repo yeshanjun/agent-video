@@ -100,6 +100,8 @@ pub struct LiveRecipe {
 #[derive(Debug, Clone)]
 pub struct LiveInfo {
     pub title: String,
+    /// As in [`super::SourceInfo`].
+    pub note: Option<String>,
     /// The low-resolution rendition that views read.
     pub analysis: Rendition<LiveRecipe>,
     /// The renditions a user can have, best first.

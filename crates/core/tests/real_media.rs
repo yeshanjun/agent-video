@@ -9,11 +9,12 @@
 mod support;
 
 use agent_video_core::config::Overrides;
+use agent_video_core::error::{Error, ErrorCode};
 use agent_video_core::event::{Discard, Event, EventSink};
 use agent_video_core::media::Stop;
 use agent_video_core::media::audio::{AudioChunk, AudioSamples, WHISPER_SAMPLE_RATE};
 use agent_video_core::media::clip::{Recording, record_clip};
-use agent_video_core::media::decode::{FrameSource, SampleSpec};
+use agent_video_core::media::decode::{FrameSource, RgbFrame, SampleSpec};
 use agent_video_core::pipeline::{self, OutputSink, SubtitleSource, Window};
 use agent_video_core::probe;
 use agent_video_core::source::Source;
@@ -21,7 +22,7 @@ use agent_video_core::types::{GridImage, TimeRange};
 use agent_video_core::wire;
 use std::num::NonZeroUsize;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Wire timestamps round to the nearest second, so every parsed value
 /// carries up to ±0.5s of quantization.
@@ -227,6 +228,122 @@ fn window_bounds_every_timestamp() {
     }
 }
 
+/// Every frame of `media` from `start` to `end`, with its pixels.
+fn frames_between(media: &Path, start: f32, end: f32, events: &dyn EventSink) -> Vec<RgbFrame> {
+    let spec = SampleSpec::Fps {
+        fps: 100.0,
+        start,
+        end: Some(end),
+    };
+    let mut stream =
+        FrameSource::open(&source_of(media), spec, 64, None, events).expect("the window opens");
+    let mut frames = Vec::new();
+    while let Some(frame) = stream.next_frame().expect("the window decodes") {
+        frames.push(frame);
+    }
+    frames
+}
+
+/// A TS seek lands on any packet, so its first decodable frame is often past
+/// the window. The full read of the same file is the judge.
+#[test]
+fn a_window_holds_what_a_full_read_shows_there() {
+    struct Quiet;
+    impl EventSink for Quiet {
+        fn event(&self, event: Event<'_>) {
+            panic!("a clean file is read without a warning: {event:?}");
+        }
+    }
+    let encodes: [&[&str]; 3] = [
+        &["-bf", "0"],
+        &["-bf", "3"],
+        &["-bf", "3", "-x264-params", "open-gop=1:b-adapt=0"],
+    ];
+    for name in ["clock.ts", "clock.mp4", "clock.mkv"] {
+        for offset in [0.0, 10.0] {
+            for x264 in encodes {
+                let fx =
+                    require_fixture!(support::fixtures::offset_clock(name, offset, false, x264));
+                let case = format!("{name}, offset {offset}, {x264:?}");
+                let all = frames_between(&fx.media, 0.0, 100.0, &Quiet);
+                assert_eq!(all.len(), 60, "{case}: the full read");
+                for (start, end) in [
+                    (0.25, 1.0),
+                    (1.75, 2.5),
+                    (1.95, 2.5),
+                    (2.0, 2.5),
+                    (2.5, 5.5),
+                    (3.0, 4.0),
+                    (5.75, 7.0),
+                ] {
+                    let window = frames_between(&fx.media, start, end, &Quiet);
+                    let expected: Vec<_> = all
+                        .iter()
+                        .filter(|f| (start - 0.001..end).contains(&f.ts.get()))
+                        .collect();
+                    assert_eq!(
+                        window.len(),
+                        expected.len(),
+                        "{case}: the times of {start}-{end}"
+                    );
+                    for (got, want) in window.iter().zip(expected) {
+                        assert_eq!(got.ts, want.ts, "{case}: {start}-{end}");
+                        assert!(
+                            got.rgb == want.rgb,
+                            "{case}: the picture at {} of {start}-{end}",
+                            want.ts.get()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn counts_the_duration_from_the_first_picture() {
+    let probed = |media: &Path| {
+        probe::probe_duration(&source_of(media), &Stop::new()).expect("the fixture has a duration")
+    };
+    for name in ["clock.mp4", "clock.ts", "clock.mkv", "clock.nut"] {
+        for offset in [0.0, 0.9, 10.0] {
+            for sound in [false, true] {
+                let fx =
+                    require_fixture!(support::fixtures::offset_clock(name, offset, sound, &[]));
+                let duration = probed(&fx.media);
+                assert!(
+                    (duration - fx.duration).abs() < 0.3,
+                    "{name}, offset {offset}, sound {sound}: {duration} of {}",
+                    fx.duration
+                );
+            }
+        }
+    }
+
+    let fx = require_fixture!(support::fixtures::reordered_end());
+    assert_eq!(probed(&fx.media), fx.duration);
+
+    // mkvmerge writes a length where FFmpeg writes the end time.
+    let fx = require_fixture!(support::fixtures::offset_clock(
+        "clock.mkv",
+        10.0,
+        false,
+        &[]
+    ));
+    let mut bytes = std::fs::read(&fx.media).expect("read the mkv");
+    let field = [&[0x44, 0x89, 0x88][..], &16_000_f64.to_be_bytes()].concat();
+    let at = bytes
+        .windows(field.len())
+        .position(|w| w == field)
+        .expect("a duration of 16000 ms");
+    bytes[at + 3..at + field.len()].copy_from_slice(&6_000_f64.to_be_bytes());
+    let dir = support::fresh_output_dir("mkvmerge-duration");
+    std::fs::create_dir_all(&*dir).expect("create the directory");
+    let media = dir.join("clock.mkv");
+    std::fs::write(&media, bytes).expect("write the mkv");
+    assert_eq!(probed(&media), 6.0);
+}
+
 #[test]
 fn long_chunks_keep_seven_second_keyframes_without_fixed_fps_fallback() {
     #[derive(Default)]
@@ -398,6 +515,295 @@ fn extracts_single_valid_jpeg_grid() {
         bytes.ends_with(&[0xff, 0xd9]),
         "grid image ends with the JPEG EOI marker"
     );
+}
+
+fn extract_into(dir: &Path, media: &Path, subs: SubtitleSource<'_>) -> Result<(), Error> {
+    pipeline::extract_range(
+        &source_of(media),
+        OutputSink::Files(dir),
+        &support::config(1024, Overrides::default()),
+        TimeRange::new(0.0, 3.0).expect("valid range"),
+        subs,
+        &Stop::new(),
+        &Discard,
+    )
+}
+
+/// `process` with several grids.
+fn process_into(
+    dir: &Path,
+    media: &Path,
+    subs: SubtitleSource<'_>,
+    events: &dyn EventSink,
+) -> Result<(), Error> {
+    let overrides = Overrides {
+        base_fps: Some(1.0),
+        chunk_seconds: Some(2.0),
+        ..Default::default()
+    };
+    pipeline::process(
+        &source_of(media),
+        OutputSink::Files(dir),
+        &support::config(512, overrides),
+        pipeline::ProcessOpts {
+            threads: 0,
+            max_in_flight: pipeline::DEFAULT_IN_FLIGHT,
+            subs,
+            window: None,
+            stop: Stop::new(),
+            events,
+        },
+    )
+}
+
+/// The visible files in an output directory, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("output dir")
+        .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The user's files under the tool's own names: each refuses the directory
+/// and keeps its bytes. The subtitles one is an input of the run as well.
+#[test]
+fn refuses_a_directory_with_files_it_did_not_make() {
+    let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
+    let srt = std::fs::read(fx.sidecar.as_ref().expect("sidecar")).expect("read sidecar");
+    for (name, bytes) in [
+        ("subtitles.txt", srt.as_slice()),
+        ("grid_007.jpg", b"holiday"),
+        ("metadata.json", br#"{"title":"mine"}"#),
+    ] {
+        let dir = support::fresh_output_dir("refuses-foreign");
+        std::fs::create_dir_all(&*dir).expect("create dir");
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).expect("write the user's file");
+        let subs = match name {
+            "subtitles.txt" => SubtitleSource::File(&file),
+            _ => SubtitleSource::Auto,
+        };
+        for result in [
+            extract_into(&dir, &fx.media, subs),
+            process_into(&dir, &fx.media, subs, &Discard),
+        ] {
+            let refused = result.expect_err("the user's file is in the way");
+            assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+            assert!(refused.reason.contains(name), "{refused}");
+        }
+        assert_eq!(std::fs::read(&file).expect("still there"), bytes);
+        assert_eq!(listing(&dir), [name]);
+    }
+}
+
+/// Staging or its record is a link to another output directory, whose record
+/// lists a name that belongs to the user here.
+#[cfg(unix)]
+#[test]
+fn a_linked_staging_directory_or_record_is_refused_and_removes_nothing() {
+    use std::os::unix::fs::symlink;
+
+    let fx = require_fixture!(support::fixtures::h264_talk(6.0));
+    let other = support::fresh_output_dir("linked-other");
+    process_into(&other, &fx.media, SubtitleSource::Auto, &Discard).expect("the other run");
+    // On record there, but no longer in place.
+    std::fs::remove_file(other.join("grid_001.jpg")).expect("a grid of that run");
+    let others = listing(&other);
+
+    for linked in [".agent-video.staging", ".agent-video.staging/metadata.json"] {
+        let dir = support::fresh_output_dir("linked");
+        let link = dir.join(linked);
+        std::fs::create_dir_all(link.parent().expect("a parent")).expect("create dir");
+        let target = if linked.ends_with(".json") {
+            other.join("metadata.json")
+        } else {
+            other.to_path_buf()
+        };
+        symlink(target, &link).expect("link");
+        std::fs::write(dir.join("grid_001.jpg"), b"holiday").expect("write the user's file");
+
+        let refused = extract_into(&dir, &fx.media, SubtitleSource::Auto)
+            .expect_err("staging is not this tool's");
+        assert_eq!(
+            std::fs::read(dir.join("grid_001.jpg")).expect("still there"),
+            b"holiday"
+        );
+        assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+        assert!(refused.reason.contains(linked), "{refused}");
+        assert!(link.is_symlink());
+        assert_eq!(listing(&other), others);
+    }
+}
+
+#[test]
+fn a_record_that_lists_subtitles_as_an_image_proves_nothing() {
+    let fx = require_fixture!(support::fixtures::h264_talk(6.0));
+    let dir = support::fresh_output_dir("crafted-record");
+    extract_into(&dir, &fx.media, SubtitleSource::Auto).expect("first run");
+    let record = dir.join("metadata.json");
+    let crafted = std::fs::read_to_string(&record)
+        .expect("record")
+        .replace("grid_extract.jpg", "subtitles.txt");
+    std::fs::write(&record, crafted).expect("craft the record");
+    std::fs::remove_file(dir.join("grid_extract.jpg")).expect("the grid it no longer lists");
+    std::fs::write(dir.join("subtitles.txt"), b"mine").expect("write the user's file");
+
+    let refused = extract_into(&dir, &fx.media, SubtitleSource::Auto)
+        .expect_err("no run of this tool wrote that record");
+    assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+    assert_eq!(
+        std::fs::read(dir.join("subtitles.txt")).expect("still there"),
+        b"mine"
+    );
+}
+
+/// A file that is not the run's gets into staging while it decodes.
+#[test]
+fn publishes_only_the_files_the_run_wrote() {
+    struct Stray(PathBuf);
+    impl EventSink for Stray {
+        fn event(&self, _: Event<'_>) {
+            if self.0.parent().is_some_and(Path::exists) {
+                std::fs::write(&self.0, b"stray").expect("write into staging");
+            }
+        }
+    }
+
+    let fx = require_fixture!(support::fixtures::h264_talk(6.0));
+    let dir = support::fresh_output_dir("stray");
+    std::fs::create_dir_all(&*dir).expect("create dir");
+    std::fs::write(dir.join("notes.txt"), b"mine").expect("write the user's file");
+    let stray = dir.join(".agent-video.staging/notes.txt");
+
+    process_into(&dir, &fx.media, SubtitleSource::Auto, &Stray(stray.clone()))
+        .expect("the stray file does not harm the run");
+    assert_eq!(
+        std::fs::read(dir.join("notes.txt")).expect("still there"),
+        b"mine"
+    );
+    assert_eq!(std::fs::read(&stray).expect("not removed"), b"stray");
+    assert!(listing(&dir).contains(&"grid_001.jpg".to_string()));
+}
+
+/// The user moves the subtitles that a run has read to the place where that
+/// run would publish its copy of them.
+#[test]
+fn a_file_moved_in_during_a_run_outlives_it_and_the_next_runs() {
+    struct Mover<'a>(&'a Path, &'a Path);
+    impl EventSink for Mover<'_> {
+        fn event(&self, event: Event<'_>) {
+            if matches!(event, Event::FixedFps { .. }) {
+                std::fs::rename(self.0, self.1).expect("move the subtitles");
+            }
+        }
+    }
+
+    let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
+    let srt = std::fs::read(fx.sidecar.as_ref().expect("sidecar")).expect("read sidecar");
+    let dir = support::fresh_output_dir("moved-in");
+    extract_into(&dir, &fx.media, SubtitleSource::Auto).expect("the earlier output");
+    let users_dir = support::fresh_output_dir("moved-from");
+    std::fs::create_dir_all(&*users_dir).expect("create dir");
+    let original = users_dir.join("orig.srt");
+    std::fs::write(&original, &srt).expect("write the user's subtitles");
+    let moved = dir.join("subtitles.txt");
+
+    let mover = Mover(&original, &moved);
+    let mut refusals = vec![process_into(
+        &dir,
+        &fx.media,
+        SubtitleSource::File(&original),
+        &mover,
+    )];
+    refusals.extend((0..2).map(|_| extract_into(&dir, &fx.media, SubtitleSource::Auto)));
+    let staging = dir.join(".agent-video.staging");
+    for result in refusals {
+        let refused = result.expect_err("the user's file is in the way");
+        assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+        assert!(refused.reason.contains("subtitles.txt"), "{refused}");
+        assert!(
+            refused.reason.contains(&staging.display().to_string()),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&moved).expect("still there"), srt);
+        assert_eq!(
+            listing(&dir),
+            ["grid_extract.jpg", "metadata.json", "subtitles.txt"]
+        );
+        assert!(!support::read_metadata(&staging).grids.is_empty());
+    }
+
+    std::fs::rename(&moved, &original).expect("the user moves the file away");
+    extract_into(&dir, &fx.media, SubtitleSource::Auto).expect("nothing is in the way");
+    assert_eq!(listing(&dir), ["grid_extract.jpg", "metadata.json"]);
+    assert!(!staging.exists());
+    assert_eq!(std::fs::read(&original).expect("still there"), srt);
+}
+
+#[test]
+fn a_rerun_replaces_exactly_what_the_last_run_made() {
+    let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
+    let sidecar = SubtitleSource::File(fx.sidecar.as_ref().expect("sidecar"));
+    let dir = support::fresh_output_dir("rerun");
+    std::fs::create_dir_all(&*dir).expect("create dir");
+    std::fs::write(dir.join("notes.txt"), b"mine").expect("write the user's file");
+
+    process_into(&dir, &fx.media, sidecar, &Discard).expect("first run");
+    let first = listing(&dir);
+    assert!(first.contains(&"grid_002.jpg".to_string()), "{first:?}");
+    assert!(first.contains(&"subtitles.txt".to_string()), "{first:?}");
+    process_into(&dir, &fx.media, sidecar, &Discard).expect("same run again");
+    assert_eq!(listing(&dir), first);
+
+    // The tool made this file, but the user asks to read it.
+    let own = dir.join("subtitles.txt");
+    let refused = extract_into(&dir, &fx.media, SubtitleSource::File(&own))
+        .expect_err("the run would remove its input");
+    assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+    assert_eq!(listing(&dir), first);
+
+    extract_into(&dir, &fx.media, SubtitleSource::Auto).expect("extract over process");
+    assert_eq!(
+        listing(&dir),
+        ["grid_extract.jpg", "metadata.json", "notes.txt"]
+    );
+}
+
+/// Starts a second run in the first one's directory, mid-run.
+#[test]
+fn a_second_run_in_a_busy_directory_fails_and_harms_nothing() {
+    struct Intruder<'a>(&'a Path, &'a Path, std::sync::OnceLock<Error>);
+    impl EventSink for Intruder<'_> {
+        fn event(&self, event: Event<'_>) {
+            if !matches!(event, Event::GridsWritten { .. }) {
+                self.2.get_or_init(|| {
+                    process_into(self.0, self.1, SubtitleSource::Auto, &Discard)
+                        .expect_err("the directory is taken")
+                });
+            }
+        }
+    }
+
+    let fx = require_fixture!(support::fixtures::h264_talk(6.0));
+    let dir = support::fresh_output_dir("busy");
+    let intruder = Intruder(&dir, &fx.media, Default::default());
+    process_into(&dir, &fx.media, SubtitleSource::Auto, &intruder)
+        .expect("the first run is undisturbed");
+
+    let error = intruder.2.get().expect("a second run was tried");
+    assert_eq!(error.code, ErrorCode::OutputDirRefused);
+    assert!(error.reason.contains(&dir.display().to_string()), "{error}");
+    for grid in support::read_metadata(&dir).grids {
+        let GridImage::File(name) = grid.image else {
+            panic!("file mode names a file");
+        };
+        assert!(dir.join(&name).exists(), "{name} was delivered");
+    }
+    process_into(&dir, &fx.media, SubtitleSource::Auto, &Discard)
+        .expect("the lock ends with the run");
 }
 
 #[test]
@@ -748,9 +1154,10 @@ fn displays_rotated_and_mirrored_corners_in_their_declared_positions() {
     for (rotation, hflip, vflip, dimensions, corners) in cases {
         let fx = require_fixture!(support::fixtures::display_oriented(rotation, hflip, vflip));
         let case = format!("rotation={rotation}, hflip={hflip}, vflip={vflip}");
-        let input = agent_video_core::media::open_input(&source_of(&fx.media), &Stop::new(), &[])
-            .expect("probe input");
-        let summary = agent_video_core::media::summarize_input(&input, &source_of(&fx.media))
+        let mut input =
+            agent_video_core::media::open_input(&source_of(&fx.media), &Stop::new(), &[])
+                .expect("probe input");
+        let summary = agent_video_core::media::summarize_input(&mut input, &source_of(&fx.media))
             .expect("probe orientation");
         assert_eq!(
             (summary.width, summary.height),
@@ -792,9 +1199,9 @@ fn displays_rotated_and_mirrored_corners_in_their_declared_positions() {
 #[test]
 fn rejects_unsupported_display_rotation_instead_of_returning_sideways_pixels() {
     let fx = require_fixture!(support::fixtures::display_oriented(45, false, false));
-    let input = agent_video_core::media::open_input(&source_of(&fx.media), &Stop::new(), &[])
+    let mut input = agent_video_core::media::open_input(&source_of(&fx.media), &Stop::new(), &[])
         .expect("probe input");
-    let error = agent_video_core::media::summarize_input(&input, &source_of(&fx.media))
+    let error = agent_video_core::media::summarize_input(&mut input, &source_of(&fx.media))
         .expect_err("probe rejects unsupported rotation");
     assert_eq!(error.code, agent_video_core::error::ErrorCode::DecodeFailed);
     let error = FrameSource::open(

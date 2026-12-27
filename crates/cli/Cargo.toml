@@ -34,3 +34,6 @@ same-file = "1"
 # which turns a closed downstream pipe (e.g. `| head`) into an EPIPE panic
 # under `panic = "abort"` instead of a clean signal termination.
 libc = { workspace = true }
+
+[dev-dependencies]
+base64 = "0.23"

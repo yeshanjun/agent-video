@@ -20,6 +20,7 @@ use sherpa_onnx::{
 use super::Cue;
 use crate::fault::Fault;
 use agent_video_core::media::audio::{AudioChunk, SamplePos, WHISPER_SAMPLE_RATE};
+use agent_video_core::types::format_ts;
 
 /// Samples handed to the VAD at a time. Silero v5 consumes exactly 512
 /// samples (32 ms at 16 kHz) per inference; feeding any other window
@@ -85,7 +86,7 @@ where
                 block.start,
                 block.samples.len(),
                 &mut cues,
-            );
+            )?;
         }
         vad.flush();
         drain(
@@ -94,7 +95,7 @@ where
             block.start,
             block.samples.len(),
             &mut cues,
-        );
+        )?;
         vad.reset();
     }
     tracing::info!(cues = cues.len(), "local recognition complete");
@@ -107,7 +108,7 @@ fn drain(
     base: SamplePos,
     sample_count: usize,
     cues: &mut Vec<Cue>,
-) {
+) -> Result<(), Fault> {
     while let Some(segment) = vad.front() {
         vad.pop();
         let Ok(start) = usize::try_from(segment.start()) else {
@@ -123,16 +124,27 @@ fn drain(
         let stream = recognizer.create_stream();
         stream.accept_waveform(WHISPER_SAMPLE_RATE as i32, &segment.samples()[..len]);
         recognizer.decode(&stream);
-        let Some(result) = stream.get_result() else {
-            continue;
-        };
+        let (from, until) = (
+            base.advance(start).seconds(),
+            base.advance(start + len).seconds(),
+        );
+        // A failure of the recognizer, not silence: a transcript without this
+        // span would be cached as if nobody spoke in it.
+        let result = stream.get_result().ok_or_else(|| {
+            Fault::internal(format!(
+                "the local recognizer gave no result for the speech at {}-{}",
+                format_ts(from as f32),
+                format_ts(until as f32)
+            ))
+        })?;
         cues.extend(split(
             &result.tokens,
             result.timestamps.as_deref(),
-            base.advance(start).seconds(),
-            base.advance(start + len).seconds(),
+            from,
+            until,
         ));
     }
+    Ok(())
 }
 
 /// Cut one span's tokens into cues at pauses and at [`MAX_CUE_SECONDS`].
@@ -186,14 +198,12 @@ fn split(tokens: &[String], timestamps: Option<&[f32]>, offset: f64, span_end: f
 /// reader has to skip, and a cue with no text has nothing to say.
 fn one_cue(text: String, start: f64, end: f64) -> Option<Cue> {
     let text = text.trim().to_string();
-    if text.is_empty() || end <= start {
-        return None;
-    }
-    Some(Cue {
+    let cue = Cue {
         start_cs: (start * 100.0).round() as i64,
-        end_cs: (end.max(start) * 100.0).round() as i64,
+        end_cs: (end * 100.0).round() as i64,
         text,
-    })
+    };
+    cue.survives_srt().then_some(cue)
 }
 
 /// SenseVoice emits SentencePiece pieces: `▁` marks a word boundary in

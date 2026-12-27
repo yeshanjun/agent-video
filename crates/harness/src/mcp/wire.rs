@@ -11,12 +11,13 @@ use rmcp::model::{CallToolResult, ContentBlock};
 
 use super::download::Pace;
 use crate::fault::Fault;
-use crate::plan::format_bytes;
+use crate::plan::{format_bytes, quiet_end};
 use crate::schema::{Look, Strategy, TimeValue, VideoArgs, VideoBody, Want, wire_names};
 use crate::sound::Sound;
+use crate::time::{Window, parse_timestamp};
 use agent_video_core::media::clip::CLIP_MIME;
-use agent_video_core::types::{GridImage, format_ts};
-use agent_video_core::wire::Coverage;
+use agent_video_core::types::{GridImage, LayoutKind, format_ts};
+use agent_video_core::wire::{Coverage, Grid};
 
 /// The document core's `--json` mode emits; one definition for both sides.
 pub(super) use agent_video_core::wire::Metadata as CoreMetadata;
@@ -166,8 +167,9 @@ pub(super) fn json_result(body: &VideoBody) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
-/// One text block for all grids: ranges, key frames, subtitles, notices.
-fn describe_grids(meta: &CoreMetadata, notices: &[String]) -> String {
+/// One text block for all grids: ranges, key frames, subtitles, notices. The
+/// grids that the response has no room for are in `rest`.
+fn describe_grids(meta: &CoreMetadata, notices: &[String], rest: Option<&Rest>) -> String {
     let mut lines: Vec<String> = notices.iter().map(|n| format!("note: {n}")).collect();
     // The coverage view is the wire contract's discrimination rule made
     // type-level: an extract's `duration` is the segment's span, not the
@@ -214,6 +216,11 @@ fn describe_grids(meta: &CoreMetadata, notices: &[String]) -> String {
             }
         }
     }
+    if let Some(rest) = rest.filter(|rest| !rest.lines.is_empty()) {
+        lines.push(String::new());
+        lines.push("[dropped grids] subtitles that a next page can miss:".to_string());
+        lines.extend(rest.lines.iter().map(|line| format!("    {line}")));
+    }
     lines.join("\n")
 }
 
@@ -244,28 +251,36 @@ impl Wire {
         }
     }
 
-    /// Render a document into a result that fits the ceiling.
-    pub(super) fn ready(&self, mut meta: CoreMetadata, notices: &[String]) -> CallToolResult {
-        let mut notices = notices.to_vec();
+    /// Render the document of a run over `window` into a result that fits the
+    /// ceiling.
+    pub(super) fn ready(
+        &self,
+        mut meta: CoreMetadata,
+        window: Window,
+        mut notices: Vec<String>,
+    ) -> CallToolResult {
         // The text block is charged first and never dropped: it carries
         // the ranges and subtitles that make any returned image legible,
         // and a transcript can make it large enough to matter.
-        let spent = describe_grids(&meta, &notices).len() + RESPONSE_OVERHEAD;
-        let kept = self.fits(&meta.grids, spent);
-        if kept < meta.grids.len() {
-            let resumes_at = format_ts(meta.grids[kept].time_range.start());
-            let dropped = meta.grids.len() - kept;
-            let total = meta.grids.len();
-            let ceiling = crate::plan::format_bytes(self.max_bytes as u64);
+        let spent = describe_grids(&meta, &notices, None).len() + RESPONSE_OVERHEAD;
+        let total = meta.grids.len();
+        let dropped = meta.grids.split_off(self.fits(&meta.grids, spent));
+        let rest = (!dropped.is_empty()).then(|| Rest::of(&dropped, window.start()));
+        if let Some(rest) = &rest {
             notices.push(format!(
-                "response budget: {dropped} of {total} grids did not fit the {ceiling} \
-                 ceiling and were dropped. Call again with from: {resumes_at} for the rest, \
-                 or use the CLI (`agent-video watch -o dir/`), which writes grids as files \
-                 and has no such ceiling."
+                "response budget: {} of {total} grids did not fit the {} ceiling and were \
+                 dropped.{} Or use the CLI (`agent-video watch -o dir/`), which writes grids as \
+                 files and has no such ceiling.",
+                dropped.len(),
+                format_bytes(self.max_bytes as u64),
+                rest.calls()
             ));
-            meta.grids.truncate(kept);
         }
-        ready_result(meta, &notices)
+        // With a next page, the end is on that one or a later one.
+        if rest.as_ref().is_none_or(|rest| rest.from.is_none()) {
+            notices.extend(quiet_end(window, &meta));
+        }
+        ready_result(meta, &notices, rest.as_ref())
     }
 
     /// Bytes a clip may hold before base64. The text's own prose fits in
@@ -304,7 +319,7 @@ impl Wire {
     /// already spends. At least one always does: a lone grid past the
     /// budget is still better answered than withheld, and truncating to
     /// nothing would leave the caller no way forward.
-    fn fits(&self, grids: &[agent_video_core::wire::Grid], already_spent: usize) -> usize {
+    fn fits(&self, grids: &[Grid], already_spent: usize) -> usize {
         let mut spent = already_spent;
         for (i, grid) in grids.iter().enumerate() {
             let cost = match &grid.image {
@@ -320,10 +335,123 @@ impl Wire {
     }
 }
 
+/// What becomes of the grids that a response has no room for. Each picture is
+/// on the next page or in reach of [`Rest::near`], each subtitle is on the
+/// next page or in `lines`, and each still is in `stills`.
+///
+/// Core names every time by its nearest second, so what is shown at `t` can lie
+/// half a second on either side. The second before `t` is a safe place to
+/// resume; the second after the start of a still and the one before its end lie
+/// inside it.
+struct Rest {
+    /// Where the next page starts, always after the start of this one; `None`
+    /// when a next page has no more to show.
+    from: Option<f64>,
+    /// A window for the pictures that start too close to the start of this page
+    /// for the next one to show them.
+    near: Option<(f64, f64)>,
+    /// The spans of the dropped STATIC grids. A later page can lack them: a run
+    /// drops black frames beside other pictures, and what is left of a still can
+    /// be too short for a grid of its own.
+    stills: Vec<(f64, f64)>,
+    /// The subtitles of the dropped grids that the next page can miss.
+    lines: Vec<String>,
+}
+
+/// Longest window that shows a still. A run accepts 5 s between two frames of
+/// one, so a shorter window can lie between two frames of a sparse video.
+const STILL_SECONDS: f64 = 5.0;
+
+impl Rest {
+    fn of(dropped: &[Grid], start: f64) -> Self {
+        let span = |grid: &Grid| {
+            let range = grid.time_range;
+            (f64::from(range.start()), f64::from(range.end()))
+        };
+        let (stills, moving): (Vec<&Grid>, Vec<&Grid>) = dropped
+            .iter()
+            .partition(|grid| grid.layout == LayoutKind::Static);
+        let moving: Vec<_> = moving.into_iter().map(span).collect();
+        let first = start.floor();
+        let next = first + 1.0;
+        let from = moving
+            .iter()
+            .filter(|(_, last)| *last > next)
+            .map(|(first, _)| (first - 1.0).max(next))
+            .reduce(f64::min);
+        let near = moving
+            .iter()
+            .any(|(first, _)| first - 1.0 < next)
+            .then_some((first, first + 2.0));
+        let on_next_page = |line: &str| {
+            let clock = line.split_once(' ').map_or(line, |(clock, _)| clock);
+            let shown = parse_timestamp(&TimeValue::Text(clock.to_string()), "clock").ok();
+            from.zip(shown).is_some_and(|(from, t)| t - 1.0 >= from)
+        };
+        let lines = dropped
+            .iter()
+            .filter_map(|grid| grid.subtitles.as_deref())
+            .flat_map(|text| text.split('\n'))
+            .filter(|line| !on_next_page(line))
+            .map(String::from)
+            .collect();
+        Rest {
+            from,
+            near,
+            stills: stills.into_iter().map(span).collect(),
+            lines,
+        }
+    }
+
+    /// The calls that show the dropped grids.
+    fn calls(&self) -> String {
+        let clock = |at: f64| format_ts(at as f32);
+        let mut text = String::new();
+        if let Some(from) = self.from {
+            text += &format!(
+                " Call again with from: {} for the rest; it can repeat a frame or a subtitle of \
+                 this answer.",
+                clock(from)
+            );
+        }
+        if let Some((from, until)) = self.near {
+            text += &format!(
+                " A dropped picture from the start of this window can be on no later page: to see it, \
+                 call with only from: {}, until: {}.",
+                clock(from),
+                clock(until)
+            );
+        }
+        for &(start, end) in &self.stills {
+            text += &format!(
+                " The sampled frames looked alike from {} to {}",
+                clock(start),
+                clock(end)
+            );
+            let from = start + 1.0;
+            let until = (end - 1.0).min(from + STILL_SECONDS);
+            if from < until {
+                text += &format!(
+                    "; to see one, call with only from: {}, until: {}",
+                    clock(from),
+                    clock(until)
+                );
+            }
+            text += ".";
+        }
+        text
+    }
+}
+
+/// Plans and transcripts carry notices in prose instead of separate lines.
+pub(super) fn guidance_notes(notices: &[String]) -> String {
+    notices.iter().map(|n| format!("Note: {n}. ")).collect()
+}
+
 /// Render a parsed core document: one text block, then the grid images.
 /// Takes the document by value so base64 payloads move instead of clone.
-fn ready_result(meta: CoreMetadata, notices: &[String]) -> CallToolResult {
-    let mut content = vec![ContentBlock::text(describe_grids(&meta, notices))];
+fn ready_result(meta: CoreMetadata, notices: &[String], rest: Option<&Rest>) -> CallToolResult {
+    let mut content = vec![ContentBlock::text(describe_grids(&meta, notices, rest))];
     for grid in meta.grids {
         if let GridImage::Base64(b64) = grid.image {
             content.push(ContentBlock::image(b64, "image/jpeg"));
@@ -394,8 +522,7 @@ fn format_span(span: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_video_core::types::LayoutKind;
-    use agent_video_core::wire::Grid;
+    use agent_video_core::types::{GridMeta, LayoutKind, TimeRange};
 
     fn grid(range: &str, bytes: usize) -> Grid {
         Grid {
@@ -418,6 +545,17 @@ mod tests {
         let mut meta: CoreMetadata = serde_json::from_value(json).expect("document");
         meta.grids = grids;
         meta
+    }
+
+    /// The window of a video as long as the one of [`doc`].
+    fn whole() -> Window {
+        window(0.0, 600.0)
+    }
+
+    fn window(from: f64, until: f64) -> Window {
+        let (from, until) = (TimeValue::Number(from), TimeValue::Number(until));
+        let resolved = crate::time::resolve_window(Some(&from), Some(&until), 600.0);
+        resolved.expect("a window of the video").0
     }
 
     fn images(result: &CallToolResult) -> usize {
@@ -459,7 +597,8 @@ mod tests {
                 grid("00:00-01:00", 64 * 1024),
                 grid("01:00-02:00", 64 * 1024),
             ]),
-            &[],
+            whole(),
+            Vec::new(),
         );
         assert_eq!(images(&r), 2);
         assert!(!text(&r).contains("response budget"), "{}", text(&r));
@@ -476,7 +615,8 @@ mod tests {
                 grid("01:00-02:00", 64 * 1024),
                 grid("02:00-03:00", 64 * 1024),
             ]),
-            &[],
+            whole(),
+            Vec::new(),
         );
         assert_eq!(images(&r), 2, "the tail goes, the window's start stays");
     }
@@ -492,7 +632,8 @@ mod tests {
                 grid("01:00-02:00", 64 * 1024),
                 grid("02:00-03:00", 64 * 1024),
             ]),
-            &[],
+            whole(),
+            Vec::new(),
         );
         assert!(
             wire_bytes(&r) <= ceiling_for(2),
@@ -512,7 +653,7 @@ mod tests {
             grid("01:00-02:00", 64 * 1024),
         ];
         grids[0].subtitles = Some("x".repeat(64 * 1024));
-        let r = wire.ready(doc(grids), &[]);
+        let r = wire.ready(doc(grids), whole(), Vec::new());
         assert_eq!(
             images(&r),
             1,
@@ -521,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn names_the_call_that_resumes_from_the_first_dropped_grid() {
+    fn names_a_call_that_resumes_before_the_first_dropped_grid() {
         let wire = Wire {
             max_bytes: ceiling_for(1),
         };
@@ -530,16 +671,306 @@ mod tests {
                 grid("00:00-01:00", 64 * 1024),
                 grid("01:00-02:00", 64 * 1024),
             ]),
-            &[],
+            whole(),
+            Vec::new(),
         );
         let text = text(&r);
-        assert!(text.contains("from: 01:00"), "{text}");
+        assert!(text.contains("from: 00:59"), "{text}");
+    }
+
+    /// Pseudo-random numbers, the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, limit: f64) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64 * limit
+        }
+
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len() as f64) as usize]
+        }
+    }
+
+    /// A made-up video, and what a `process` run shows of it.
+    struct Film {
+        until: f64,
+        chunk_seconds: f64,
+        /// Frames that a grid holds.
+        capacity: usize,
+        /// Times of the visible frames that differ from the one before.
+        frames: Vec<f64>,
+        /// Stretches of black, each long enough for a STATIC grid.
+        stills: Vec<(f64, f64)>,
+        cues: usize,
+        subtitles: agent_video_core::subtitle::Subtitles,
+    }
+
+    /// A picture and when it is in the video: a frame at one time, a still for
+    /// longer.
+    #[derive(Clone, Copy, Debug)]
+    struct Picture {
+        start: f64,
+        end: f64,
+        black: bool,
+    }
+
+    /// The grids of one run, and the pictures in each.
+    type Run = Vec<(Grid, Vec<Picture>)>;
+
+    impl Film {
+        fn roll(dice: &mut Dice, dir: &std::path::Path) -> Film {
+            use agent_video_core::subtitle::{SrtCue, SubtitleSource, Subtitles, serialize_srt};
+            let until = dice.pick(&[1.0, 2.5, 20.0, 90.0, 400.0]) + dice.below(1.0);
+            let chunk_seconds = dice.pick(&[0.3, 1.0, 5.0, 60.0]) * dice.pick(&[1.0, 1.7]);
+            let count = 1.0 + dice.below(until.min(60.0));
+            let mut frames: Vec<f64> = (0..count as usize).map(|_| dice.below(until)).collect();
+            let mut stills = Vec::new();
+            let mut at = dice.pick(&[0.0, 1.0]) * dice.below(until);
+            while at + chunk_seconds < until {
+                let end = (at + chunk_seconds + dice.below(until / 2.0)).min(until);
+                stills.push((at, end));
+                at = end + 0.01 + dice.pick(&[0.1, 10.0]) * dice.below(1.0);
+            }
+            frames.retain(|&at| !stills.iter().any(|&(from, to)| from <= at && at <= to));
+            // The black ends because something else is there.
+            let after = stills.iter().map(|(_, end)| end + 0.001);
+            frames.extend(after.filter(|&at| at < until));
+            frames.sort_by(f64::total_cmp);
+            let cues: Vec<(u64, u64, String)> = (0..1 + dice.below(40.0) as usize)
+                .map(|i| {
+                    let start = dice.below(until);
+                    let length = dice.pick(&[0.05, 0.4, 3.0, until]);
+                    let ms = |at: f64| (at * 1000.0) as u64;
+                    (ms(start), ms(start + length) + 1, format!("cue {i};"))
+                })
+                .collect();
+            let srt = dir.join("cues.srt");
+            let text = serialize_srt(cues.iter().map(|(start_ms, end_ms, text)| SrtCue {
+                start_ms: *start_ms,
+                end_ms: *end_ms,
+                text,
+            }));
+            std::fs::write(&srt, text).expect("write cues");
+            let subtitles = Subtitles::resolve(
+                &agent_video_core::source::Source::Local("v.mp4".into()),
+                SubtitleSource::File(&srt),
+                &agent_video_core::media::Stop::new(),
+                &agent_video_core::event::Discard,
+            );
+            Film {
+                until,
+                chunk_seconds,
+                capacity: dice.pick(&[1, 4, 12]),
+                frames,
+                stills,
+                cues: cues.len(),
+                subtitles: subtitles.expect("cues parse").expect("a source"),
+            }
+        }
+
+        /// The pictures of a run without its STATIC grids. Black frames are
+        /// dropped, except the first when there is nothing else.
+        fn pictures(&self, from: f64, until: f64) -> Vec<Picture> {
+            let black = self.stills.iter().any(|s| s.0 <= from && from <= s.1);
+            let frame = |at, black| Picture {
+                start: at,
+                end: at,
+                black,
+            };
+            // The first frame of a run differs from none before it.
+            let first = (!black).then_some(from);
+            let later = self.frames.iter().copied();
+            let later = later.filter(|&at| at > from && at < until);
+            let visible: Vec<_> = first.into_iter().chain(later).collect();
+            if visible.is_empty() {
+                return vec![frame(from, true)];
+            }
+            visible.into_iter().map(|at| frame(at, false)).collect()
+        }
+
+        /// What core gives for `--from from`, also through its JSON.
+        fn run(&self, from: f64) -> Run {
+            let mut shown: Vec<(LayoutKind, TimeRange, Vec<Picture>)> = Vec::new();
+            let mut entry = |layout, pictures: Vec<Picture>| {
+                let (start, end) = (pictures[0].start, pictures[pictures.len() - 1].end);
+                let range = TimeRange::new(start as f32, end as f32).expect("in order");
+                shown.push((layout, range, pictures));
+            };
+            let mut carry: Vec<Picture> = Vec::new();
+            let chunk = |at: f64| (at / self.chunk_seconds).floor();
+            for picture in self.pictures(from, self.until) {
+                if carry.len() >= self.capacity
+                    && chunk(picture.start) > chunk(carry[carry.len() - 1].start)
+                {
+                    entry(LayoutKind::Uniform, std::mem::take(&mut carry));
+                }
+                carry.push(picture);
+            }
+            entry(LayoutKind::Uniform, carry);
+            for &(start, end) in &self.stills {
+                let start = start.max(from);
+                if end - start >= self.chunk_seconds {
+                    let black = true;
+                    entry(LayoutKind::Static, vec![Picture { start, end, black }]);
+                }
+            }
+            shown.sort_by(|a, b| a.1.start().total_cmp(&b.1.start()));
+
+            let processed = TimeRange::new(from as f32, self.until as f32).expect("in order");
+            let spans: Vec<TimeRange> = shown.iter().map(|(_, range, _)| *range).collect();
+            let subtitles = self.subtitles.assign(processed, &spans);
+            let grids = shown.into_iter().zip(subtitles);
+            grids
+                .map(|((layout, time_range, pictures), subtitles)| {
+                    let meta = GridMeta {
+                        image: GridImage::Base64(String::new()),
+                        time_range,
+                        total_frames: pictures.len(),
+                        key_frames: Vec::new(),
+                        layout,
+                    };
+                    let json = serde_json::to_string(&Grid::new(meta, subtitles)).expect("JSON");
+                    let mut grid: Grid = serde_json::from_str(&json).expect("own output");
+                    grid.image = GridImage::Base64("x".repeat(64 * 1024));
+                    (grid, pictures)
+                })
+                .collect()
+        }
+    }
+
+    /// The seconds behind each `key: ` in `text`.
+    fn clocks(text: &str, key: &str) -> Vec<f64> {
+        text.split(key)
+            .skip(1)
+            .map(|rest| {
+                let clock = rest.split([' ', ',', '\n']).next().expect("a time");
+                let clock = TimeValue::Text(clock.trim_end_matches('.').to_string());
+                parse_timestamp(&clock, key).expect("a time that a call can take")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_pages_of_any_video_end_and_hold_every_cue_and_picture() {
+        let dir = crate::tempdir::TempDir::new("av-pages");
+        let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
+        let (mut paged, mut nearby, mut stills) = (0, 0, 0);
+        for case in 0..1000 {
+            let film = Film::roll(&mut dice, &dir);
+            let wire = Wire {
+                max_bytes: ceiling_for(dice.pick(&[0, 1, 2, 5])),
+            };
+            let start = dice.pick(&[0.0, 1.0]) * dice.below(film.until * 0.9);
+            let whole_run = film.run(start);
+            let mut said = String::new();
+            let mut seen: Vec<Picture> = Vec::new();
+            let (mut from, mut pages) = (start, 0);
+            loop {
+                let mut run = film.run(from);
+                let grids = run.iter().map(|(grid, _)| grid.clone()).collect();
+                let answer = wire.ready(doc(grids), window(from, film.until), Vec::new());
+                let text = text(&answer);
+                pages += 1;
+                run.truncate(images(&answer));
+                seen.extend(run.iter().flat_map(|(_, pictures)| pictures));
+                // A window that the answer names shows what a call with it gives.
+                for part in text.split_inclusive('.') {
+                    let Some((why, window)) = part.split_once("call with only from: ") else {
+                        continue;
+                    };
+                    let window = format!("from: {window}");
+                    let (from, until) = (clocks(&window, "from: "), clocks(&window, "until: "));
+                    let shown = film.pictures(from[0], until[0]);
+                    if why.contains("looked alike") {
+                        assert!(shown[0].black, "case {case}: {part} shows {shown:?}");
+                        stills += 1;
+                    } else {
+                        nearby += 1;
+                    }
+                    seen.extend(shown);
+                }
+                let next = clocks(&text, "Call again with from: ");
+                said += &text;
+                let Some(&next) = next.first() else { break };
+                assert!(next > from, "case {case}: {from} -> {next}");
+                assert!(next < film.until, "case {case}: {next} is past the end");
+                from = next;
+            }
+            paged += usize::from(pages > 1);
+            let all = film.subtitles.assign(
+                TimeRange::new(start as f32, film.until as f32).expect("in order"),
+                &[TimeRange::new(0.0, 0.0).expect("in order")],
+            );
+            let agent_video_core::types::GridSubtitles::Text(all) = &all[0] else {
+                continue;
+            };
+            for cue in (0..film.cues).map(|i| format!("cue {i};")) {
+                assert!(
+                    !all.contains(&cue) || said.contains(&cue),
+                    "case {case}: {cue}"
+                );
+            }
+            for lost in whole_run.iter().flat_map(|(_, pictures)| pictures) {
+                let shown = seen.iter().any(|picture| {
+                    picture.black == lost.black
+                        && picture.start <= lost.end
+                        && lost.start <= picture.end
+                });
+                // No window of whole seconds is sure to lie inside a short still.
+                let clock = |at: f64| format_ts(at as f32);
+                let span = format!("from {} to {}.", clock(lost.start), clock(lost.end));
+                let named = lost.end - lost.start < 3.0 && said.contains(&span);
+                assert!(shown || named, "case {case}: {lost:?} is on no page");
+            }
+            assert!(
+                pages <= 2 * whole_run.len(),
+                "case {case}: {pages} pages for {} grids",
+                whole_run.len()
+            );
+        }
+        assert!(
+            paged > 200 && nearby > 100 && stills > 100,
+            "{paged} paged, {nearby} nearby, {stills} stills"
+        );
+    }
+
+    #[test]
+    fn a_long_cue_and_a_still_do_not_hold_the_next_page_back() {
+        let mut grids = vec![
+            grid("00:00-05:00", 64 * 1024),
+            grid("00:00-01:20", 64 * 1024),
+            grid("05:02-09:00", 64 * 1024),
+        ];
+        grids[1].layout = LayoutKind::Static;
+        grids[2].subtitles = Some("00:00 all along\n05:01 in the gap\n05:02 later".to_string());
+        let wire = Wire {
+            max_bytes: ceiling_for(1),
+        };
+        let text = text(&wire.ready(doc(grids), whole(), Vec::new()));
+        assert!(text.contains("Call again with from: 05:01 "), "{text}");
+        assert!(
+            text.contains(
+                "from 00:00 to 01:20; to see one, call with only from: 00:01, until: 00:06."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("miss:\n    00:00 all along\n    05:01 in the gap"),
+            "{text}"
+        );
     }
 
     #[test]
     fn answers_one_oversized_grid_rather_than_withholding_everything() {
         let wire = Wire { max_bytes: 10 };
-        let r = wire.ready(doc(vec![grid("00:00-01:00", 64 * 1024)]), &[]);
+        let r = wire.ready(
+            doc(vec![grid("00:00-01:00", 64 * 1024)]),
+            whole(),
+            Vec::new(),
+        );
         assert_eq!(
             images(&r),
             1,

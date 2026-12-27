@@ -21,6 +21,7 @@ use crate::fault::Fault;
 use crate::fetch::direct::sanitize_filename;
 use crate::fetch::live::{Captured, DEFAULT_SECONDS, LiveInfo, MAX_SECONDS, Part, seconds};
 use crate::fetch::{Dest, Downloaded, free_names};
+use crate::identity::{ContentId, fingerprint_file};
 use crate::plan::{format_bytes, lower_qualities, pick_file};
 use crate::schema::{Quality, VideoArgs};
 use crate::time::resolve_live;
@@ -37,18 +38,20 @@ const SMALLEST_HOLE: f64 = 1.0;
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub path: PathBuf,
+    /// Tells the snapshot from another file that took its name later.
+    id: ContentId,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     /// The times come from the local clock.
     about: bool,
-    /// What is missing in the file.
+    /// Which video of its page the stream is, and what is missing in the file.
     pub faults: Vec<String>,
     /// The file belongs to the user.
     pub saved: bool,
 }
 
 impl Snapshot {
-    fn new(part: Head, captured: Captured, saved: bool) -> Self {
+    fn new(part: Head, captured: Captured, id: ContentId, saved: bool) -> Self {
         let Captured {
             path,
             spliced,
@@ -75,7 +78,7 @@ impl Snapshot {
                 )
             })
         };
-        let mut faults = Vec::new();
+        let mut faults: Vec<String> = part.note.into_iter().collect();
         if spliced.lead > SMALLEST_HOLE {
             faults.push(format!(
                 "nothing from {} to {}: the file starts after it",
@@ -102,6 +105,7 @@ impl Snapshot {
         }));
         Snapshot {
             path,
+            id,
             start,
             end: time(spliced.duration),
             about: part.about,
@@ -167,10 +171,27 @@ pub(super) fn key(path: &str) -> DownloadKey {
     }
 }
 
-/// The finished capture that `path` names, if this process made it.
-pub(super) fn known(path: &str, deps: &ServerDeps) -> Option<Snapshot> {
+/// The finished capture that `path` names, if this process made it. Refuses a
+/// path whose file is gone or another one by now: the call is about the
+/// capture, and must not show or upload something else.
+pub(super) fn known(path: &str, deps: &ServerDeps) -> Result<Option<Snapshot>, Fault> {
     let snapshots = deps.snapshots.lock().expect("snapshots poisoned");
-    snapshots.get(&SourceId::from_spelling(path)).cloned()
+    let Some(snapshot) = snapshots.get(&SourceId::from_spelling(path)).cloned() else {
+        return Ok(None);
+    };
+    drop(snapshots);
+    let why = match fingerprint_file(&snapshot.path) {
+        Ok(now) if now.id == snapshot.id => return Ok(Some(snapshot)),
+        Ok(_) => "another file has taken its place since. To look at that file, copy it to \
+                  another path and call with that"
+            .to_string(),
+        Err(e) => format!("it was evicted from the cache, moved or deleted, or it is locked: {e}"),
+    };
+    Err(Fault::bad_input(format!(
+        "a part of a live stream was captured to {}, but {why}. To capture a new part, call with \
+         the URL of the stream",
+        snapshot.path.display()
+    )))
 }
 
 /// Start the capture that `args` asks of a live URL. Everything that can be
@@ -247,7 +268,7 @@ pub(super) fn start(
     };
     let deps = Arc::clone(deps);
     std::thread::spawn(move || {
-        let result = perform(part, &path, &info.title, saved, &deps, &reporter);
+        let result = perform(part, &path, info, saved, &deps, &reporter);
         reporter.settle(result);
     });
     // The snapshot is the window, so the call that gets it has none.
@@ -271,13 +292,15 @@ struct Head {
     start: DateTime<Utc>,
     about: bool,
     seconds: f64,
+    /// [`LiveInfo::note`].
+    note: Option<String>,
 }
 
 /// The blocking flow of a capture's thread: capture, sweep, record.
 fn perform(
     part: Part,
     dest: &Path,
-    title: &str,
+    info: LiveInfo,
     saved: bool,
     deps: &ServerDeps,
     reporter: &JobReporter,
@@ -286,6 +309,7 @@ fn perform(
         start: part.start,
         about: part.about,
         seconds: part.seconds(),
+        note: info.note,
     };
     let captured = deps.fetcher.capture(
         part,
@@ -296,8 +320,13 @@ fn perform(
         &mut |done, total| reporter.progress(done, total),
     )?;
     let _ = deps.cache.evict(SystemTime::now());
-    record_title(&captured.path, Some(title), deps);
-    let snapshot = Snapshot::new(head, captured, saved);
+    let Some(id) = record_title(&captured.path, Some(&info.title), deps) else {
+        return Err(Fault::environment(format!(
+            "the capture is done, but its file is already gone or cannot be read: {}",
+            captured.path.display()
+        )));
+    };
+    let snapshot = Snapshot::new(head, captured, id, saved);
     let path = snapshot.path.clone();
     // Another program can have taken the promised name in the meantime. The
     // call that was given out names the promised one.
@@ -334,6 +363,7 @@ mod tests {
             start: "2026-12-26T12:31:41Z".parse().expect("a date"),
             about,
             seconds: 30.0,
+            note: None,
         };
         let captured = Captured {
             path: "/c/live.mp4".into(),
@@ -341,7 +371,7 @@ mod tests {
             cut,
             ads: false,
         };
-        Snapshot::new(head, captured, false)
+        Snapshot::new(head, captured, ContentId::new("id"), false)
     }
 
     #[test]
