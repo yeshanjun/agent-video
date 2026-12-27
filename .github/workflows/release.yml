@@ -1,14 +1,15 @@
 name: release
 
-# A tag builds and publishes. A run by hand builds every platform the same way
-# and publishes nothing; the npm binaries are in the artifacts of the run.
+# A tag builds and publishes. A run by hand builds and packs every platform the
+# same way and publishes nothing; the archives and the npm binaries are in the
+# artifacts of the run.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Everything else needs this job, so nothing is uploaded before the tag, the
@@ -16,8 +17,6 @@ jobs:
   check:
     # Same image and packages as the test job in ci.yml.
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -75,7 +74,7 @@ jobs:
             variant: static
             ffmpeg_cpu: x86-64-v3
             smoke_cpu: Haswell-noTSX
-            deps_sha256: 171b9fd073906d93bd3d574a5902840babb7958c03d9b187c32659300164b658
+            deps_sha256: 876422f03067089419cf3509bc998713e8f51ad4e365fe8c6dc8143da6d0b4fe
             npm_platform: linux-x64
 
           # --- Linux aarch64 (native arm runner, no cross-compile) --------
@@ -89,7 +88,7 @@ jobs:
             variant: static
             ffmpeg_cpu: armv8-a
             smoke_cpu: cortex-a72
-            deps_sha256: f181e5a067f605754e2a7ea4ceba7bb02aa15013e600e7d55cf718a5955f4c71
+            deps_sha256: ee56e959db5ecc404863981bb6b3837aab07f9fc1c9dfedd2a474f2c37c066f2
             npm_platform: linux-arm64
 
           # --- macOS aarch64 (dynamic; requires `brew install ffmpeg`). ----
@@ -130,8 +129,8 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          FFMPEG_WIN_TAG: deps-ffmpeg-win64-1
-          FFMPEG_WIN_SHA256: 3a9a44d65b0016ea44c6ef3c0c2a34f19f8f29e1979f9e76bd07a389a66e1e31
+          FFMPEG_WIN_TAG: deps-ffmpeg-win64-2
+          FFMPEG_WIN_SHA256: e6c287252fb78b59374dc248db6003dec75b702df674a7079555a3ec4771822d
         run: |
           gh release download $env:FFMPEG_WIN_TAG -p ffmpeg-win64.zip -R $env:GITHUB_REPOSITORY
           $sha = (Get-FileHash ffmpeg-win64.zip -Algorithm SHA256).Hash.ToLower()
@@ -146,7 +145,7 @@ jobs:
         if: matrix.variant == 'static'
         env:
           GH_TOKEN: ${{ github.token }}
-          STATIC_DEPS_TAG: deps-ffmpeg-musl-1
+          STATIC_DEPS_TAG: deps-ffmpeg-musl-2
         run: |
           pkg="ffmpeg-musl-$(uname -m).tar.gz"
           gh release download "$STATIC_DEPS_TAG" -p "$pkg" -R "$GITHUB_REPOSITORY"
@@ -181,11 +180,9 @@ jobs:
           ./scripts/smoke-static.sh ${{ matrix.smoke_cpu }}
       - name: Build (dynamic, Linux)
         if: matrix.variant == 'dynamic' && runner.os == 'Linux'
-        env:
-          # Env RUSTFLAGS replaces .cargo/config.toml's cfg rustflags, so the
-          # x86-64-v3 baseline must be restated here.
-          RUSTFLAGS: ${{ contains(matrix.target, 'x86_64') && '-C target-cpu=x86-64-v3' || '' }}
-        run: cargo build --release
+        # Pack relative relocations in the final PIE. The trixie release
+        # already requires a newer glibc than RELR's 2.36; local builds may not.
+        run: cargo rustc --release --locked -p agent-video -- -C link-arg=-Wl,-z,pack-relative-relocs
       - name: Build (dynamic, macOS)
         if: matrix.variant == 'dynamic' && runner.os == 'macOS'
         run: cargo build --release
@@ -225,7 +222,12 @@ jobs:
           Compress-Archive -Path "$stage/*" `
             -DestinationPath "agent-video-v${{ needs.check.outputs.version }}-${{ matrix.target }}.zip"
 
-      # Raw binary for the npm publish job (exec bit is restored there). The
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: agent-video-v*
+          if-no-files-found: error
+      # Raw binary for the npm packages (exec bit is restored there). The
       # Windows artifact is the staged exe + FFmpeg DLLs, which must travel
       # together into the npm package's bin/.
       - uses: actions/upload-artifact@v4
@@ -241,61 +243,110 @@ jobs:
           path: stage/agent-video/*
           if-no-files-found: error
 
-      - uses: softprops/action-gh-release@v2
-        if: github.event_name == 'push'
-        with:
-          files: |
-            agent-video-*.tar.gz
-            agent-video-*.zip
-
-  publish-npm:
+  # Needs the whole matrix, so users never see a part of a release. It makes the
+  # exact files that the two jobs below publish, and stops when one is missing.
+  # A run by hand ends here.
+  pack:
     needs: [check, build]
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write # npm --provenance
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-
-      - name: Generate and publish platform packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Check the archives
         run: |
-          version="${{ needs.check.outputs.version }}"
+          for build in \
+            aarch64-apple-darwin.tar.gz \
+            aarch64-unknown-linux-gnu.tar.gz \
+            aarch64-unknown-linux-musl-static.tar.gz \
+            x86_64-pc-windows-msvc.zip \
+            x86_64-unknown-linux-gnu.tar.gz \
+            x86_64-unknown-linux-musl-static.tar.gz; do
+            ls -l artifacts/archive-*/"agent-video-v$VERSION-$build"
+          done
+      # The CLI exact-pins the platform packages, and the pins are injected
+      # here rather than committed so local installs never depend on published
+      # versions existing. The CLI is a pure distribution shell (one .mjs), so
+      # no install or build before it is packed.
+      - name: Pack the npm packages
+        run: |
+          mkdir npm
           for platform in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
-            node scripts/npm-platform.mjs "$platform" "$version" \
+            node scripts/npm-platform.mjs "$platform" "$VERSION" \
               "artifacts/bin-$platform" "dist/$platform"
-            npm publish "./dist/$platform" --provenance --access public
+            npm pack "./dist/$platform" --pack-destination npm
+            (cd packages/harness && npm pkg set "optionalDependencies.@agent-video/$platform=$VERSION")
           done
+          npm pack ./packages/harness ./surfaces/pi --pack-destination npm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm
+          path: npm/*.tgz
+          if-no-files-found: error
 
-      # After the platform packages: the CLI exact-pins them, and the pins
-      # are injected here rather than committed so local installs never
-      # depend on published versions existing. The CLI is a pure
-      # distribution shell (one .mjs), so no install or build before publish.
-      - name: Publish CLI
-        working-directory: packages/harness
+  # Apart from npm, so that a second try of npm leaves the public files alone.
+  publish-github:
+    needs: pack
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: artifacts
+      # The release stays a draft until every file is uploaded, so a public one
+      # is complete. The action would delete its files and upload them again.
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft="$(gh release list --json tagName,isDraft -q ".[] | select(.tagName == \"$GITHUB_REF_NAME\") | .isDraft")"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        if: steps.release.outputs.draft != 'false'
+        with:
+          files: artifacts/archive-*/*
+          fail_on_unmatched_files: true
+
+  # After a failure, "Re-run failed jobs" goes on from the package that failed.
+  publish-npm:
+    needs: [check, publish-github]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # npm --provenance
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm
+      # In the order in which they pin each other: the platform packages, the
+      # CLI, and the pi package (thin MCP client extension), whose pin comes
+      # from gen-surfaces.
+      - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          version="${{ needs.check.outputs.version }}"
-          for platform in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
-            npm pkg set "optionalDependencies.@agent-video/$platform=$version"
+          for package in linux-x64 linux-arm64 darwin-arm64 win32-x64 cli pi; do
+            # npm never takes a version twice, so a second run skips it. npm
+            # view shows a new one only after some minutes; a run before that
+            # fails here without harm, and a later one goes on.
+            if [ -n "$(npm view "@agent-video/$package@$VERSION" version 2>/dev/null)" ]; then
+              echo "$package $VERSION is on npm already"
+            else
+              npm publish "./agent-video-$package-$VERSION.tgz" --provenance --access public
+            fi
           done
-          npm publish --provenance --access public
-
-      # The pi package (thin MCP client extension) pins @agent-video/cli at
-      # the same version via gen-surfaces, so it publishes last.
-      - name: Publish pi package
-        working-directory: surfaces/pi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public

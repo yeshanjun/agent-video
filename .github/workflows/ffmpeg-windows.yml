@@ -32,7 +32,8 @@ jobs:
         run: vcpkg install "ffmpeg[core,avcodec,avformat,swresample,swscale]:x64-windows"
 
       # The FFMPEG_DIR layout ffmpeg-sys-next expects: include/, lib/*.lib,
-      # plus bin/*.dll for packaging next to the exe.
+      # plus bin/*.dll for packaging next to the exe. Nothing reads the
+      # debug symbols next to them, which are most of the zip.
       - name: Package
         shell: pwsh
         run: |
@@ -41,6 +42,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
           Copy-Item -Recurse "$src\include", "$src\lib", "$src\bin" $pkg
           Remove-Item -Recurse -Force "$pkg\lib\pkgconfig" -ErrorAction SilentlyContinue
+          Remove-Item "$pkg\bin\*.pdb"
           vcpkg list ffmpeg | Out-File -Encoding utf8 "$pkg\VERSION.txt"
           Compress-Archive -Path "$pkg\*" -DestinationPath "$pkg.zip"
           $sha = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower()

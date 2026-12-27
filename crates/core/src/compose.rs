@@ -15,7 +15,8 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::layout::Layout;
 use crate::types::{Rect, ScoredFrame};
 
-/// Embedded font for timestamp labels — keeps the build a single binary.
+/// Embedded font for timestamp labels — keeps the build a single binary. It
+/// holds only the characters that `format_ts` gives.
 static FONT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
     FontRef::try_from_slice(include_bytes!("../assets/font.ttf"))
         .expect("embedded font is a valid TTF")
@@ -191,6 +192,19 @@ mod tests {
         assert_eq!(border_thickness(100, 60, 4), 4, "thin border unclamped");
         assert_eq!(border_thickness(100, 60, 256), 30, "capped at half height");
         assert_eq!(border_thickness(9, 100, 256), 5, "div_ceil on odd edges");
+    }
+
+    #[test]
+    fn font_has_every_character_of_a_timestamp() {
+        use ab_glyph::Font;
+        let edges = [f32::NEG_INFINITY, f32::INFINITY, f32::NAN];
+        // To 30 hours, so each digit comes at each place, with fractions.
+        for ts in (-10..40_000).map(|i| i as f32 * 2.7).chain(edges) {
+            let label = crate::types::format_ts(ts);
+            for c in label.chars() {
+                assert_ne!(FONT.glyph_id(c).0, 0, "no glyph for {c:?} of {label:?}");
+            }
+        }
     }
 
     #[test]

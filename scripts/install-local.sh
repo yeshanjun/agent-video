@@ -11,7 +11,8 @@
 # Choices:
 #   * local ASR weights — off by default (a ~240 MB download). Recognition
 #                         runs on the CPU, so there is no backend to pick
-#                         and no GPU for the build to match.
+#                         and no GPU for the build to match. A static build
+#                         has no local recognition.
 #   * yt-dlp            — the site-URL source adapter; checked on PATH, offered.
 #
 # Env overrides (each also has a flag; flag wins):
@@ -191,8 +192,11 @@ esac
 bold "agent-video local installer  (${OS}/${ARCH}, build: ${BUILD_MODE})"
 echo
 
-# 1. local ASR weights
-if [ -z "$INSTALL_ASR" ]; then
+# 1. local ASR weights. What a --binary can do, the build mode does not tell.
+if [ "$BUILD_MODE" = static ] && [ -z "$REUSE_BINARY" ]; then
+  [ "$INSTALL_ASR" != yes ] || die "a static build has no local recognition: use --dynamic, or drop --asr (AV_ASR)"
+  INSTALL_ASR=unavailable
+elif [ -z "$INSTALL_ASR" ]; then
   if ask "Install local ASR weights? (~240 MB, CPU recognition without an API key)" no; then
     INSTALL_ASR=yes
   else
@@ -444,6 +448,8 @@ bold "Done."
 info "Try:  $BIN process <video> -o out/"
 if [ "$INSTALL_ASR" = yes ]; then
   info "Local transcription ready (SenseVoice on the CPU). Set WHISPER_API_KEY to prefer the API instead."
+elif [ "$INSTALL_ASR" = unavailable ]; then
+  info "Transcription: set WHISPER_API_KEY (Groq-compatible endpoint by default)."
 else
   info "Transcription: API route — set WHISPER_API_KEY (Groq-compatible endpoint by default), or run 'agent-video install-asr' for local recognition."
 fi

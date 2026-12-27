@@ -25,7 +25,9 @@
 #   DAV1D_VERSION      dav1d git tag                     (default: 1.5.3)
 #   FFMPEG_VERSION     FFmpeg git tag                    (default: n9.0.2)
 #   FFMPEG_TARGET_CPU  -march baseline for distributable builds (e.g.
-#                      x86-64-v3); unset leaves the compiler default.
+#                      x86-64-v3); unset leaves the compiler default. On
+#                      x86_64 it is the CPU of the Rust code too, which
+#                      .cargo/config.toml sets when this is unset.
 set -euo pipefail
 
 DAV1D_VERSION="${DAV1D_VERSION:-1.5.3}"
@@ -44,7 +46,7 @@ export PKG_CONFIG_ALL_STATIC=1
 
 # --- 1. Static deps: dav1d, then FFmpeg against it ---------------------------
 # Everything that decides the deps' bytes goes in the stamp.
-stamp="$TARGET dav1d-$DAV1D_VERSION ffmpeg-$FFMPEG_VERSION march-${FFMPEG_TARGET_CPU:-default}"
+stamp="$TARGET dav1d-$DAV1D_VERSION ffmpeg-$FFMPEG_VERSION march-${FFMPEG_TARGET_CPU:-default} out-aac-mp4"
 if [ "$(cat "$PREFIX/STAMP" 2>/dev/null)" = "$stamp" ]; then
   echo ">> reusing static deps at $PREFIX ($stamp)"
 else
@@ -71,6 +73,8 @@ else
   if [ -n "${FFMPEG_TARGET_CPU:-}" ]; then
     cpu_flags=(--extra-cflags="-march=$FFMPEG_TARGET_CPU -mtune=generic")
   fi
+  # Keep all input formats and decoders. clip.rs only encodes AAC and
+  # splice.rs only remuxes into MP4; compose.rs writes JPEGs in Rust.
   git clone --depth 1 --branch "$FFMPEG_VERSION" \
     https://github.com/FFmpeg/FFmpeg.git "$work/ffmpeg"
   (cd "$work/ffmpeg" && ./configure \
@@ -79,10 +83,17 @@ else
     --enable-static --disable-shared --enable-pic --enable-pthreads \
     --disable-autodetect --disable-programs --disable-doc --disable-debug \
     --disable-avdevice --disable-avfilter \
+    --disable-encoders --enable-encoder=aac \
+    --disable-muxers --enable-muxer=mp4 \
     --enable-libdav1d \
     "${cpu_flags[@]}")
   make -C "$work/ffmpeg" -j"$(nproc)" install
 
+  # ffmpeg-sys-next bundles the archives in its rlib. Replacing them at
+  # the same pkg-config path does not invalidate that cached copy.
+  if [ -d "$OUT/$TARGET/release" ]; then
+    cargo clean --locked -p ffmpeg-sys-next --release --target "$TARGET"
+  fi
   echo "$stamp" >"$PREFIX/STAMP"
   rm -rf "$work"
   trap - EXIT
@@ -96,12 +107,15 @@ fi
 # The CPU baseline is restated only on x86_64, where the gcc -march value
 # (x86-64-v3) doubles as a valid rustc target-cpu; aarch64 -march values like
 # armv8-a are not rustc CPU names, and rustc's default `generic` already is the
-# armv8-a baseline.
+# armv8-a baseline. It goes through RUSTFLAGS, which replaces the flags of
+# .cargo/config.toml: cargo appends those to the per-target variable, and the
+# last target-cpu wins.
 rustflags="-C link-self-contained=no"
 if [[ -n "${FFMPEG_TARGET_CPU:-}" && "$TARGET" == x86_64* ]]; then
-  rustflags="$rustflags -C target-cpu=$FFMPEG_TARGET_CPU"
+  export RUSTFLAGS="$rustflags -C target-cpu=$FFMPEG_TARGET_CPU"
+else
+  export "CARGO_TARGET_${triple_upper}_RUSTFLAGS=$rustflags"
 fi
-export "CARGO_TARGET_${triple_upper}_RUSTFLAGS=$rustflags"
 
 # --- 3. Build ----------------------------------------------------------------
 # The explicit --target is what lets the wrapper tell build scripts apart from
