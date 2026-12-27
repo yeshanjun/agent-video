@@ -164,8 +164,7 @@ fn run(
         .with_context(ErrorContext::default().with_input(input.as_path())));
     }
 
-    let scores: Vec<f32> = picked.iter().map(|f| f.score.get()).collect();
-    let lay = layout::compute(&scores, &[], aspect, &spec);
+    let lay = layout::uniform(picked.len(), aspect, &spec);
     let jpeg = compose::render(&picked, &lay, &[], cfg.jpeg_quality(), cfg.hero_border_px())?;
 
     let file = "grid_extract.jpg";

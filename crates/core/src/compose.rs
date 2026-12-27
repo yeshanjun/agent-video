@@ -198,7 +198,7 @@ mod tests {
         let spec = crate::types::CanvasSpec::new(1024, 256).expect("valid test spec");
         let frames: Vec<_> = (0..4).map(|i| frame(i as f32)).collect();
         let aspect = crate::types::Aspect::new(16.0 / 9.0).expect("finite positive test aspect");
-        let layout = crate::layout::compute(&[0.0; 4], &[], aspect, &spec);
+        let layout = crate::layout::uniform(4, aspect, &spec);
         let bytes = render(&frames, &layout, &[], 92, 4).expect("render ok");
         assert!(bytes.len() > 100, "JPEG should have real content");
         assert_eq!(&bytes[0..2], &[0xff, 0xd8]);
