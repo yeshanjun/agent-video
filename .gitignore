@@ -24,6 +24,8 @@ _legacy/
 .vscode/
 .zed/
 
-## md
+## local notes for agents; only the shared guide in the root is committed
 AGENTS.md
 CLAUDE.md
+!/AGENTS.md
+!/CLAUDE.md
