@@ -8,7 +8,16 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-cargo fmt --check >/dev/null || {
-    echo "pre-commit: rustfmt gate failed — run \`cargo fmt\` and restage" >&2
+command -v cargo >/dev/null || {
+    echo "pre-commit: cargo is not on PATH, so the formatting was not checked" >&2
+    exit 1
+}
+# rustfmt prints a diff on stdout and what stopped it on stderr.
+diff="$(cargo fmt --check)" || {
+    if [ -n "$diff" ]; then
+        echo "pre-commit: the code is not formatted — run \`cargo fmt\` and restage" >&2
+    else
+        echo "pre-commit: \`cargo fmt --check\` could not run, see above" >&2
+    fi
     exit 1
 }
