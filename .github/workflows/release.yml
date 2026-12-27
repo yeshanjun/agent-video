@@ -243,14 +243,12 @@ jobs:
           path: stage/agent-video/*
           if-no-files-found: error
 
-  # Needs the whole matrix, so users never see a part of a release. After a
-  # failure, "Re-run failed jobs" goes on with the artifacts that are there.
-  publish:
+  # Needs the whole matrix, so users never see a part of a release. It makes the
+  # exact files that the two jobs below publish, and stops when one is missing.
+  # A run by hand ends here.
+  pack:
     needs: [check, build]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # the GitHub release
-      id-token: write # npm --provenance
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
@@ -258,14 +256,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-
-      # These two steps stop on a missing file. They are the last ones of a run
-      # by hand.
       - name: Check the archives
         run: |
           for build in \
@@ -280,38 +273,78 @@ jobs:
       # The CLI exact-pins the platform packages, and the pins are injected
       # here rather than committed so local installs never depend on published
       # versions existing. The CLI is a pure distribution shell (one .mjs), so
-      # no install or build before publish.
-      - name: Generate the npm packages
+      # no install or build before it is packed.
+      - name: Pack the npm packages
         run: |
+          mkdir npm
           for platform in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
             node scripts/npm-platform.mjs "$platform" "$VERSION" \
               "artifacts/bin-$platform" "dist/$platform"
+            npm pack "./dist/$platform" --pack-destination npm
             (cd packages/harness && npm pkg set "optionalDependencies.@agent-video/$platform=$VERSION")
           done
+          npm pack ./packages/harness ./surfaces/pi --pack-destination npm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm
+          path: npm/*.tgz
+          if-no-files-found: error
 
-      # The release stays a draft until every file is uploaded.
+  # Apart from npm, so that a second try of npm leaves the public files alone.
+  publish-github:
+    needs: pack
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: artifacts
+      # The release stays a draft until every file is uploaded, so a public one
+      # is complete. The action would delete its files and upload them again.
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: echo "draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft -q .isDraft)" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
-        if: github.event_name == 'push'
+        if: steps.release.outputs.draft != 'false'
         with:
           files: artifacts/archive-*/*
           fail_on_unmatched_files: true
 
+  # After a failure, "Re-run failed jobs" goes on from the package that failed.
+  publish-npm:
+    needs: [check, publish-github]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # npm --provenance
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm
       # In the order in which they pin each other: the platform packages, the
       # CLI, and the pi package (thin MCP client extension), whose pin comes
       # from gen-surfaces.
       - name: Publish to npm
-        if: github.event_name == 'push'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          for package in dist/{linux-x64,linux-arm64,darwin-arm64,win32-x64} packages/harness surfaces/pi; do
-            id="$(jq -r '"\(.name)@\(.version)"' "$package/package.json")"
+          for package in linux-x64 linux-arm64 darwin-arm64 win32-x64 cli pi; do
             # npm never takes a version twice, so a second run skips it. npm
             # view shows a new one only after some minutes; a run before that
             # fails here without harm, and a later one goes on.
-            if [ -n "$(npm view "$id" version 2>/dev/null)" ]; then
-              echo "$id is on npm already"
+            if [ -n "$(npm view "@agent-video/$package@$VERSION" version 2>/dev/null)" ]; then
+              echo "$package $VERSION is on npm already"
             else
-              npm publish "./$package" --provenance --access public
+              npm publish "./agent-video-$package-$VERSION.tgz" --provenance --access public
             fi
           done
