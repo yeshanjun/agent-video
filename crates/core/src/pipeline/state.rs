@@ -3,17 +3,13 @@
 //! static detector; only dedup survivors enter scoring chunks. Worker queues
 //! bound in-flight images, and completed artifacts are written incrementally.
 
-use std::mem;
-use std::num::NonZeroUsize;
-use std::sync::Arc;
-
-use image::GrayImage;
-
 use crate::config::Config;
 use crate::error::Result;
 use crate::event::EventSink;
-use crate::types::{Aspect, CandidateFrame, GridMeta, LayoutKind, Ts};
+use crate::types::{Aspect, GridMeta, LayoutKind, Ts};
 use crate::{compose, dedup::Deduper, layout};
+use std::mem;
+use std::num::NonZeroUsize;
 
 use super::blank::BlankFilter;
 use super::candidates::HashedFrame;
@@ -126,9 +122,10 @@ impl<'a> ProcessState<'a> {
     }
 
     fn select(&mut self, sample: HashedFrame) -> Result<()> {
-        if self.deduper.accepts(&sample.hash) {
-            let chunks = self.chunker.push(sample.frame, self.capacity());
-            self.handle_chunks(chunks)?;
+        if self.deduper.accepts(&sample.hash)
+            && let Some(chunk) = self.chunker.push(sample.frame, self.capacity())
+        {
+            self.spawn_chunk(chunk)?;
         }
         Ok(())
     }
@@ -141,8 +138,9 @@ impl<'a> ProcessState<'a> {
         if let Some(sample) = self.blanks.finish() {
             self.select(sample)?;
         }
-        let chunks = self.chunker.finish(self.capacity());
-        self.handle_chunks(chunks)?;
+        if let Some(chunk) = self.chunker.finish() {
+            self.spawn_chunk(chunk)?;
+        }
         for outcome in self.jobs.finish() {
             self.emit_grid(outcome)?;
         }
@@ -158,13 +156,6 @@ impl<'a> ProcessState<'a> {
     /// and derived on demand because `set_aspect` can change it mid-run.
     fn capacity(&self) -> usize {
         layout::grid_capacity(&self.env.spec, self.env.aspect)
-    }
-
-    fn handle_chunks(&mut self, chunks: Vec<Chunk>) -> Result<()> {
-        for Chunk { frames, prev_tail } in chunks {
-            self.spawn_chunk(frames, prev_tail)?;
-        }
-        Ok(())
     }
 
     /// Render the anchor of a continuous run over its observed time range.
@@ -189,18 +180,15 @@ impl<'a> ProcessState<'a> {
         Ok(())
     }
 
-    fn spawn_chunk(
-        &mut self,
-        chunk: Vec<CandidateFrame>,
-        prev_tail: Option<Arc<GrayImage>>,
-    ) -> Result<()> {
+    fn spawn_chunk(&mut self, chunk: Chunk) -> Result<()> {
         // `jobs` enforces the in-flight cap here: one batch can seal several
         // chunks, so waiting for room at the spawn boundary is what bounds
         // buffered chunks.
         let env = self.env;
-        for outcome in self.jobs.spawn(self.pool, move |ci| {
-            process_chunk(ci, chunk, prev_tail, env)
-        }) {
+        for outcome in self
+            .jobs
+            .spawn(self.pool, move |ci| process_chunk(ci, chunk, env))
+        {
             self.emit_grid(outcome)?;
         }
         Ok(())

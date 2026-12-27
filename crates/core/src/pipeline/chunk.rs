@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Per-chunk processing: score → select → layout → compose.
 
-use std::sync::Arc;
-
-use image::GrayImage;
-
+use super::chunker::Chunk;
 use crate::error::Result;
 use crate::types::{
-    Aspect, CandidateFrame, GridDraft, GridPosition, KeyFrameMeta, LayoutKind, SceneDiff,
-    ScoredFrame, TimeRange,
+    Aspect, GridDraft, GridPosition, KeyFrameMeta, LayoutKind, SceneDiff, ScoredFrame, TimeRange,
 };
 use crate::{compose, layout, score};
 
@@ -47,17 +43,12 @@ pub struct ProcessChunkEnv {
 }
 
 /// Score, select, lay out, and compose one chunk into a grid.
-///
-/// `prev_tail` is the grayscale of the frame immediately before `chunk` (the
-/// previous chunk's last frame), so a scene change landing exactly on the
-/// chunk boundary still scores; `None` for the first chunk.
 pub fn process_chunk(
     ci: usize,
-    chunk: Vec<CandidateFrame>,
-    prev_tail: Option<Arc<GrayImage>>,
+    Chunk { frames, prev_tail }: Chunk,
     env: ProcessChunkEnv,
 ) -> Result<GridResult> {
-    let mut chunk = score::score_frames(chunk, &env.weights, prev_tail.as_deref());
+    let mut chunk = score::score_frames(frames, &env.weights, prev_tail.as_deref());
 
     // Derived here rather than stored in env, so it cannot drift from inputs.
     let capacity = layout::grid_capacity(&env.spec, env.aspect);
