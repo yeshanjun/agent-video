@@ -17,9 +17,13 @@
 //! [`Event::TimelineDiscontinuity`]. Timestamps alone never fail a run.
 //!
 //! Seeking speaks the container clock, so a windowed decode is exact only
-//! within the first segment. A seek that lands past every decodable frame
-//! (a poisoned index) is detected at EOF with zero frames, announced as
-//! [`Event::SeekFallback`], and retried once from the stream head.
+//! within the first segment. A seek that reports success can still land where
+//! the first decodable frame lies past the window start: MPEG-TS lands on any
+//! packet, not on a keyframe. The worker therefore holds everything back until
+//! that first frame is known, and retreats while it is late: in growing steps,
+//! at last to the stream head. That rewind is announced as
+//! [`Event::SeekFallback`] when the seeks found nothing where they aimed (a
+//! poisoned index).
 
 use std::num::NonZeroUsize;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -39,8 +43,8 @@ use super::clock::{ContainerTs, Discontinuity, FALLBACK_NOMINAL_GAP, SegStep, Se
 use super::orientation;
 use super::scale::Rescaler;
 use super::{
-    ErrorBudget, Recv, Stop, VideoStream, best_video_stream, classify_receive, decode_error,
-    duration_seconds, open_input,
+    ErrorBudget, Recv, Stop, VideoStream, best_video_stream, classify_receive, declared_seconds,
+    decode_error, open_input,
 };
 
 /// Recover a suspect header origin from the same confirmed video head used
@@ -56,7 +60,7 @@ pub(super) fn head_timeline(
     let mut decoder = CodecContext::from_parameters(stream.parameters())
         .and_then(|ctx| ctx.decoder().video())
         .map_err(|e| decode_error("opening video clock decoder", e))?;
-    let mut clock = Segmenter::new(duration_seconds(&input, source).ok(), FALLBACK_NOMINAL_GAP);
+    let mut clock = Segmenter::new(declared_seconds(&input, source).ok(), FALLBACK_NOMINAL_GAP);
     let mut packet = Packet::empty();
     let mut budget = ErrorBudget::new("recovering video clock origin");
     let mut flushing = false;
@@ -178,8 +182,8 @@ enum Msg {
         container: f64,
         logical: f64,
     },
-    /// A window seek reported success but landed beyond every decodable
-    /// frame; the worker rewound to the stream head and reads sequentially.
+    /// The window seeks reported success but found nothing where they aimed;
+    /// the worker rewound to the stream head and reads sequentially.
     SeekRecovered {
         start: f32,
     },
@@ -240,7 +244,7 @@ impl<'e> FrameSource<'e> {
         // The declared duration seeds the segmenter's extent fence — a
         // label prior, never a verdict (see [`Segmenter`]); a container
         // that declares none leaves only the flat floor.
-        let duration = duration_seconds(&ictx, input).ok();
+        let duration = declared_seconds(&ictx, input).ok();
 
         // Seek before building the decoder so no flush is needed. The seek
         // speaks the container's absolute clock, so the logical 0-based
@@ -248,14 +252,14 @@ impl<'e> FrameSource<'e> {
         // within the stream's first timeline segment (see the module docs).
         // An unseekable stream degrades to a decode-and-discard up to the
         // sampler's first tick. A seek that succeeds is still unverified
-        // until a frame decodes — the worker rewinds on an empty landing.
-        let mut pending_seek = None;
+        // until a frame decodes; see [`Landing`].
+        let mut landing = None;
         if let SampleSpec::Fps { start, .. } = &spec
             && *start > 0.0
         {
             let target = video.timeline.seek_target(*start as f64).as_av_time();
             match ictx.seek(target, ..target) {
-                Ok(()) => pending_seek = Some(*start),
+                Ok(()) => landing = Some(Landing::new(*start, &spec, duration)),
                 Err(e) => events.event(Event::SeekFallback {
                     start: *start,
                     error: e.to_string(),
@@ -301,7 +305,7 @@ impl<'e> FrameSource<'e> {
                     tx,
                     stop: stop_flag,
                     frames_sent: 0,
-                    pending_seek,
+                    landing,
                 };
                 worker.run();
             })
@@ -622,6 +626,8 @@ struct Step {
     dropped: Vec<Unplaced>,
     /// A committed clock seam, to report downstream.
     cut: Option<Discontinuity>,
+    /// Logical instant of the first frame this step released, sent or not.
+    first: Option<f32>,
     /// The released logical clock reached the range end.
     stop: bool,
 }
@@ -675,6 +681,7 @@ impl FramePath {
             // the finite-by-type boundary skips rather than panics.
             let Some(ts) = logical.to_ts() else { continue };
             self.last = Some(ts.get());
+            step.first.get_or_insert(ts.get());
             if let Some(end) = self.end
                 && ts.get() >= end
             {
@@ -688,6 +695,90 @@ impl FramePath {
             }
         }
         step
+    }
+}
+
+/// How far before the window start the second seek aims, in seconds: about one
+/// keyframe interval of a broadcast or a live stream.
+const FIRST_RETREAT: f32 = 2.0;
+
+/// Each further retreat is this many times longer, so a long file with rare
+/// keyframes takes few attempts.
+const RETREAT_GROWTH: f32 = 4.0;
+
+/// Slack for float noise when a timestamp is compared with the window start.
+const LANDING_SLACK: f32 = 1e-3;
+
+/// A window seek that is not accepted yet: no frame has shown that the decode
+/// starts at or before the window. Until then nothing reaches the consumer.
+struct Landing {
+    /// The window start the seek is for.
+    start: f32,
+    /// How far before `start` the next attempt aims, in seconds.
+    retreat: f32,
+    /// Where the last seek aimed, on the logical clock.
+    target: f32,
+    /// A video packet from the target or later turned up since the seek. If
+    /// none does, the seek landed past the content or on another clock.
+    reached: bool,
+    /// A keyframe packet went to the decoder since the seek. Packets before
+    /// one cannot decode.
+    keyed: bool,
+    /// Frames dropped so far, reported only if this landing is accepted.
+    dropped: Vec<Unplaced>,
+    /// What a fresh [`FramePath`] needs.
+    spec: SampleSpec,
+    duration: Option<f32>,
+}
+
+/// What a packet read right after a window seek is good for.
+enum Verdict {
+    Decode,
+    Skip,
+    /// Every frame from here on lies past the window start.
+    Late,
+}
+
+impl Landing {
+    fn new(start: f32, spec: &SampleSpec, duration: Option<f32>) -> Self {
+        Self {
+            start,
+            retreat: FIRST_RETREAT,
+            target: start,
+            reached: false,
+            keyed: false,
+            dropped: Vec::new(),
+            spec: spec.clone(),
+            duration,
+        }
+    }
+
+    fn is_late(&self, ts: f32) -> bool {
+        ts > self.start + LANDING_SLACK
+    }
+
+    /// Judge a video packet by its flags and times, so that a late landing
+    /// costs demuxing and no decoding. The decoded frame has the last word.
+    fn judge(&mut self, packet: &Packet, video: &VideoStream) -> Verdict {
+        // No later packet can show anything before its decode time.
+        let ts = if packet.is_key() {
+            packet.pts().or(packet.dts())
+        } else {
+            packet.dts().or(packet.pts())
+        }
+        .map(|ts| video.ts_seconds(ts));
+        self.reached |= ts.is_some_and(|ts| ts >= self.target);
+        if self.keyed {
+            return Verdict::Decode;
+        }
+        if ts.is_some_and(|ts| self.is_late(ts)) {
+            Verdict::Late
+        } else if packet.is_key() {
+            self.keyed = true;
+            Verdict::Decode
+        } else {
+            Verdict::Skip
+        }
     }
 }
 
@@ -707,20 +798,17 @@ struct Worker {
     /// Checked once per packet: the consumer's drop requests an early exit.
     stop: Stop,
     frames_sent: u64,
-    /// `Some(start)` while a demuxer-successful window seek has produced
-    /// no decoded frame yet. A demuxer EOF in that state means the seek
-    /// landed beyond every decodable frame (a poisoned head drags the
-    /// container's index arbitrarily): the worker rewinds to the stream
-    /// head for one announced sequential retry — the sampler discards
-    /// everything before its first tick, so only cost changes, not
-    /// correctness. Cleared by the first decoded frame.
-    pending_seek: Option<f32>,
+    /// `Some` until the first released frame shows that the window seek
+    /// landed early enough, and never again after the rewind to the head.
+    landing: Option<Landing>,
 }
 
 /// Whether to keep pumping after handling one decoded frame.
 enum Flow {
     Continue,
     Stop,
+    /// The window seek landed too late; seek again from an earlier point.
+    Retreat,
 }
 
 impl Worker {
@@ -732,6 +820,51 @@ impl Worker {
     }
 
     fn pump(&mut self) -> Result<()> {
+        while matches!(self.pass()?, Flow::Retreat) {
+            if matches!(self.retreat()?, Flow::Stop) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move an unaccepted window seek to an earlier point. The last one is the
+    /// stream head: the absolute minimum, not logical 0, because the declared
+    /// origin may be the poison.
+    fn retreat(&mut self) -> Result<Flow> {
+        let mut landing = self.landing.take().expect("only a pending seek retreats");
+        self.decoder.flush();
+        self.path = FramePath::new(landing.spec.clone(), landing.duration);
+        loop {
+            landing.target = landing.start - landing.retreat;
+            if landing.target <= 0.0 {
+                break;
+            }
+            landing.retreat *= RETREAT_GROWTH;
+            let target = self.video.timeline.seek_target(landing.target.into());
+            let target = target.as_av_time();
+            if self.ictx.seek(target, ..target).is_ok() {
+                landing.reached = false;
+                landing.keyed = false;
+                landing.dropped.clear();
+                self.landing = Some(landing);
+                return Ok(Flow::Continue);
+            }
+        }
+        match self.ictx.seek(i64::MIN, ..) {
+            Ok(()) => {}
+            Err(_) if self.stop.is_tripped() => return Ok(Flow::Stop),
+            Err(e) => return Err(decode_error("rewinding to the stream head", e)),
+        }
+        let start = landing.start;
+        if !landing.reached && self.tx.send(Ok(Msg::SeekRecovered { start })).is_err() {
+            return Ok(Flow::Stop);
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Decode from the current position to the window end or EOF.
+    fn pass(&mut self) -> Result<Flow> {
         let mut packet = Packet::empty();
         let mut read_budget = ErrorBudget::new("reading packets");
         // Corrupt-packet tolerance is consecutive, not cumulative: every
@@ -740,29 +873,13 @@ impl Worker {
         let mut decode_budget = ErrorBudget::new("decoding video packet");
         loop {
             if self.stop.is_tripped() {
-                return Ok(());
+                return Ok(Flow::Stop);
             }
             match self.ictx.read_packet(&mut packet) {
                 Ok(()) => read_budget.ok(),
-                Err(ffmpeg::Error::Eof) => {
-                    // A window seek that never yielded a frame landed past
-                    // all content. Rewind to the stream head (the absolute
-                    // minimum, not logical 0 — the declared origin may be
-                    // the poison) and read sequentially, announced. Taken
-                    // at most once: the flag never re-arms.
-                    if let Some(start) = self.pending_seek.take()
-                        && self.ictx.seek(i64::MIN, ..).is_ok()
-                    {
-                        self.decoder.flush();
-                        if self.tx.send(Ok(Msg::SeekRecovered { start })).is_err() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    break;
-                }
+                Err(ffmpeg::Error::Eof) => break,
                 // Interrupt callback tripped: a requested stop, not a failure.
-                Err(ffmpeg::Error::Exit) => return Ok(()),
+                Err(ffmpeg::Error::Exit) => return Ok(Flow::Stop),
                 Err(e) => {
                     read_budget.fail(e)?;
                     continue;
@@ -774,6 +891,13 @@ impl Worker {
             if !self.gate.admits(&packet, &self.video) {
                 continue;
             }
+            if let Some(landing) = &mut self.landing {
+                match landing.judge(&packet, &self.video) {
+                    Verdict::Decode => {}
+                    Verdict::Skip => continue,
+                    Verdict::Late => return Ok(Flow::Retreat),
+                }
+            }
 
             match self.decoder.send_packet(&packet) {
                 Ok(()) => decode_budget.ok(),
@@ -783,8 +907,9 @@ impl Worker {
                     continue;
                 }
             }
-            if matches!(self.drain()?, Flow::Stop) {
-                return Ok(());
+            match self.drain()? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
             }
         }
 
@@ -797,15 +922,22 @@ impl Worker {
             Ok(()) | Err(ffmpeg::Error::Eof) => {}
             Err(e) => return Err(decode_error("flushing decoder at end of stream", e)),
         }
-        self.drain()?;
+        if matches!(self.drain()?, Flow::Retreat) {
+            return Ok(Flow::Retreat);
+        }
         // Flush the segmenter: a forward tail challenger within the extent
         // fence is released in place (nothing left to contradict it); any
         // other unconfirmed challenger is dropped with signals; an
         // unconfirmed head — a stream shorter than one confirmation — is
         // released whole.
         let step = self.path.finish();
-        if matches!(self.apply(step)?, Flow::Stop) {
-            return Ok(());
+        match self.apply(step)? {
+            Flow::Continue => {}
+            flow => return Ok(flow),
+        }
+        // Only now, with the decoder's own tail out, is a landing empty.
+        if self.landing.is_some() {
+            return Ok(Flow::Retreat);
         }
 
         if self.frames_sent == 0 && decode_budget.failures() > 0 {
@@ -817,12 +949,12 @@ impl Worker {
                 ),
             ));
         }
-        Ok(())
+        Ok(Flow::Stop)
     }
 
     /// Receive every frame currently available from the decoder, sample,
     /// scale, and send. `Flow::Stop` when past the range end or the consumer
-    /// hung up.
+    /// hung up, `Flow::Retreat` when the window seek landed too late.
     fn drain(&mut self) -> Result<Flow> {
         loop {
             // A fresh buffer per frame: the segmenter takes ownership of
@@ -830,7 +962,7 @@ impl Worker {
             // confirmation.
             let mut frame = ffmpeg::frame::Video::empty();
             match classify_receive(self.decoder.receive_frame(&mut frame)) {
-                Recv::Frame => self.pending_seek = None,
+                Recv::Frame => {}
                 Recv::Drained => return Ok(Flow::Continue),
                 Recv::Broken(e) => return Err(decode_error("receiving decoded frame", e)),
             }
@@ -846,16 +978,29 @@ impl Worker {
                 continue;
             }
             let step = self.path.admit(ContainerTs(secs), frame);
-            if matches!(self.apply(step)?, Flow::Stop) {
-                return Ok(Flow::Stop);
+            match self.apply(step)? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
             }
         }
     }
 
     /// Perform one [`Step`]'s effects: report drops and seams, scale and
     /// send released frames. `Flow::Stop` when past the range end or the
-    /// consumer hung up.
-    fn apply(&mut self, step: Step) -> Result<Flow> {
+    /// consumer hung up. While the window seek is not accepted nothing is
+    /// sent, and a late first frame returns `Flow::Retreat`.
+    fn apply(&mut self, mut step: Step) -> Result<Flow> {
+        if let Some(landing) = &mut self.landing {
+            landing.dropped.append(&mut step.dropped);
+            let Some(first) = step.first else {
+                return Ok(Flow::Continue);
+            };
+            if landing.is_late(first) {
+                return Ok(Flow::Retreat);
+            }
+            step.dropped = std::mem::take(&mut landing.dropped);
+            self.landing = None;
+        }
         for unplaced in step.dropped {
             let msg = Msg::Dropped {
                 ts: unplaced.ts,

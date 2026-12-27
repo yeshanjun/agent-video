@@ -14,7 +14,7 @@ use agent_video_core::event::{Discard, Event, EventSink};
 use agent_video_core::media::Stop;
 use agent_video_core::media::audio::{AudioChunk, AudioSamples, WHISPER_SAMPLE_RATE};
 use agent_video_core::media::clip::{Recording, record_clip};
-use agent_video_core::media::decode::{FrameSource, SampleSpec};
+use agent_video_core::media::decode::{FrameSource, RgbFrame, SampleSpec};
 use agent_video_core::pipeline::{self, OutputSink, SubtitleSource, Window};
 use agent_video_core::probe;
 use agent_video_core::source::Source;
@@ -226,6 +226,116 @@ fn window_bounds_every_timestamp() {
             assert!(inside(ts), "key frame at {ts}s falls inside the window");
         }
     }
+}
+
+/// Every frame of `media` from `start` to `end`, with its pixels.
+fn frames_between(media: &Path, start: f32, end: f32, events: &dyn EventSink) -> Vec<RgbFrame> {
+    let spec = SampleSpec::Fps {
+        fps: 100.0,
+        start,
+        end: Some(end),
+    };
+    let mut stream =
+        FrameSource::open(&source_of(media), spec, 64, None, events).expect("the window opens");
+    let mut frames = Vec::new();
+    while let Some(frame) = stream.next_frame().expect("the window decodes") {
+        frames.push(frame);
+    }
+    frames
+}
+
+/// A TS seek lands on any packet, so its first decodable frame is often past
+/// the window. The full read of the same file is the judge.
+#[test]
+fn a_window_holds_what_a_full_read_shows_there() {
+    struct Quiet;
+    impl EventSink for Quiet {
+        fn event(&self, event: Event<'_>) {
+            panic!("a clean file is read without a warning: {event:?}");
+        }
+    }
+    let encodes: [&[&str]; 3] = [
+        &["-bf", "0"],
+        &["-bf", "3"],
+        &["-bf", "3", "-x264-params", "open-gop=1:b-adapt=0"],
+    ];
+    for name in ["clock.ts", "clock.mp4", "clock.mkv"] {
+        for offset in [0, 10] {
+            for x264 in encodes {
+                let fx =
+                    require_fixture!(support::fixtures::offset_clock(name, offset, false, x264));
+                let case = format!("{name}, offset {offset}, {x264:?}");
+                let all = frames_between(&fx.media, 0.0, 100.0, &Quiet);
+                assert_eq!(all.len(), 60, "{case}: the full read");
+                for (start, end) in [
+                    (0.25, 1.0),
+                    (1.75, 2.5),
+                    (1.95, 2.5),
+                    (2.0, 2.5),
+                    (2.5, 5.5),
+                    (3.0, 4.0),
+                    (5.75, 7.0),
+                ] {
+                    let window = frames_between(&fx.media, start, end, &Quiet);
+                    let expected: Vec<_> = all
+                        .iter()
+                        .filter(|f| (start - 0.001..end).contains(&f.ts.get()))
+                        .collect();
+                    let times = |frames: &[&RgbFrame]| -> Vec<f32> {
+                        frames.iter().map(|f| f.ts.get()).collect()
+                    };
+                    assert_eq!(
+                        times(&window.iter().collect::<Vec<_>>()),
+                        times(&expected),
+                        "{case}: the times of {start}-{end}"
+                    );
+                    for (got, want) in window.iter().zip(expected) {
+                        assert!(
+                            got.rgb == want.rgb,
+                            "{case}: the picture at {} of {start}-{end}",
+                            want.ts.get()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn counts_the_duration_from_the_first_picture() {
+    let probed = |media: &Path| {
+        probe::probe_duration(&source_of(media), &Stop::new()).expect("the fixture has a duration")
+    };
+    for name in ["clock.mp4", "clock.ts", "clock.mkv", "clock.nut"] {
+        for offset in [0, 10] {
+            for sound in [false, true] {
+                let fx =
+                    require_fixture!(support::fixtures::offset_clock(name, offset, sound, &[]));
+                let duration = probed(&fx.media);
+                assert!(
+                    (duration - fx.duration).abs() < 0.3,
+                    "{name}, offset {offset}, sound {sound}: {duration} of {}",
+                    fx.duration
+                );
+            }
+        }
+    }
+
+    // mkvmerge writes a length where FFmpeg writes the end time.
+    let fx = require_fixture!(support::fixtures::offset_clock("clock.mkv", 10, false, &[]));
+    let mut bytes = std::fs::read(&fx.media).expect("read the mkv");
+    let field = [&[0x44, 0x89, 0x88][..], &16_000_f64.to_be_bytes()].concat();
+    let at = bytes
+        .windows(field.len())
+        .position(|w| w == field)
+        .expect("a duration of 16000 ms");
+    bytes[at + 3..at + field.len()].copy_from_slice(&6_000_f64.to_be_bytes());
+    let dir = support::fresh_output_dir("mkvmerge-duration");
+    std::fs::create_dir_all(&*dir).expect("create the directory");
+    let media = dir.join("clock.mkv");
+    std::fs::write(&media, bytes).expect("write the mkv");
+    assert_eq!(probed(&media), 6.0);
 }
 
 #[test]
@@ -896,9 +1006,10 @@ fn displays_rotated_and_mirrored_corners_in_their_declared_positions() {
     for (rotation, hflip, vflip, dimensions, corners) in cases {
         let fx = require_fixture!(support::fixtures::display_oriented(rotation, hflip, vflip));
         let case = format!("rotation={rotation}, hflip={hflip}, vflip={vflip}");
-        let input = agent_video_core::media::open_input(&source_of(&fx.media), &Stop::new(), &[])
-            .expect("probe input");
-        let summary = agent_video_core::media::summarize_input(&input, &source_of(&fx.media))
+        let mut input =
+            agent_video_core::media::open_input(&source_of(&fx.media), &Stop::new(), &[])
+                .expect("probe input");
+        let summary = agent_video_core::media::summarize_input(&mut input, &source_of(&fx.media))
             .expect("probe orientation");
         assert_eq!(
             (summary.width, summary.height),
@@ -940,9 +1051,9 @@ fn displays_rotated_and_mirrored_corners_in_their_declared_positions() {
 #[test]
 fn rejects_unsupported_display_rotation_instead_of_returning_sideways_pixels() {
     let fx = require_fixture!(support::fixtures::display_oriented(45, false, false));
-    let input = agent_video_core::media::open_input(&source_of(&fx.media), &Stop::new(), &[])
+    let mut input = agent_video_core::media::open_input(&source_of(&fx.media), &Stop::new(), &[])
         .expect("probe input");
-    let error = agent_video_core::media::summarize_input(&input, &source_of(&fx.media))
+    let error = agent_video_core::media::summarize_input(&mut input, &source_of(&fx.media))
         .expect_err("probe rejects unsupported rotation");
     assert_eq!(error.code, agent_video_core::error::ErrorCode::DecodeFailed);
     let error = FrameSource::open(

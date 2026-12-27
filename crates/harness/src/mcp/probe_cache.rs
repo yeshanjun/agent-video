@@ -42,11 +42,13 @@ struct ProbeDoc {
     probe: ProbeSummary,
 }
 
+// Bumped to 3: older documents counted the time before the first picture into
+// the duration of some files (such as an mkv whose clock starts at 10 s).
 // Bumped to 2: v1 documents baked path-dependent sidecar lines into the
 // content-keyed summary, so a moved file could advertise a stale sidecar
 // for the cache lifetime. v2 documents carry embedded tracks only;
 // sidecars are rescanned live on every lookup.
-const PROBE_DOC_VERSION: u32 = 2;
+const PROBE_DOC_VERSION: u32 = 3;
 
 fn parse_probe_doc(text: &str) -> Option<ProbeSummary> {
     serde_json::from_str::<ProbeDoc>(text)

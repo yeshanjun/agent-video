@@ -129,7 +129,7 @@ impl AudioSamples {
         let decoder = decoder
             .audio()
             .map_err(|e| super::decode_error("opening audio decoder", e))?;
-        let duration = super::duration_seconds(&ictx, source).ok();
+        let duration = super::declared_seconds(&ictx, source).ok();
         Ok(Some(Self {
             ictx,
             stream_index,

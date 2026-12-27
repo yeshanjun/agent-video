@@ -476,12 +476,14 @@ pub fn best_video_stream(
     })
 }
 
-/// Container duration in seconds.
+/// The duration the container declares, in seconds, from its header alone.
 ///
-/// Prefers the container header (`AVFormatContext.duration`), falling back to
-/// the best video stream's own duration. A container that reports neither
-/// (fragmented MP4, raw streams) yields an input-decade error.
-pub fn duration_seconds(ictx: &ffmpeg::format::context::Input, source: &Source) -> Result<f32> {
+/// It says how much time the file spans, not where on the frame clock it
+/// ends: see [`duration_seconds`] for that. Prefers the container header
+/// (`AVFormatContext.duration`), falling back to the best video stream's own
+/// duration. A container that reports neither (fragmented MP4, raw streams)
+/// yields an input-decade error.
+pub fn declared_seconds(ictx: &ffmpeg::format::context::Input, source: &Source) -> Result<f32> {
     let container = ictx.duration();
     if container > 0 {
         return Ok(container as f64 as f32 / ffmpeg::ffi::AV_TIME_BASE as f32);
@@ -498,6 +500,86 @@ pub fn duration_seconds(ictx: &ffmpeg::format::context::Input, source: &Source) 
         "the container reports no duration (fragmented or raw stream?)",
     )
     .with_context(ErrorContext::default().with_input(source.as_path())))
+}
+
+/// A container that starts later than this (seconds) gets its end checked;
+/// see [`duration_seconds`]. Below it, the two readings of a declared
+/// duration differ by less than one sampling step.
+const LATE_START: f64 = 1.0;
+
+/// Length of the video in seconds, on the clock of its frame times: from the
+/// first picture to the end of the container's last track.
+///
+/// Containers disagree on what they declare when their clock does not start
+/// at 0. MP4 and TS state a length; FFmpeg's Matroska, NUT and ASF state the
+/// time at which the file ends, while mkvmerge writes a length into the same
+/// Matroska field. The format therefore cannot tell, and the last packets do.
+///
+/// Reading them moves `ictx`: call this after everything else is read.
+pub fn duration_seconds(ictx: &mut InterruptibleInput, source: &Source) -> Result<f32> {
+    use ffmpeg::ffi::{AV_NOPTS_VALUE, AV_TIME_BASE};
+
+    let declared = declared_seconds(ictx, source)?;
+    if ictx.duration() <= 0 || ictx.streams().best(ffmpeg::media::Type::Video).is_none() {
+        // The video stream's own length, or no picture to count from.
+        return Ok(declared);
+    }
+    // SAFETY: a plain read of a field that libav filled in at open.
+    let start = unsafe { (*ictx.as_ptr()).start_time };
+    let start = if start == AV_NOPTS_VALUE {
+        0.0
+    } else {
+        start as f64 / f64::from(AV_TIME_BASE)
+    };
+    let span = f64::from(declared);
+    let states_end = start >= LATE_START
+        && last_packet_end(ictx, start + span)
+            .is_some_and(|end| (end - span).abs() < (end - (start + span)).abs());
+    let end = if states_end { span } else { start + span };
+    let length = end - Timeline::from_input(ictx).origin;
+    // A corrupt video origin can lie past the end; the header is then the
+    // better answer.
+    Ok(if length > 0.0 {
+        length as f32
+    } else {
+        declared
+    })
+}
+
+/// Where the sound or picture that ends last does so, in seconds on the
+/// container's own clock, from the packets after the last seek point before
+/// `latest`. `None` when they cannot be read.
+fn last_packet_end(ictx: &mut InterruptibleInput, latest: f64) -> Option<f64> {
+    use ffmpeg::media::Type;
+
+    let time_bases: Vec<Option<f64>> = ictx
+        .streams()
+        .map(|s| {
+            matches!(s.parameters().medium(), Type::Audio | Type::Video)
+                .then(|| f64::from(s.time_base()))
+        })
+        .collect();
+    let latest = (latest * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
+    ictx.seek(latest, ..latest).ok()?;
+    let mut packet = ffmpeg::Packet::empty();
+    let mut budget = ErrorBudget::new("reading the last packets");
+    let mut end: Option<f64> = None;
+    loop {
+        match ictx.read_packet(&mut packet) {
+            Ok(()) => budget.ok(),
+            Err(ffmpeg::Error::Eof) => return end,
+            Err(ffmpeg::Error::Exit) => return None,
+            Err(e) => {
+                budget.fail(e).ok()?;
+                continue;
+            }
+        }
+        let time_base = time_bases.get(packet.stream()).copied().flatten();
+        if let (Some(time_base), Some(ts)) = (time_base, packet.pts().or(packet.dts())) {
+            let at = (ts + packet.duration()) as f64 * time_base;
+            end = Some(end.map_or(at, |end| end.max(at)));
+        }
+    }
 }
 
 /// Per-track timeline coverage, for post-download integrity checks.
@@ -519,7 +601,7 @@ pub struct StreamCoverage {
 /// header reads on a stalled source; see [`open_input`].
 pub fn stream_coverage(source: &Source, stop: &Stop) -> Result<StreamCoverage> {
     let ictx = open_input(source, stop, &[])?;
-    let container_seconds = f64::from(duration_seconds(&ictx, source)?);
+    let container_seconds = f64::from(declared_seconds(&ictx, source)?);
     let track = |ty: ffmpeg::media::Type| -> Option<f64> {
         let stream = ictx.streams().best(ty)?;
         let d = stream.duration();
@@ -537,11 +619,12 @@ pub fn stream_coverage(source: &Source, stop: &Stop) -> Result<StreamCoverage> {
 }
 
 /// Container-level facts for the probe surface: dimensions, duration,
-/// container name, and subtitle tracks. Reading this decodes no pixels —
-/// it is all header data, cheap even over http(s).
+/// container name, and subtitle tracks. Reading this decodes no pixels. It
+/// is header data, cheap even over http(s), plus the last packets of a file
+/// that starts late (see [`duration_seconds`]).
 #[derive(Debug, Clone)]
 pub struct MediaSummary {
-    /// Seconds, from the container header.
+    /// Seconds from the first picture; see [`duration_seconds`].
     pub duration: f32,
     pub width: u32,
     pub height: u32,
@@ -559,18 +642,14 @@ pub struct SubtitleTrackSummary {
     pub codec: String,
 }
 
-/// Summarize an already-open container; see [`MediaSummary`].
+/// Summarize an already-open container; see [`MediaSummary`]. This may move
+/// the read position.
 ///
 /// Fails when the container has no video stream with usable dimensions or
 /// reports no duration — the callers' contract is "this is a watchable
 /// video", so both are input-decade errors.
-pub fn summarize_input(
-    ictx: &ffmpeg::format::context::Input,
-    source: &Source,
-) -> Result<MediaSummary> {
+pub fn summarize_input(ictx: &mut InterruptibleInput, source: &Source) -> Result<MediaSummary> {
     use ffmpeg::codec::context::Context as CodecContext;
-
-    let duration = duration_seconds(ictx, source)?;
 
     let stream = ictx
         .streams()
@@ -626,11 +705,12 @@ pub fn summarize_input(
         _ => (video.width(), video.height()),
     };
 
+    let container = ictx.format().name().to_string();
     Ok(MediaSummary {
-        duration,
+        duration: duration_seconds(ictx, source)?,
         width,
         height,
-        container: ictx.format().name().to_string(),
+        container,
         subtitle_tracks,
     })
 }

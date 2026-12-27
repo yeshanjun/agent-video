@@ -90,6 +90,32 @@ pub fn fixed_gop(duration: f32, fps: u32, gop: u32) -> Option<Fixture> {
     })
 }
 
+/// Six seconds of a small moving pattern at 10 fps with a keyframe every two
+/// seconds, on a container clock that starts `offset` seconds late. `sound`
+/// adds a tone that plays for eight seconds. The extension of `name` picks the
+/// container; `x264` has more encoder options, such as `&["-bf", "3"]`.
+pub fn offset_clock(name: &str, offset: u32, sound: bool, x264: &[&str]) -> Option<Fixture> {
+    require_ffmpeg()?;
+    let mut args = strings(&["-f", "lavfi", "-i"]);
+    args.push("testsrc2=duration=6:size=128x72:rate=10".into());
+    if sound {
+        args.extend(strings(&["-f", "lavfi", "-i", "sine=duration=8"]));
+        args.extend(strings(&["-c:a", "aac"]));
+    }
+    args.extend(strings(&["-c:v", "libx264", "-g", "20"]));
+    args.extend(strings(&["-sc_threshold", "0", "-pix_fmt", "yuv420p"]));
+    args.extend(strings(x264));
+    args.extend(strings(&["-output_ts_offset", &offset.to_string(), name]));
+    let dir = cached("offset-clock", &args, &[name], |scratch| {
+        run_ffmpeg(scratch, &args);
+    });
+    Some(Fixture {
+        media: dir.join(name),
+        sidecar: None,
+        duration: if sound { 8.0 } else { 6.0 },
+    })
+}
+
 /// Nine seconds that show something only between seconds 3 and 6; black before
 /// and after.
 pub fn framed_by_black() -> Option<Fixture> {
