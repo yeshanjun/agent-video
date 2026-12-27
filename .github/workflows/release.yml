@@ -1,14 +1,15 @@
 name: release
 
-# A tag builds and publishes. A run by hand builds every platform the same way
-# and publishes nothing; the npm binaries are in the artifacts of the run.
+# A tag builds and publishes. A run by hand builds and packs every platform the
+# same way and publishes nothing; the archives and the npm binaries are in the
+# artifacts of the run.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Everything else needs this job, so nothing is uploaded before the tag, the
@@ -16,8 +17,6 @@ jobs:
   check:
     # Same image and packages as the test job in ci.yml.
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -223,7 +222,12 @@ jobs:
           Compress-Archive -Path "$stage/*" `
             -DestinationPath "agent-video-v${{ needs.check.outputs.version }}-${{ matrix.target }}.zip"
 
-      # Raw binary for the npm publish job (exec bit is restored there). The
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: agent-video-v*
+          if-no-files-found: error
+      # Raw binary for the npm packages (exec bit is restored there). The
       # Windows artifact is the staged exe + FFmpeg DLLs, which must travel
       # together into the npm package's bin/.
       - uses: actions/upload-artifact@v4
@@ -239,20 +243,16 @@ jobs:
           path: stage/agent-video/*
           if-no-files-found: error
 
-      - uses: softprops/action-gh-release@v2
-        if: github.event_name == 'push'
-        with:
-          files: |
-            agent-video-*.tar.gz
-            agent-video-*.zip
-
-  publish-npm:
+  # Needs the whole matrix, so users never see a part of a release. After a
+  # failure, "Re-run failed jobs" goes on with the artifacts that are there.
+  publish:
     needs: [check, build]
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write # the GitHub release
       id-token: write # npm --provenance
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -264,36 +264,54 @@ jobs:
         with:
           path: artifacts
 
-      - name: Generate and publish platform packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # These two steps stop on a missing file. They are the last ones of a run
+      # by hand.
+      - name: Check the archives
         run: |
-          version="${{ needs.check.outputs.version }}"
+          for build in \
+            aarch64-apple-darwin.tar.gz \
+            aarch64-unknown-linux-gnu.tar.gz \
+            aarch64-unknown-linux-musl-static.tar.gz \
+            x86_64-pc-windows-msvc.zip \
+            x86_64-unknown-linux-gnu.tar.gz \
+            x86_64-unknown-linux-musl-static.tar.gz; do
+            ls -l artifacts/archive-*/"agent-video-v$VERSION-$build"
+          done
+      # The CLI exact-pins the platform packages, and the pins are injected
+      # here rather than committed so local installs never depend on published
+      # versions existing. The CLI is a pure distribution shell (one .mjs), so
+      # no install or build before publish.
+      - name: Generate the npm packages
+        run: |
           for platform in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
-            node scripts/npm-platform.mjs "$platform" "$version" \
+            node scripts/npm-platform.mjs "$platform" "$VERSION" \
               "artifacts/bin-$platform" "dist/$platform"
-            npm publish "./dist/$platform" --provenance --access public
+            (cd packages/harness && npm pkg set "optionalDependencies.@agent-video/$platform=$VERSION")
           done
 
-      # After the platform packages: the CLI exact-pins them, and the pins
-      # are injected here rather than committed so local installs never
-      # depend on published versions existing. The CLI is a pure
-      # distribution shell (one .mjs), so no install or build before publish.
-      - name: Publish CLI
-        working-directory: packages/harness
+      # The release stays a draft until every file is uploaded.
+      - uses: softprops/action-gh-release@v2
+        if: github.event_name == 'push'
+        with:
+          files: artifacts/archive-*/*
+          fail_on_unmatched_files: true
+
+      # In the order in which they pin each other: the platform packages, the
+      # CLI, and the pi package (thin MCP client extension), whose pin comes
+      # from gen-surfaces.
+      - name: Publish to npm
+        if: github.event_name == 'push'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          version="${{ needs.check.outputs.version }}"
-          for platform in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
-            npm pkg set "optionalDependencies.@agent-video/$platform=$version"
+          for package in dist/{linux-x64,linux-arm64,darwin-arm64,win32-x64} packages/harness surfaces/pi; do
+            id="$(jq -r '"\(.name)@\(.version)"' "$package/package.json")"
+            # npm never takes a version twice, so a second run skips it. npm
+            # view shows a new one only after some minutes; a run before that
+            # fails here without harm, and a later one goes on.
+            if [ -n "$(npm view "$id" version 2>/dev/null)" ]; then
+              echo "$id is on npm already"
+            else
+              npm publish "./$package" --provenance --access public
+            fi
           done
-          npm publish --provenance --access public
-
-      # The pi package (thin MCP client extension) pins @agent-video/cli at
-      # the same version via gen-surfaces, so it publishes last.
-      - name: Publish pi package
-        working-directory: surfaces/pi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public
