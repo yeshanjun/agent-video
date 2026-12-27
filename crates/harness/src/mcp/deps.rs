@@ -175,9 +175,9 @@ pub struct ServerDeps {
     /// [`TRANSCRIBE_WAIT`] in production; a field so tests can shrink it.
     pub transcribe_wait: Duration,
     pub prober: Box<dyn FileProber>,
-    pub fetcher: Box<dyn UrlFetcher>,
-    pub whisper: Box<dyn Whisper>,
-    pub core: Box<dyn CoreRunner>,
+    pub fetcher: Arc<dyn UrlFetcher>,
+    pub whisper: Arc<dyn Whisper>,
+    pub core: Arc<dyn CoreRunner>,
     /// The egress policy relay, bound lazily on first URL use so a
     /// local-file-only session never opens a listener. See [`ServerDeps::relay`].
     pub(crate) relay: RelaySlot,
@@ -239,9 +239,9 @@ impl ServerDeps {
             transcriptions: KeyedGate::default(),
             transcribe_wait: TRANSCRIBE_WAIT,
             prober: Box::new(RealProber),
-            fetcher: Box::new(RealFetcher),
-            whisper: Box::new(RealWhisper),
-            core: Box::new(SelfSpawn),
+            fetcher: Arc::new(RealFetcher),
+            whisper: Arc::new(RealWhisper),
+            core: Arc::new(SelfSpawn),
             relay: RelaySlot::new(),
             config,
         }

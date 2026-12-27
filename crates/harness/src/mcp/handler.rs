@@ -1036,8 +1036,8 @@ mod tests {
         config(&mut env).network.allow_private_hosts = true;
         let restart = |env: &mut TestEnv| {
             let mut deps = ServerDeps::production(env.deps.config.clone());
-            deps.core = Box::new(Arc::clone(&env.core));
-            deps.whisper = Box::new(Arc::clone(&env.whisper));
+            deps.core = env.core.clone();
+            deps.whisper = env.whisper.clone();
             env.deps = Arc::new(deps);
         };
         restart(&mut env);
