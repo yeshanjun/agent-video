@@ -2,9 +2,10 @@
 //! Per-chunk processing: score → select → layout → compose.
 
 use super::chunker::Chunk;
+use crate::config::Config;
 use crate::error::Result;
 use crate::types::{
-    Aspect, GridDraft, GridPosition, KeyFrameMeta, LayoutKind, SceneDiff, ScoredFrame, TimeRange,
+    Aspect, GridDraft, GridPosition, KeyFrameMeta, LayoutKind, ScoredFrame, TimeRange,
 };
 use crate::{compose, layout, score};
 
@@ -20,51 +21,36 @@ pub struct GridResult {
     pub draft: GridDraft,
 }
 
-/// Everything a chunk worker needs, copied per job: canvas geometry, source
-/// aspect, scoring weights, and render knobs.
-#[derive(Clone, Copy)]
-pub struct ProcessChunkEnv {
-    /// Canvas geometry for layout.
-    pub spec: crate::types::CanvasSpec,
-    /// Source frame aspect ratio.
-    pub aspect: Aspect,
-    /// Scoring dimension weights.
-    pub weights: score::Weights,
-    /// Floor under the span-derived minimum selection gap, in seconds.
-    pub min_gap_floor: f32,
-    /// JPEG output quality.
-    pub jpeg_quality: u8,
-    /// Hero frame border thickness in pixels.
-    pub hero_border_px: u32,
-    /// Minimum raw scene difference for a frame to qualify as a hero.
-    pub hero_scene_diff: SceneDiff,
-    /// Cap on hero frames per grid.
-    pub max_heroes: usize,
-}
-
 /// Score, select, lay out, and compose one chunk into a grid.
 pub fn process_chunk(
     ci: usize,
     Chunk { frames, prev_tail }: Chunk,
-    env: ProcessChunkEnv,
+    cfg: &Config,
+    aspect: Aspect,
 ) -> Result<GridResult> {
-    let mut chunk = score::score_frames(frames, &env.weights, prev_tail.as_deref());
+    let mut chunk = score::score_frames(frames, &cfg.weights(), prev_tail.as_deref());
 
-    // Derived here rather than stored in env, so it cannot drift from inputs.
-    let capacity = layout::grid_capacity(&env.spec, env.aspect);
+    let spec = cfg.canvas_spec();
+    let capacity = layout::grid_capacity(&spec, aspect);
     let span = chunk_span(&chunk);
-    let min_gap = (0.5 * span / capacity as f32).max(env.min_gap_floor);
+    let min_gap = (0.5 * span / capacity as f32).max(cfg.min_gap());
     let slots = score::Slots::new(&chunk, capacity);
     let selected = score::select_top_k(&chunk, capacity, min_gap);
     let mut picked = extract_selected(&mut chunk, selected);
 
     // A hero occupies ~4 cells of area, so only capacity/4 heroes ever fit
     // regardless of the configured cap (which is 0 when heroes are disabled).
-    let hero_budget = (capacity / 4).min(env.max_heroes);
-    let mut heroes = score::pick_heroes(&picked, hero_budget, env.hero_scene_diff);
-    let lay = evict_for_heroes(&mut picked, &mut heroes, &slots, env.aspect, &env.spec);
+    let hero_budget = (capacity / 4).min(cfg.max_heroes());
+    let mut heroes = score::pick_heroes(&picked, hero_budget, cfg.hero_scene_diff());
+    let lay = evict_for_heroes(&mut picked, &mut heroes, &slots, aspect, &spec);
 
-    let jpeg = compose::render(&picked, &lay, &heroes, env.jpeg_quality, env.hero_border_px)?;
+    let jpeg = compose::render(
+        &picked,
+        &lay,
+        &heroes,
+        cfg.jpeg_quality(),
+        cfg.hero_border_px(),
+    )?;
     let draft = build_grid_draft(&picked, &heroes, lay.template);
 
     Ok(GridResult { ci, jpeg, draft })

@@ -13,7 +13,7 @@ use std::num::NonZeroUsize;
 
 use super::blank::BlankFilter;
 use super::candidates::HashedFrame;
-use super::chunk::{GridResult, ProcessChunkEnv, process_chunk};
+use super::chunk::{GridResult, process_chunk};
 use super::chunker::{Chunk, Chunker};
 use super::jobs::OrderedJobs;
 use super::output::OutputSession;
@@ -36,7 +36,7 @@ pub struct ProcessState<'a> {
     /// caller's thread and may block on job completions, so they must never
     /// execute on a pool thread — a single-thread pool would deadlock.
     pool: &'a rayon::ThreadPool,
-    env: ProcessChunkEnv,
+    aspect: Aspect,
     /// Groups only the frames admitted by dedup.
     chunker: Chunker,
     blanks: BlankFilter,
@@ -69,16 +69,7 @@ impl<'a> ProcessState<'a> {
             cfg,
             session,
             pool,
-            env: ProcessChunkEnv {
-                spec: cfg.canvas_spec(),
-                aspect: Aspect::SQUARE,
-                weights: cfg.weights(),
-                min_gap_floor: cfg.min_gap(),
-                jpeg_quality: cfg.jpeg_quality(),
-                hero_border_px: cfg.hero_border_px(),
-                hero_scene_diff: cfg.hero_scene_diff(),
-                max_heroes: cfg.max_heroes(),
-            },
+            aspect: Aspect::SQUARE,
             chunker: Chunker::new(cfg.chunk_seconds()),
             blanks: BlankFilter::default(),
             deduper: Deduper::new(cfg.hash_threshold(), cfg.dedup_window()),
@@ -100,7 +91,7 @@ impl<'a> ProcessState<'a> {
     /// Update the source aspect ratio once the decoder reports it; grid
     /// capacity is re-derived from it on demand.
     pub fn set_aspect(&mut self, aspect: Aspect) {
-        self.env.aspect = aspect;
+        self.aspect = aspect;
     }
 
     /// Observe a sample before independently selecting grid candidates.
@@ -155,7 +146,7 @@ impl<'a> ProcessState<'a> {
     /// Current grid capacity: how many carried frames fill one grid. Cheap
     /// and derived on demand because `set_aspect` can change it mid-run.
     fn capacity(&self) -> usize {
-        layout::grid_capacity(&self.env.spec, self.env.aspect)
+        layout::grid_capacity(&self.cfg.canvas_spec(), self.aspect)
     }
 
     /// Render the anchor of a continuous run over its observed time range.
@@ -184,10 +175,10 @@ impl<'a> ProcessState<'a> {
         // `jobs` enforces the in-flight cap here: one batch can seal several
         // chunks, so waiting for room at the spawn boundary is what bounds
         // buffered chunks.
-        let env = self.env;
+        let (cfg, aspect) = (*self.cfg, self.aspect);
         for outcome in self
             .jobs
-            .spawn(self.pool, move |ci| process_chunk(ci, chunk, env))
+            .spawn(self.pool, move |ci| process_chunk(ci, chunk, &cfg, aspect))
         {
             self.emit_grid(outcome)?;
         }
