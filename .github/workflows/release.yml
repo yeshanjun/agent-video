@@ -181,11 +181,9 @@ jobs:
           ./scripts/smoke-static.sh ${{ matrix.smoke_cpu }}
       - name: Build (dynamic, Linux)
         if: matrix.variant == 'dynamic' && runner.os == 'Linux'
-        env:
-          # Env RUSTFLAGS replaces .cargo/config.toml's cfg rustflags, so the
-          # x86-64-v3 baseline must be restated here.
-          RUSTFLAGS: ${{ contains(matrix.target, 'x86_64') && '-C target-cpu=x86-64-v3' || '' }}
-        run: cargo build --release
+        # Pack relative relocations in the final PIE. The trixie release
+        # already requires a newer glibc than RELR's 2.36; local builds may not.
+        run: cargo rustc --release --locked -p agent-video -- -C link-arg=-Wl,-z,pack-relative-relocs
       - name: Build (dynamic, macOS)
         if: matrix.variant == 'dynamic' && runner.os == 'macOS'
         run: cargo build --release
