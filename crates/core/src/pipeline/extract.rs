@@ -54,23 +54,22 @@ pub fn extract_range(
     events: &dyn EventSink,
 ) -> Result<()> {
     super::validate_input(input)?;
+    let session = OutputSession::open(sink, &super::run_inputs(input, subs))?;
     // Before the expensive sampling pass: subtitle errors must fail fast,
     // not after all the CPU and IO have been spent.
     let subs = Subtitles::resolve(input, subs, stop, events)?;
-    run(input, sink, cfg, range, subs.as_ref(), events)
+    run(input, session, cfg, range, subs.as_ref(), events)
 }
 
 /// The decode-and-compose pass of [`extract_range`].
 fn run(
     input: &Source,
-    sink: OutputSink<'_>,
+    session: OutputSession<'_>,
     cfg: &Config,
     range: TimeRange,
     subs: Option<&Subtitles>,
     events: &dyn EventSink,
 ) -> Result<()> {
-    let session = OutputSession::open(sink)?;
-
     let fps = cfg.extract_fps();
     // `extract` exposes no --threads flag; the decoder auto-sizes its pool.
     let stream = sample::stream_range(
@@ -193,7 +192,7 @@ fn run(
     );
 
     // No subtitles.txt: the range-sliced cues already travel in the metadata.
-    session.commit(&meta, None, events)?;
+    session.commit(meta, None, events)?;
 
     Ok(())
 }

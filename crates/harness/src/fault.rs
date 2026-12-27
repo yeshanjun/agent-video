@@ -56,8 +56,10 @@ impl FaultKind {
             ErrorCode::InvalidProfile | ErrorCode::InvalidRange | ErrorCode::InvalidConfig => {
                 FaultKind::Internal
             }
-            // Filesystem refusals on the output side.
-            ErrorCode::OutputDirCreate | ErrorCode::OutputWriteFailed => FaultKind::Environment,
+            // Refusals on the output side.
+            ErrorCode::OutputDirCreate
+            | ErrorCode::OutputWriteFailed
+            | ErrorCode::OutputDirRefused => FaultKind::Environment,
         }
     }
 

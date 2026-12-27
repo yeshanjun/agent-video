@@ -9,6 +9,7 @@
 mod support;
 
 use agent_video_core::config::Overrides;
+use agent_video_core::error::{Error, ErrorCode};
 use agent_video_core::event::{Discard, Event, EventSink};
 use agent_video_core::media::Stop;
 use agent_video_core::media::audio::{AudioChunk, AudioSamples, WHISPER_SAMPLE_RATE};
@@ -398,6 +399,153 @@ fn extracts_single_valid_jpeg_grid() {
         bytes.ends_with(&[0xff, 0xd9]),
         "grid image ends with the JPEG EOI marker"
     );
+}
+
+fn extract_into(dir: &Path, media: &Path, subs: SubtitleSource<'_>) -> Result<(), Error> {
+    pipeline::extract_range(
+        &source_of(media),
+        OutputSink::Files(dir),
+        &support::config(1024, Overrides::default()),
+        TimeRange::new(0.0, 3.0).expect("valid range"),
+        subs,
+        &Stop::new(),
+        &Discard,
+    )
+}
+
+/// `process` with several grids.
+fn process_into(
+    dir: &Path,
+    media: &Path,
+    subs: SubtitleSource<'_>,
+    events: &dyn EventSink,
+) -> Result<(), Error> {
+    let overrides = Overrides {
+        base_fps: Some(1.0),
+        chunk_seconds: Some(2.0),
+        ..Default::default()
+    };
+    pipeline::process(
+        &source_of(media),
+        OutputSink::Files(dir),
+        &support::config(512, overrides),
+        pipeline::ProcessOpts {
+            threads: 0,
+            max_in_flight: pipeline::DEFAULT_IN_FLIGHT,
+            subs,
+            window: None,
+            stop: Stop::new(),
+            events,
+        },
+    )
+}
+
+/// The visible files in an output directory, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("output dir")
+        .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The user's files under the tool's own names: each refuses the directory
+/// and keeps its bytes. The subtitles one is an input of the run as well.
+#[test]
+fn refuses_a_directory_with_files_it_did_not_make() {
+    let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
+    let srt = std::fs::read(fx.sidecar.as_ref().expect("sidecar")).expect("read sidecar");
+    for (name, bytes) in [
+        ("subtitles.txt", srt.as_slice()),
+        ("grid_007.jpg", b"holiday"),
+        ("metadata.json", br#"{"title":"mine"}"#),
+    ] {
+        let dir = support::fresh_output_dir("refuses-foreign");
+        std::fs::create_dir_all(&*dir).expect("create dir");
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).expect("write the user's file");
+        let subs = match name {
+            "subtitles.txt" => SubtitleSource::File(&file),
+            _ => SubtitleSource::Auto,
+        };
+        for result in [
+            extract_into(&dir, &fx.media, subs),
+            process_into(&dir, &fx.media, subs, &Discard),
+        ] {
+            let refused = result.expect_err("the user's file is in the way");
+            assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+            assert!(refused.reason.contains(name), "{refused}");
+        }
+        assert_eq!(std::fs::read(&file).expect("still there"), bytes);
+        assert_eq!(listing(&dir), [name]);
+    }
+}
+
+#[test]
+fn a_rerun_replaces_exactly_what_the_last_run_made() {
+    let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
+    let sidecar = SubtitleSource::File(fx.sidecar.as_ref().expect("sidecar"));
+    let dir = support::fresh_output_dir("rerun");
+    std::fs::create_dir_all(&*dir).expect("create dir");
+    std::fs::write(dir.join("notes.txt"), b"mine").expect("write the user's file");
+
+    process_into(&dir, &fx.media, sidecar, &Discard).expect("first run");
+    let first = listing(&dir);
+    assert!(first.contains(&"grid_002.jpg".to_string()), "{first:?}");
+    assert!(first.contains(&"subtitles.txt".to_string()), "{first:?}");
+    process_into(&dir, &fx.media, sidecar, &Discard).expect("same run again");
+    assert_eq!(listing(&dir), first);
+
+    // The tool made this file, but the user asks to read it.
+    let own = dir.join("subtitles.txt");
+    let refused = extract_into(&dir, &fx.media, SubtitleSource::File(&own))
+        .expect_err("the run would remove its input");
+    assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+    assert_eq!(listing(&dir), first);
+
+    extract_into(&dir, &fx.media, SubtitleSource::Auto).expect("extract over process");
+    assert_eq!(
+        listing(&dir),
+        ["grid_extract.jpg", "metadata.json", "notes.txt"]
+    );
+}
+
+/// Starts a second run in the first one's directory, mid-run.
+#[test]
+fn a_second_run_in_a_busy_directory_fails_and_harms_nothing() {
+    struct Intruder<'a>(&'a Path, &'a Path, std::sync::Mutex<Vec<Error>>);
+    impl EventSink for Intruder<'_> {
+        fn event(&self, event: Event<'_>) {
+            if !matches!(event, Event::GridsWritten { .. }) {
+                let second = process_into(self.0, self.1, SubtitleSource::Auto, &Discard);
+                let mut refused = self.2.lock().expect("not poisoned");
+                refused.push(second.expect_err("the directory is taken"));
+            }
+        }
+    }
+
+    let fx = require_fixture!(support::fixtures::h264_talk(6.0));
+    let dir = support::fresh_output_dir("busy");
+    let intruder = Intruder(&dir, &fx.media, Default::default());
+    process_into(&dir, &fx.media, SubtitleSource::Auto, &intruder)
+        .expect("the first run is undisturbed");
+
+    let refused = intruder.2.into_inner().expect("not poisoned");
+    assert!(!refused.is_empty(), "a second run was tried");
+    for error in refused {
+        assert_eq!(error.code, ErrorCode::OutputDirRefused);
+        assert!(error.reason.contains(&dir.display().to_string()), "{error}");
+    }
+    for grid in support::read_metadata(&dir).grids {
+        let GridImage::File(name) = grid.image else {
+            panic!("file mode names a file");
+        };
+        assert!(dir.join(&name).exists(), "{name} was delivered");
+    }
+    process_into(&dir, &fx.media, SubtitleSource::Auto, &Discard)
+        .expect("the lock ends with the run");
 }
 
 #[test]

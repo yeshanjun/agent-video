@@ -76,6 +76,9 @@ error_codes! {
     // Output problems
     OutputDirCreate = 40 => "OUTPUT_DIR_CREATE",
     OutputWriteFailed = 41 => "OUTPUT_WRITE_FAILED",
+    /// The output directory holds a file no earlier run made, or belongs to
+    /// a run in progress.
+    OutputDirRefused = 42 => "OUTPUT_DIR_REFUSED",
 }
 
 impl ErrorCode {
