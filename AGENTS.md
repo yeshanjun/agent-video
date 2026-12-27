@@ -26,7 +26,7 @@ One test, then the whole check that CI runs (`cargo test` takes about 7 minutes 
 In `crates/harness/src`, in this order:
 1. `schema.rs`: `VideoArgs` and `bare`, the combinations that `intent` refuses (`RAW_EXCLUSIVE` too), the `Intent` or `GridSpec` that carries the value, and `video_input_schema`, whose texts the model reads. The messages that list arguments by name are written by hand.
 2. `mcp/wire.rs`: `coerce_args` parses by hand and names the right form in its error. It must also refuse a value that core would refuse: `minimum` in the schema checks nothing, and an error of core about its arguments reaches the model as `internal`, a bug of ours.
-3. `plan.rs`: `decide` picks core's `extract` for a short window and `process` for a long one. An argument for grids must reach both. `look.rs` holds the core flags that both take.
+3. `plan.rs`: `decide` picks core's `extract` for a short window without an explicit `strategy`, and `process` for everything else. An argument for grids must reach both. `look.rs` holds the core flags that both take.
 4. `mcp/live.rs`: `start` builds the call that gets a live capture. `..VideoArgs::bare(..)` there drops a new argument without an error; extend the test `a_pending_capture_is_had_by_the_call_that_it_names`.
 5. `crates/cli/src/main.rs`: `watch` offers the same choice as a flag and builds a `GridSpec`.
 6. `docs/protocol.md`, then the generated files.
@@ -43,7 +43,7 @@ Text of the skill outside the parameters is in `scripts/gen-surfaces.ts`. The re
 
 ## Media, downloads, cache
 - Two rules look alike: in `crates/core/src`, `pipeline/blank.rs` drops black frames; `score.rs` and `pipeline/chunk.rs` only keep a dark frame out of a large cell. Test a change through `process` and `extract`. Sample videos come from `crates/core/tests/support/fixtures.rs`.
-- A site is asked three times by yt-dlp: probe, video, subtitles. When the same URL must give another file than before, raise `RECIPE_VERSION` in `crates/harness/src/fetch.rs`; else the cache goes on with the old one. The same goes for a cached probe and `PROBE_DOC_VERSION` in `mcp/probe_cache.rs`.
+- For a site, yt-dlp runs once for the probe and once for the video; an analysis copy whose video lists a usable subtitle track takes a third run for that track. When the same URL must give another file than before, raise `RECIPE_VERSION` in `crates/harness/src/fetch.rs`; else the cache goes on with the old one. The same goes for a cached probe and `PROBE_DOC_VERSION` in `mcp/probe_cache.rs`.
 - Before you write a file that processes share, read `docs/shared-cache.md` and name the pattern in the module doc.
 
 ## Commit and release
