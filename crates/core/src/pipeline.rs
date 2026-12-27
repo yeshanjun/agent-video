@@ -28,6 +28,7 @@ use crate::config::Config;
 use crate::error::{Context as _, Error, ErrorCode, ErrorContext, Result};
 use crate::event::{Event, EventSink};
 use crate::media;
+use crate::media::decode::SampleSpec;
 use crate::probe::{KeyframeInfo, SampleStrategy};
 use crate::source::Source;
 use crate::subtitle::Subtitles;
@@ -219,30 +220,26 @@ fn open_stream<'a>(
     plan: &ResolvedPlan,
     window: Option<Window>,
 ) -> Result<sample::FrameStream<'a>> {
-    let (input, cfg, events) = (ctx.input, ctx.cfg, ctx.events);
-    match plan {
-        ResolvedPlan::FixedFps { .. } => match window {
-            Some(w) => {
-                events.event(Event::FixedFpsWindow {
-                    fps: cfg.base_fps(),
-                    start: w.start(),
-                    end: w.end(),
-                });
-                sample::stream_window(
-                    input,
-                    cfg.base_fps(),
-                    w.start(),
-                    w.end(),
-                    ctx.stream_params(),
-                )
-            }
-            None => {
-                events.event(Event::FixedFps {
-                    fps: cfg.base_fps(),
-                });
-                sample::stream_frames(input, cfg.base_fps(), ctx.stream_params())
-            }
-        },
+    let fps = ctx.cfg.base_fps();
+    let events = ctx.events;
+    let spec = match plan {
+        ResolvedPlan::FixedFps { .. } => {
+            let (start, end) = match window {
+                Some(w) => {
+                    events.event(Event::FixedFpsWindow {
+                        fps,
+                        start: w.start(),
+                        end: w.end(),
+                    });
+                    (w.start(), w.end())
+                }
+                None => {
+                    events.event(Event::FixedFps { fps });
+                    (0.0, None)
+                }
+            };
+            SampleSpec::Fps { fps, start, end }
+        }
         ResolvedPlan::Keyframes(info) => {
             events.event(Event::KeyframesMode {
                 count: info.count(),
@@ -250,25 +247,22 @@ fn open_stream<'a>(
                 mean_gap: info.mean_gap(),
                 max_gap: info.max_gap(),
             });
-            sample::stream_keyframes(input, ctx.stream_params())
+            SampleSpec::Keyframes
         }
-        ResolvedPlan::Adaptive(info) => adaptive_stream(ctx, info),
-    }
+        ResolvedPlan::Adaptive(info) => adaptive_spec(ctx.cfg, info, events),
+    };
+    ctx.stream_params().open(ctx.input, spec)
 }
 
-/// Build the adaptive sampling stream: keyframes everywhere, fixed-fps fill
-/// inside sparse regions, all from a single decode pass ([`SampleSpec::Mixed`]
-/// executes the plan; no per-region sub-streams to interleave).
-///
-/// [`SampleSpec::Mixed`]: crate::media::decode::SampleSpec::Mixed
-fn adaptive_stream<'a>(ctx: &RunCtx<'a>, info: &KeyframeInfo) -> Result<sample::FrameStream<'a>> {
-    let cfg = ctx.cfg;
+/// One pass over keyframes and the ordered, non-overlapping fill regions.
+fn adaptive_spec(cfg: &Config, info: &KeyframeInfo, events: &dyn EventSink) -> SampleSpec {
+    let fps = cfg.base_fps();
     let threshold = cfg.gap_threshold();
     let fill = merge_regions(
         info.sparse_regions(threshold),
         threshold.min(MAX_FILL_BRIDGE),
     );
-    ctx.events.event(Event::AdaptiveMode {
+    events.event(Event::AdaptiveMode {
         keyframes: info.count(),
         max_gap: info.max_gap(),
         sparse_regions: fill.len(),
@@ -279,19 +273,23 @@ fn adaptive_stream<'a>(ctx: &RunCtx<'a>, info: &KeyframeInfo) -> Result<sample::
     // packet anyway; a plain fixed-fps pass covers the same ground.
     let covered: f32 = fill.iter().map(TimeRange::duration).sum();
     if covered > 0.5 * info.duration {
-        ctx.events.event(Event::AdaptiveFallbackFixedFps {
+        events.event(Event::AdaptiveFallbackFixedFps {
             coverage_percent: 100.0 * covered / info.duration,
         });
-        return sample::stream_frames(ctx.input, cfg.base_fps(), ctx.stream_params());
+        return SampleSpec::Fps {
+            fps,
+            start: 0.0,
+            end: None,
+        };
     }
 
     for region in &fill {
-        ctx.events.event(Event::FillingSparseRegion {
+        events.event(Event::FillingSparseRegion {
             start: region.start(),
             end: region.end(),
         });
     }
-    sample::stream_mixed(ctx.input, cfg.base_fps(), fill, ctx.stream_params())
+    SampleSpec::Mixed { fps, fill }
 }
 
 /// Resolve the strategy against a window (`--from/--until`).

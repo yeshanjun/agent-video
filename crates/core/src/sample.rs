@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use crate::event::EventSink;
 use crate::media::decode::{FrameSource, SampleSpec};
 use crate::source::Source;
-use crate::types::{CandidateFrame, TimeRange};
+use crate::types::CandidateFrame;
 
 pub use crate::media::decode::RgbFrame;
 
@@ -42,7 +42,7 @@ pub struct StreamParams<'a> {
 }
 
 impl<'a> StreamParams<'a> {
-    fn open(&self, input: &Source, spec: SampleSpec) -> crate::error::Result<FrameStream<'a>> {
+    pub fn open(&self, input: &Source, spec: SampleSpec) -> crate::error::Result<FrameStream<'a>> {
         FrameSource::open(
             input,
             spec,
@@ -51,87 +51,6 @@ impl<'a> StreamParams<'a> {
             self.events,
         )
     }
-}
-
-/// Open a streaming extractor for the whole video at a fixed fps.
-pub fn stream_frames<'a>(
-    input: &Source,
-    fps: f32,
-    params: StreamParams<'a>,
-) -> crate::error::Result<FrameStream<'a>> {
-    params.open(
-        input,
-        SampleSpec::Fps {
-            fps,
-            start: 0.0,
-            end: None,
-        },
-    )
-}
-
-/// Open a streaming extractor for a time range at a fixed fps.
-///
-/// Timestamps produced by the stream are absolute (0-based at the stream
-/// start), not range-relative.
-pub fn stream_range<'a>(
-    input: &Source,
-    fps: f32,
-    range: TimeRange,
-    params: StreamParams<'a>,
-) -> crate::error::Result<FrameStream<'a>> {
-    params.open(
-        input,
-        SampleSpec::Fps {
-            fps,
-            start: range.start(),
-            end: Some(range.end()),
-        },
-    )
-}
-
-/// Open a streaming extractor from `start` to `end`, or to EOF when `end` is
-/// `None` — the `process --from/--until` window. Timestamps stay absolute.
-/// Decode-open diagnostics include a seek fallback, if any.
-///
-/// The window seek speaks the container clock, so it is exact only within
-/// the stream's first timeline segment; past a clock discontinuity the
-/// decode finds the window where the container clock says it is (see
-/// [`crate::media::decode`]'s module docs).
-pub fn stream_window<'a>(
-    input: &Source,
-    fps: f32,
-    start: f32,
-    end: Option<f32>,
-    params: StreamParams<'a>,
-) -> crate::error::Result<FrameStream<'a>> {
-    params.open(input, SampleSpec::Fps { fps, start, end })
-}
-
-/// Open the adaptive-plan extractor: keyframes everywhere, plus fixed-fps
-/// ticks inside each `fill` range, from a single decode pass.
-///
-/// `fill` must be ascending and non-overlapping — the invariant
-/// [`crate::probe::KeyframeInfo::sparse_regions`] provides and region merging
-/// preserves. One decoder emits the merged stream in presentation order, so
-/// downstream monotonicity needs no interleaving choreography.
-pub fn stream_mixed<'a>(
-    input: &Source,
-    fps: f32,
-    fill: Vec<TimeRange>,
-    params: StreamParams<'a>,
-) -> crate::error::Result<FrameStream<'a>> {
-    params.open(input, SampleSpec::Mixed { fps, fill })
-}
-
-/// Open a keyframe-only streaming extractor.
-///
-/// Only key packets reach the decoder, so this decodes I-frames exclusively.
-/// Each frame carries its own pts.
-pub fn stream_keyframes<'a>(
-    input: &Source,
-    params: StreamParams<'a>,
-) -> crate::error::Result<FrameStream<'a>> {
-    params.open(input, SampleSpec::Keyframes)
 }
 
 /// The decoded frame doubles as the composition RGB, so pre-scale to the

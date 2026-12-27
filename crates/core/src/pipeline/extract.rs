@@ -14,6 +14,7 @@ use image::GrayImage;
 use crate::config::Config;
 use crate::error::{Error, ErrorCode, ErrorContext, Result};
 use crate::event::EventSink;
+use crate::media::decode::SampleSpec;
 use crate::source::Source;
 use crate::subtitle::Subtitles;
 use crate::types::{
@@ -72,15 +73,18 @@ fn run(
 ) -> Result<()> {
     let fps = cfg.extract_fps();
     // `extract` exposes no --threads flag; the decoder auto-sizes its pool.
-    let stream = sample::stream_range(
+    let stream = sample::StreamParams {
+        cell_min_edge: cfg.min_frame_size(),
+        score_edge: cfg.score_edge(),
+        threads: None,
+        events,
+    }
+    .open(
         input,
-        fps,
-        range,
-        sample::StreamParams {
-            cell_min_edge: cfg.min_frame_size(),
-            score_edge: cfg.score_edge(),
-            threads: None,
-            events,
+        SampleSpec::Fps {
+            fps,
+            start: range.start(),
+            end: Some(range.end()),
         },
     )?;
 
