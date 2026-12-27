@@ -22,7 +22,7 @@ use agent_video_core::types::{GridImage, TimeRange};
 use agent_video_core::wire;
 use std::num::NonZeroUsize;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Wire timestamps round to the nearest second, so every parsed value
 /// carries up to ±0.5s of quantization.
@@ -598,6 +598,95 @@ fn a_rerun_replaces_exactly_what_the_last_run_made() {
     let dir = support::fresh_output_dir("rerun");
     std::fs::create_dir_all(&*dir).expect("create dir");
     std::fs::write(dir.join("notes.txt"), b"mine").expect("write the user's file");
+
+/// Staging or its record is a link to another output directory, whose record
+/// lists a name that belongs to the user here.
+#[cfg(unix)]
+#[test]
+fn a_linked_staging_directory_or_record_is_refused_and_removes_nothing() {
+    use std::os::unix::fs::symlink;
+
+    let fx = require_fixture!(support::fixtures::h264_talk(6.0));
+    let other = support::fresh_output_dir("linked-other");
+    process_into(&other, &fx.media, SubtitleSource::Auto, &Discard).expect("the other run");
+    // On record there, but no longer in place.
+    std::fs::remove_file(other.join("grid_001.jpg")).expect("a grid of that run");
+    let others = listing(&other);
+
+    for linked in [".agent-video.staging", ".agent-video.staging/metadata.json"] {
+        let dir = support::fresh_output_dir("linked");
+        let link = dir.join(linked);
+        std::fs::create_dir_all(link.parent().expect("a parent")).expect("create dir");
+        let target = if linked.ends_with(".json") {
+            other.join("metadata.json")
+        } else {
+            other.to_path_buf()
+        };
+        symlink(target, &link).expect("link");
+        std::fs::write(dir.join("grid_001.jpg"), b"holiday").expect("write the user's file");
+
+        let refused = extract_into(&dir, &fx.media, SubtitleSource::Auto)
+            .expect_err("staging is not this tool's");
+        assert_eq!(
+            std::fs::read(dir.join("grid_001.jpg")).expect("still there"),
+            b"holiday"
+        );
+        assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+        assert!(refused.reason.contains(linked), "{refused}");
+        assert!(link.is_symlink());
+        assert_eq!(listing(&other), others);
+    }
+}
+
+#[test]
+fn a_record_that_lists_subtitles_as_an_image_proves_nothing() {
+    let fx = require_fixture!(support::fixtures::h264_talk(6.0));
+    let dir = support::fresh_output_dir("crafted-record");
+    extract_into(&dir, &fx.media, SubtitleSource::Auto).expect("first run");
+    let record = dir.join("metadata.json");
+    let crafted = std::fs::read_to_string(&record)
+        .expect("record")
+        .replace("grid_extract.jpg", "subtitles.txt");
+    std::fs::write(&record, crafted).expect("craft the record");
+    std::fs::remove_file(dir.join("grid_extract.jpg")).expect("the grid it no longer lists");
+    std::fs::write(dir.join("subtitles.txt"), b"mine").expect("write the user's file");
+
+    let refused = extract_into(&dir, &fx.media, SubtitleSource::Auto)
+        .expect_err("no run of this tool wrote that record");
+    assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+    assert_eq!(
+        std::fs::read(dir.join("subtitles.txt")).expect("still there"),
+        b"mine"
+    );
+}
+
+/// A file that is not the run's gets into staging while it decodes.
+#[test]
+fn publishes_only_the_files_the_run_wrote() {
+    struct Stray(PathBuf);
+    impl EventSink for Stray {
+        fn event(&self, _: Event<'_>) {
+            if self.0.parent().is_some_and(Path::exists) {
+                std::fs::write(&self.0, b"stray").expect("write into staging");
+            }
+        }
+    }
+
+    let fx = require_fixture!(support::fixtures::h264_talk(6.0));
+    let dir = support::fresh_output_dir("stray");
+    std::fs::create_dir_all(&*dir).expect("create dir");
+    std::fs::write(dir.join("notes.txt"), b"mine").expect("write the user's file");
+    let stray = dir.join(".agent-video.staging/notes.txt");
+
+    process_into(&dir, &fx.media, SubtitleSource::Auto, &Stray(stray.clone()))
+        .expect("the stray file does not harm the run");
+    assert_eq!(
+        std::fs::read(dir.join("notes.txt")).expect("still there"),
+        b"mine"
+    );
+    assert_eq!(std::fs::read(&stray).expect("not removed"), b"stray");
+    assert!(listing(&dir).contains(&"grid_001.jpg".to_string()));
+}
 
     process_into(&dir, &fx.media, sidecar, &Discard).expect("first run");
     let first = listing(&dir);
