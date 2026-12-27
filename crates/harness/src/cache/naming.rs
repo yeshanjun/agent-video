@@ -34,7 +34,7 @@ const STAGING_PREFIX: &str = ".staging-";
 /// Writer-unique `pid-seq` token. Uniqueness is per writer, not per
 /// process: a pid alone would let two threads of one server share a
 /// staging name and interleave their bytes.
-fn writer_id() -> String {
+pub(crate) fn writer_id() -> String {
     static WRITER_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = WRITER_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{}-{seq}", std::process::id())
