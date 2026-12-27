@@ -219,16 +219,11 @@ impl RelaySlot {
     }
 }
 
-/// The production [`ServerDeps::transcribe_wait`]: long enough that a
-/// rival to a short transcription still answers inline (the one-blocked-
-/// call-over-poll-chains stance of docs/config.md), short enough that a
-/// long-running winner cannot pin every rival's thread for hours. Mirrors
-/// the download sync grace window's default.
+/// How long a second caller waits for an in-flight transcription before
+/// it gets a retry hint instead of tying up a thread for the entire job.
 pub const TRANSCRIBE_WAIT: Duration = Duration::from_secs(90);
 
 impl ServerDeps {
-    /// Production wiring: disk cache, in-process probe, real sources,
-    /// whisper-rs, self-spawned core.
     pub fn production(config: Config) -> Self {
         let cache = Cache::new(&config.paths.cache, config.cache.max_bytes);
         ServerDeps {

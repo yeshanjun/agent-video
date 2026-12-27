@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 //! agent-video CLI entry point.
-//!
-//! Six subcommands: `process` (smart frame selection + grid composition),
-//! `extract` (high-density sampling of a time range), `mcp` (the stdio MCP
-//! server exposing the `video` tool), `install-asr` (provision local
-//! recognition weights), `cookie` (manage the jar for login-gated
-//! sites), and `config` (manage config.toml). `process`/`extract` accept a
-//! local media file or the URL of one, over any protocol the linked FFmpeg
-//! has.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;

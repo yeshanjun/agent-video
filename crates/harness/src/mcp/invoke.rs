@@ -10,7 +10,6 @@ use std::path::Path;
 use rmcp::model::CallToolResult;
 
 use super::deps::{Notifier, ServerDeps};
-use super::probe_cache::{effective_prompt_for, transcript_id_for};
 use super::wire::{Wire, guidance_notes, json_result};
 use crate::core_run::run_core;
 use crate::fault::Fault;
@@ -50,7 +49,7 @@ pub(super) fn run_invocation(
         // The notices of the view name the file that cannot be read.
         (None, Err(_)) => None,
         (None, Ok(None)) => {
-            let transcript_id = transcript_id_for(content, deps);
+            let transcript_id = transcribe::transcript_id_for(&deps.cache, &deps.config, content);
             let key = (content.clone(), transcript_id.clone());
             match deps.transcriptions.admit_within(key, deps.transcribe_wait) {
                 Some(_hold) => find_transcript(&deps.cache, content, &transcript_id)
@@ -120,7 +119,7 @@ pub(super) fn transcribe_flow(
         // title), so the transcript identity — and with it the single-flight
         // key and the cache path — is the same for every caller of this
         // content.
-        let prompt = effective_prompt_for(content, deps);
+        let prompt = transcribe::effective_prompt_for(&deps.cache, &deps.config, content);
         let transcript_id = transcribe::transcript_id(&deps.config, &prompt);
         // Single-flight per transcript (content × recipe): the cache check
         // and the whisper run share one keyed critical section, so a

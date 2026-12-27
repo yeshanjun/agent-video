@@ -243,29 +243,28 @@ impl VideoArgs {
         }
         // The real end is not known yet; every other fault of a window is.
         check_window(window.from, window.until)?;
-        let want = self.want.unwrap_or_default();
-        if want == Want::File {
-            if shaped {
+        Ok(match self.want.unwrap_or_default() {
+            Want::File => {
+                if shaped {
+                    return Err(ArgError(
+                        "want: \"file\" saves the video as it is, so it takes no look or strategy; \
+                         leave them out"
+                            .to_string(),
+                    ));
+                }
+                let quality = Quality::parse(self.quality.as_deref().unwrap_or("best"))?;
+                Intent::File { quality, window }
+            }
+            _ if self.quality.is_some() => {
                 return Err(ArgError(
-                    "want: \"file\" saves the video as it is, so it takes no look or strategy; \
-                     leave them out"
+                    "quality belongs to want: \"file\"; a view always reads the analysis copy"
                         .to_string(),
                 ));
             }
-            let quality = Quality::parse(self.quality.as_deref().unwrap_or("best"))?;
-            return Ok(Intent::File { quality, window });
-        }
-        if self.quality.is_some() {
-            return Err(ArgError(
-                "quality belongs to want: \"file\"; a view always reads the analysis copy"
-                    .to_string(),
-            ));
-        }
-        Ok(match want {
             Want::Transcript => Intent::Transcript(window),
             Want::Audio => Intent::Audio(window),
             Want::Plan => Intent::Plan,
-            Want::File | Want::Grids => Intent::Grid(GridSpec {
+            Want::Grids => Intent::Grid(GridSpec {
                 window,
                 look: self.look,
                 strategy: self.strategy,

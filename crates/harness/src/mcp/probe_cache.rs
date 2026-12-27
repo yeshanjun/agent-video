@@ -13,25 +13,6 @@ use crate::identity::{ContentId, fingerprint_file};
 use crate::schema::ProbeSummary;
 use crate::transcribe::{self, Transcript};
 
-/// The effective whisper conditioning text for this content: the
-/// operator's `whisper.prompt`, else a continuation shaped from the
-/// first-sighted title recorded at download time
-/// ([`crate::cache::Cache::put_title`], write-once — stable per content,
-/// not a pure function of the bytes), else empty. Content-keyed, so
-/// every caller — transcribe, ride-along lookup, probe decoration —
-/// derives the same text and therefore the same transcript identity.
-pub(super) fn effective_prompt_for(fingerprint: &ContentId, deps: &ServerDeps) -> String {
-    transcribe::effective_prompt_for(&deps.cache, &deps.config, fingerprint)
-}
-
-/// [`transcribe::transcript_id_for`] against the server's deps.
-pub(super) fn transcript_id_for(
-    fingerprint: &ContentId,
-    deps: &ServerDeps,
-) -> transcribe::TranscriptId {
-    transcribe::transcript_id_for(&deps.cache, &deps.config, fingerprint)
-}
-
 /// On-disk probe document: a version-tagged envelope, so a summary written
 /// under an older schema — or older field semantics — misses instead of
 /// being read as current. Bump the version when [`ProbeSummary`] changes
@@ -133,7 +114,7 @@ pub(super) fn probe_media(file: &Path, deps: &ServerDeps) -> Result<Media, Fault
             .into_iter()
             .map(|name| format!("sidecar {name}")),
     );
-    let id = transcript_id_for(&fp.id, deps);
+    let id = transcribe::transcript_id_for(&deps.cache, &deps.config, &fp.id);
     let transcript = transcribe::find_transcript(&deps.cache, &fp.id, &id);
     if let Ok(Some(Transcript::Speech { .. })) = transcript {
         probe.subtitles.push("transcript (whisper)".to_string());
@@ -184,7 +165,7 @@ mod tests {
             .cache
             .put_title(&fp, "Rust Ownership Explained")
             .expect("record title");
-        let conditioned_id = transcript_id_for(&fp, &env.deps);
+        let conditioned_id = transcribe::transcript_id_for(&env.deps.cache, &env.deps.config, &fp);
         let srt = env.deps.cache.transcript_path(&fp, &conditioned_id);
         std::fs::create_dir_all(srt.parent().expect("parent")).expect("mkdir");
         std::fs::write(&srt, b"conditioned cues").expect("write transcript");
@@ -201,7 +182,7 @@ mod tests {
             .join(format!("{fp}.title"));
         std::fs::remove_file(&title_path).expect("expire the sidecar");
 
-        let bare_id = transcript_id_for(&fp, &env.deps);
+        let bare_id = transcribe::transcript_id_for(&env.deps.cache, &env.deps.config, &fp);
         assert_ne!(bare_id, conditioned_id, "the derived identity changed");
         assert!(
             matches!(env.deps.cache.find_transcript(&fp, &bare_id), Ok(None)),
@@ -218,7 +199,7 @@ mod tests {
             .cache
             .put_title(&fp, "First Sighted Title")
             .expect("record title");
-        let frozen = effective_prompt_for(&fp, &env.deps);
+        let frozen = transcribe::effective_prompt_for(&env.deps.cache, &env.deps.config, &fp);
         assert_eq!(frozen, "First Sighted Title.");
 
         env.deps
@@ -227,7 +208,7 @@ mod tests {
             .expect("a repeated put is a successful no-op");
 
         assert_eq!(
-            effective_prompt_for(&fp, &env.deps),
+            transcribe::effective_prompt_for(&env.deps.cache, &env.deps.config, &fp),
             frozen,
             "the conditioning prompt — and with it the transcript id — is frozen at first sighting"
         );
