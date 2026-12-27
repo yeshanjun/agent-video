@@ -178,6 +178,21 @@ pub fn framed_by_black() -> Option<Fixture> {
     })
 }
 
+/// `before` seconds of a pattern, `black` seconds of black, and `after` seconds
+/// of the pattern.
+pub fn black_between(before: f32, black: f32, after: f32) -> Option<Fixture> {
+    let duration = before + black + after;
+    let made = drawn(
+        "black-between",
+        &format!("testsrc2=duration={duration}:size=640x360:rate=30"),
+        &format!(
+            "drawbox=c=black:t=fill:enable='gte(t,{before})*lt(t,{})'",
+            before + black
+        ),
+    )?;
+    Some(Fixture { duration, ..made })
+}
+
 /// Six seconds of a moving pattern under a bright logo. From second 2 the
 /// pattern is dimmed to a luma of about 30; the logo stays bright.
 pub fn dimmed_under_logo() -> Option<Fixture> {

@@ -65,15 +65,22 @@ fn render_probe_doc(probe: &ProbeSummary) -> Option<String> {
     .ok()
 }
 
+/// What is known of a media file before a call does any work on it.
+pub(super) struct Media {
+    pub(super) probe: ProbeSummary,
+    pub(super) content: ContentId,
+    /// The finished transcription under today's recipe, read once for the whole
+    /// call. `Ok(None)` can be out of date as soon as another call transcribes,
+    /// so it takes a second look inside the lock ([`ServerDeps::transcriptions`]).
+    pub(super) transcript: Result<Option<Transcript>, Fault>,
+}
+
 /// Probe via content-fingerprint cache; unstable files are probed fresh,
 /// never cached. The cached document is a function of content only:
 /// sidecar subtitle files — a property of the file's directory — are
 /// rescanned live and appended after the cache read, and a cached whisper
 /// transcript decorates the summary last (never the cache entry).
-pub(super) fn probe_media(
-    file: &Path,
-    deps: &ServerDeps,
-) -> Result<(ProbeSummary, ContentId), Fault> {
+pub(super) fn probe_media(file: &Path, deps: &ServerDeps) -> Result<Media, Fault> {
     let fp = fingerprint_file(file).map_err(|e| {
         Fault::bad_input(match e.kind() {
             std::io::ErrorKind::NotFound => format!("file not found: {}", file.display()),
@@ -126,18 +133,16 @@ pub(super) fn probe_media(
             .into_iter()
             .map(|name| format!("sidecar {name}")),
     );
-    if let Ok(Some(Transcript::Speech { .. })) = cached_transcript(&fp.id, deps) {
+    let id = transcript_id_for(&fp.id, deps);
+    let transcript = transcribe::find_transcript(&deps.cache, &fp.id, &id);
+    if let Ok(Some(Transcript::Speech { .. })) = transcript {
         probe.subtitles.push("transcript (whisper)".to_string());
     }
-    Ok((probe, fp.id))
-}
-
-/// The finished transcription of this content under today's recipe.
-pub(super) fn cached_transcript(
-    content: &ContentId,
-    deps: &ServerDeps,
-) -> Result<Option<Transcript>, Fault> {
-    transcribe::find_transcript(&deps.cache, content, &transcript_id_for(content, deps))
+    Ok(Media {
+        probe,
+        content: fp.id,
+        transcript,
+    })
 }
 
 #[cfg(test)]
@@ -232,7 +237,8 @@ mod tests {
     fn a_broken_cache_read_degrades_to_a_fresh_probe_not_a_fault() {
         let env = env(probe(90.0, vec![]), false);
         let file = media_file(&env, "talk.mp4");
-        let (_, id) = probe_media(&file, &env.deps).expect("first probe stores the doc");
+        let Media { content: id, .. } =
+            probe_media(&file, &env.deps).expect("first probe stores the doc");
         // Corrupt the cache slot into something read_to_string cannot
         // consume: a directory where the document should be.
         let doc_path = env
@@ -245,9 +251,8 @@ mod tests {
         std::fs::remove_file(&doc_path).expect("clear the slot");
         std::fs::create_dir(&doc_path).expect("plant an unreadable entry");
 
-        let (summary, _) =
-            probe_media(&file, &env.deps).expect("a broken read is a miss, never a fault");
-        assert_eq!(summary.duration, 90.0, "the fresh probe answered");
+        let media = probe_media(&file, &env.deps).expect("a broken read is a miss, never a fault");
+        assert_eq!(media.probe.duration, 90.0, "the fresh probe answered");
     }
 
     #[test]
@@ -259,7 +264,11 @@ mod tests {
         let file = media_file(&env, "talk.mp4");
         std::fs::write(env.dir.join("talk.srt"), b"").expect("write sidecar");
 
-        let (summary, id) = probe_media(&file, &env.deps).expect("probe");
+        let Media {
+            probe: summary,
+            content: id,
+            ..
+        } = probe_media(&file, &env.deps).expect("probe");
 
         assert_eq!(
             summary.subtitles,
@@ -285,7 +294,8 @@ mod tests {
         let file_b = dir_b.join("talk.mp4");
         std::fs::copy(&file_a, &file_b).expect("same content, new directory");
         std::fs::write(dir_b.join("talk.srt"), b"").expect("write sidecar in b");
-        let (_, id) = probe_media(&file_a, &env.deps).expect("first probe stores the doc");
+        let Media { content: id, .. } =
+            probe_media(&file_a, &env.deps).expect("first probe stores the doc");
         // A marker only the cache can produce: seeing it back proves the
         // second call was a hit, not a fresh probe.
         let marker = render_probe_doc(&probe(90.0, vec!["embedded #0 (marker)".to_string()]))
@@ -295,7 +305,7 @@ mod tests {
             .put_probe(&id, &marker)
             .expect("seed marker doc");
 
-        let (hit, _) = probe_media(&file_b, &env.deps).expect("second probe");
+        let hit = probe_media(&file_b, &env.deps).expect("second probe").probe;
 
         assert_eq!(
             hit.subtitles,

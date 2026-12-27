@@ -307,7 +307,7 @@ pub fn decide_raw(raw: RawInvocation, probe: &ProbeSummary, cfg: &Config) -> Res
 
 /// The time of the last picture of a grid. A static entry covers its whole
 /// stretch with the first frame of it.
-pub fn last_picture(grid: &Grid) -> f32 {
+fn last_picture(grid: &Grid) -> f32 {
     match grid.layout {
         LayoutKind::Static => grid.time_range.start(),
         _ => grid.time_range.end(),

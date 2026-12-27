@@ -11,12 +11,12 @@ use rmcp::model::{CallToolResult, ContentBlock};
 
 use super::download::Pace;
 use crate::fault::Fault;
-use crate::plan::{format_bytes, last_picture, quiet_end};
+use crate::plan::{format_bytes, quiet_end};
 use crate::schema::{Look, Strategy, TimeValue, VideoArgs, VideoBody, Want, wire_names};
 use crate::sound::Sound;
 use crate::time::{Window, parse_timestamp};
 use agent_video_core::media::clip::CLIP_MIME;
-use agent_video_core::types::{GridImage, format_ts};
+use agent_video_core::types::{GridImage, LayoutKind, format_ts};
 use agent_video_core::wire::{Coverage, Grid};
 
 /// The document core's `--json` mode emits; one definition for both sides.
@@ -218,7 +218,7 @@ fn describe_grids(meta: &CoreMetadata, notices: &[String], rest: Option<&Rest>) 
     }
     if let Some(rest) = rest.filter(|rest| !rest.lines.is_empty()) {
         lines.push(String::new());
-        lines.push("[dropped grids] subtitles that the next page can miss:".to_string());
+        lines.push("[dropped grids] subtitles that a next page can miss:".to_string());
         lines.extend(rest.lines.iter().map(|line| format!("    {line}")));
     }
     lines.join("\n")
@@ -336,11 +336,13 @@ impl Wire {
 }
 
 /// What becomes of the grids that a response has no room for. Each picture is
-/// on the next page or in reach of [`Rest::near`], and each subtitle is on the
-/// next page or in `lines`.
+/// on the next page or in reach of [`Rest::near`], each subtitle is on the
+/// next page or in `lines`, and each still is in `stills`.
 ///
 /// Core names every time by its nearest second, so what is shown at `t` can lie
-/// half a second before it. The second before `t` is a safe place to resume.
+/// half a second on either side. The second before `t` is a safe place to
+/// resume; the second after the start of a still and the one before its end lie
+/// inside it.
 struct Rest {
     /// Where the next page starts, always after the start of this one; `None`
     /// when a next page has no more to show.
@@ -348,23 +350,38 @@ struct Rest {
     /// A window for the pictures that start too close to the start of this page
     /// for the next one to show them.
     near: Option<(f64, f64)>,
+    /// The spans of the dropped STATIC grids. A later page can lack them: a run
+    /// drops black frames beside other pictures, and what is left of a still can
+    /// be too short for a grid of its own.
+    stills: Vec<(f64, f64)>,
     /// The subtitles of the dropped grids that the next page can miss.
     lines: Vec<String>,
 }
 
+/// Longest window that shows a still. A run accepts 5 s between two frames of
+/// one, so a shorter window can lie between two frames of a sparse video.
+const STILL_SECONDS: f64 = 5.0;
+
 impl Rest {
     fn of(dropped: &[Grid], start: f64) -> Self {
+        let span = |grid: &Grid| {
+            let range = grid.time_range;
+            (f64::from(range.start()), f64::from(range.end()))
+        };
+        let (stills, moving): (Vec<&Grid>, Vec<&Grid>) = dropped
+            .iter()
+            .partition(|grid| grid.layout == LayoutKind::Static);
+        let moving: Vec<_> = moving.into_iter().map(span).collect();
         let first = start.floor();
         let next = first + 1.0;
-        let before = |shown: f32| f64::from(shown) - 1.0;
-        let from = dropped
+        let from = moving
             .iter()
-            .filter(|grid| f64::from(last_picture(grid)) > next)
-            .map(|grid| before(grid.time_range.start()).max(next))
+            .filter(|(_, last)| *last > next)
+            .map(|(first, _)| (first - 1.0).max(next))
             .reduce(f64::min);
-        let near = dropped
+        let near = moving
             .iter()
-            .any(|grid| before(grid.time_range.start()) < next)
+            .any(|(first, _)| first - 1.0 < next)
             .then_some((first, first + 2.0));
         let on_next_page = |line: &str| {
             let clock = line.split_once(' ').map_or(line, |(clock, _)| clock);
@@ -378,7 +395,12 @@ impl Rest {
             .filter(|line| !on_next_page(line))
             .map(String::from)
             .collect();
-        Rest { from, near, lines }
+        Rest {
+            from,
+            near,
+            stills: stills.into_iter().map(span).collect(),
+            lines,
+        }
     }
 
     /// The calls that show the dropped grids.
@@ -399,6 +421,23 @@ impl Rest {
                 clock(from),
                 clock(until)
             );
+        }
+        for &(start, end) in &self.stills {
+            text += &format!(
+                " The picture did not change from {} to {}",
+                clock(start),
+                clock(end)
+            );
+            let from = start + 1.0;
+            let until = (end - 1.0).min(from + STILL_SECONDS);
+            if from < until {
+                text += &format!(
+                    "; to see it, call with only from: {}, until: {}",
+                    clock(from),
+                    clock(until)
+                );
+            }
+            text += ".";
         }
         text
     }
@@ -661,16 +700,22 @@ mod tests {
         chunk_seconds: f64,
         /// Frames that a grid holds.
         capacity: usize,
-        /// Times of the frames that differ from the one before.
+        /// Times of the visible frames that differ from the one before.
         frames: Vec<f64>,
-        /// Stretches without a change.
+        /// Stretches of black, each long enough for a STATIC grid.
         stills: Vec<(f64, f64)>,
         cues: usize,
         subtitles: agent_video_core::subtitle::Subtitles,
     }
 
-    /// When a picture is in the video: a frame at one time, a still for longer.
-    type Picture = (f64, f64);
+    /// A picture and when it is in the video: a frame at one time, a still for
+    /// longer.
+    #[derive(Clone, Copy, Debug)]
+    struct Picture {
+        start: f64,
+        end: f64,
+        black: bool,
+    }
 
     /// The grids of one run, and the pictures in each.
     type Run = Vec<(Grid, Vec<Picture>)>;
@@ -682,14 +727,18 @@ mod tests {
             let chunk_seconds = dice.pick(&[0.3, 1.0, 5.0, 60.0]) * dice.pick(&[1.0, 1.7]);
             let count = 1.0 + dice.below(until.min(60.0));
             let mut frames: Vec<f64> = (0..count as usize).map(|_| dice.below(until)).collect();
-            frames.sort_by(f64::total_cmp);
             let mut stills = Vec::new();
             let mut at = dice.pick(&[0.0, 1.0]) * dice.below(until);
             while at + chunk_seconds < until {
                 let end = (at + chunk_seconds + dice.below(until / 2.0)).min(until);
                 stills.push((at, end));
-                at = end + dice.pick(&[0.1, 10.0]) * dice.below(1.0);
+                at = end + 0.01 + dice.pick(&[0.1, 10.0]) * dice.below(1.0);
             }
+            frames.retain(|&at| !stills.iter().any(|&(from, to)| from <= at && at <= to));
+            // The black ends because something else is there.
+            let after = stills.iter().map(|(_, end)| end + 0.001);
+            frames.extend(after.filter(|&at| at < until));
+            frames.sort_by(f64::total_cmp);
             let cues: Vec<(u64, u64, String)> = (0..1 + dice.below(40.0) as usize)
                 .map(|i| {
                     let start = dice.below(until);
@@ -722,29 +771,50 @@ mod tests {
             }
         }
 
+        /// The pictures of a run without its STATIC grids. Black frames are
+        /// dropped, except the first when there is nothing else.
+        fn pictures(&self, from: f64, until: f64) -> Vec<Picture> {
+            let black = self.stills.iter().any(|s| s.0 <= from && from <= s.1);
+            let frame = |at, black| Picture {
+                start: at,
+                end: at,
+                black,
+            };
+            // The first frame of a run differs from none before it.
+            let first = (!black).then_some(from);
+            let later = self.frames.iter().copied();
+            let later = later.filter(|&at| at > from && at < until);
+            let visible: Vec<_> = first.into_iter().chain(later).collect();
+            if visible.is_empty() {
+                return vec![frame(from, true)];
+            }
+            visible.into_iter().map(|at| frame(at, false)).collect()
+        }
+
         /// What core gives for `--from from`, also through its JSON.
         fn run(&self, from: f64) -> Run {
             let mut shown: Vec<(LayoutKind, TimeRange, Vec<Picture>)> = Vec::new();
             let mut entry = |layout, pictures: Vec<Picture>| {
-                let (start, end) = (pictures[0].0, pictures[pictures.len() - 1].1);
+                let (start, end) = (pictures[0].start, pictures[pictures.len() - 1].end);
                 let range = TimeRange::new(start as f32, end as f32).expect("in order");
                 shown.push((layout, range, pictures));
             };
-            // The first frame of a run differs from none before it.
-            let later = self.frames.iter().copied().filter(|&at| at > from);
             let mut carry: Vec<Picture> = Vec::new();
             let chunk = |at: f64| (at / self.chunk_seconds).floor();
-            for at in std::iter::once(from).chain(later) {
-                if carry.len() >= self.capacity && chunk(at) > chunk(carry[carry.len() - 1].0) {
+            for picture in self.pictures(from, self.until) {
+                if carry.len() >= self.capacity
+                    && chunk(picture.start) > chunk(carry[carry.len() - 1].start)
+                {
                     entry(LayoutKind::Uniform, std::mem::take(&mut carry));
                 }
-                carry.push((at, at));
+                carry.push(picture);
             }
             entry(LayoutKind::Uniform, carry);
             for &(start, end) in &self.stills {
                 let start = start.max(from);
                 if end - start >= self.chunk_seconds {
-                    entry(LayoutKind::Static, vec![(start, end)]);
+                    let black = true;
+                    entry(LayoutKind::Static, vec![Picture { start, end, black }]);
                 }
             }
             shown.sort_by(|a, b| a.1.start().total_cmp(&b.1.start()));
@@ -787,7 +857,7 @@ mod tests {
     fn the_pages_of_any_video_end_and_hold_every_cue_and_picture() {
         let dir = crate::tempdir::TempDir::new("av-pages");
         let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
-        let (mut paged, mut nearby) = (0, 0);
+        let (mut paged, mut nearby, mut stills) = (0, 0, 0);
         for case in 0..1000 {
             let film = Film::roll(&mut dice, &dir);
             let wire = Wire {
@@ -806,10 +876,21 @@ mod tests {
                 pages += 1;
                 run.truncate(images(&answer));
                 seen.extend(run.iter().flat_map(|(_, pictures)| pictures));
-                if let Some((_, near)) = text.split_once("call with only from: ") {
-                    let near = format!("from: {near}");
-                    seen.push((clocks(&near, "from: ")[0], clocks(&near, "until: ")[0]));
-                    nearby += 1;
+                // A window that the answer names shows what a call with it gives.
+                for part in text.split_inclusive('.') {
+                    let Some((why, window)) = part.split_once("call with only from: ") else {
+                        continue;
+                    };
+                    let window = format!("from: {window}");
+                    let (from, until) = (clocks(&window, "from: "), clocks(&window, "until: "));
+                    let shown = film.pictures(from[0], until[0]);
+                    if why.contains("did not change") {
+                        assert!(shown[0].black, "case {case}: {part} shows {shown:?}");
+                        stills += 1;
+                    } else {
+                        nearby += 1;
+                    }
+                    seen.extend(shown);
                 }
                 let next = clocks(&text, "Call again with from: ");
                 said += &text;
@@ -832,9 +913,17 @@ mod tests {
                     "case {case}: {cue}"
                 );
             }
-            for &(start, end) in whole_run.iter().flat_map(|(_, pictures)| pictures) {
-                let shown = seen.iter().any(|&(from, to)| from <= end && start <= to);
-                assert!(shown, "case {case}: the picture at {start} is on no page");
+            for lost in whole_run.iter().flat_map(|(_, pictures)| pictures) {
+                let shown = seen.iter().any(|picture| {
+                    picture.black == lost.black
+                        && picture.start <= lost.end
+                        && lost.start <= picture.end
+                });
+                // No window of whole seconds is sure to lie inside a short still.
+                let clock = |at: f64| format_ts(at as f32);
+                let span = format!("from {} to {}.", clock(lost.start), clock(lost.end));
+                let named = lost.end - lost.start < 3.0 && said.contains(&span);
+                assert!(shown || named, "case {case}: {lost:?} is on no page");
             }
             assert!(
                 pages <= 2 * whole_run.len(),
@@ -843,8 +932,8 @@ mod tests {
             );
         }
         assert!(
-            paged > 200 && nearby > 100,
-            "{paged} paged, {nearby} nearby"
+            paged > 200 && nearby > 100 && stills > 100,
+            "{paged} paged, {nearby} nearby, {stills} stills"
         );
     }
 
@@ -863,8 +952,10 @@ mod tests {
         let text = text(&wire.ready(doc(grids), whole(), Vec::new()));
         assert!(text.contains("Call again with from: 05:01 "), "{text}");
         assert!(
-            text.contains("only from: 00:00, until: 00:02."),
-            "the still is named: {text}"
+            text.contains(
+                "from 00:00 to 01:20; to see it, call with only from: 00:01, until: 00:06."
+            ),
+            "{text}"
         );
         assert!(
             text.ends_with("miss:\n    00:00 all along\n    05:01 in the gap"),

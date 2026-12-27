@@ -15,7 +15,7 @@ use super::deps::{Notifier, ServerDeps};
 use super::download::{Obtained, obtain, wait_out};
 use super::invoke::{audio_flow, run_invocation, transcribe_flow};
 use super::live::{self, Snapshot};
-use super::probe_cache::{cached_transcript, probe_media};
+use super::probe_cache::{Media, probe_media};
 use super::wire::{
     capture_message, coerce_args, failed, foreign_scheme, guidance_notes, is_url, json_result,
     pending_capture, pending_result,
@@ -256,7 +256,7 @@ fn saved(
     snapshot: Option<&Snapshot>,
     deps: &ServerDeps,
 ) -> Result<CallToolResult, Fault> {
-    let (probe, _) = probe_media(file, deps)?;
+    let probe = probe_media(file, deps)?.probe;
     let estimate = snapshot.and_then(Snapshot::estimate);
     let estimate = estimate.map_or_else(String::new, |note| format!(" Note: {note}."));
     Ok(json_result(&VideoBody::Saved {
@@ -282,9 +282,12 @@ fn view(
     deps: &ServerDeps,
     notify: &Notifier,
 ) -> Result<CallToolResult, Fault> {
-    let (probe, content) = probe_media(media, deps)?;
+    let Media {
+        probe,
+        content,
+        transcript,
+    } = probe_media(media, deps)?;
     let mut notices = origin(&probe);
-    let transcript = cached_transcript(&content, deps);
     if let (Err(fault), Intent::Plan | Intent::Grid(_) | Intent::Raw(_)) = (&transcript, intent) {
         notices.push(fault.message.clone());
     }
@@ -310,7 +313,7 @@ fn view(
                 return audio_flow(source, media, window, &notices, deps);
             }
             return transcribe_flow(
-                source, media, &probe, &content, window, &notices, deps, notify,
+                source, media, &probe, &content, transcript, window, &notices, deps, notify,
             );
         }
         Intent::Grid(grid) => decide(grid, &probe, &deps.config)?,
@@ -323,7 +326,7 @@ fn view(
             serde_json::to_string(&transcript_call(source)).expect("VideoArgs serializes")
         ));
     }
-    run_invocation(media, &content, &run, notices, deps)
+    run_invocation(media, &content, transcript, &run, notices, deps)
 }
 
 /// The transcription hint of a plan whose source has no subtitles. The

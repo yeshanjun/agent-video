@@ -221,8 +221,11 @@ impl Cache {
             .filter_map(|entry| {
                 let name = entry.file_name();
                 let name = name.to_str()?;
+                if key_of(name) != key || !is_media(name) {
+                    return None;
+                }
                 let meta = entry.metadata().ok()?;
-                (key_of(name) == key && is_media(name) && meta.is_file()).then(|| {
+                meta.is_file().then(|| {
                     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                     (mtime, entry.path())
                 })

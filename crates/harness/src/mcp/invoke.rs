@@ -27,14 +27,16 @@ use agent_video_core::types::format_ts;
 pub(super) fn run_invocation(
     media: &Path,
     content: &ContentId,
+    transcript: Result<Option<Transcript>, Fault>,
     run: &Run,
     mut notices: Vec<String>,
     deps: &ServerDeps,
 ) -> Result<CallToolResult, Fault> {
     notices.extend(run.notices.iter().cloned());
-    // Explicit pick, else the cached whisper transcript — looked up through
-    // the transcription gate, so a grid landing while whisper still runs
-    // waits for the transcript instead of silently rendering without it.
+    // Explicit pick, else the cached whisper transcript. When the call found
+    // none, it looks again through the transcription gate, so a grid landing
+    // while whisper still runs waits for the transcript instead of silently
+    // rendering without it.
     // The wait is this waiter's own bound; a render that outlasts it
     // proceeds and says so in a notice rather than staying silent. The
     // hold is dropped before core runs: the gate guards the rendezvous,
@@ -42,29 +44,32 @@ pub(super) fn run_invocation(
     //
     // This is the concurrency the server owns, which is why it lives here
     // and not in `core_run`: a one-shot caller has no rival to wait for.
-    let mut transcript_in_flight = false;
-    let subtitle = run.invocation.subtitle.clone().or_else(|| {
-        let transcript_id = transcript_id_for(content, deps);
-        let key = (content.clone(), transcript_id.clone());
-        match deps.transcriptions.admit_within(key, deps.transcribe_wait) {
-            // One that cannot be read is in the notices of the view.
-            Some(_hold) => find_transcript(&deps.cache, content, &transcript_id)
-                .ok()
-                .flatten()
-                .and_then(Transcript::subtitle),
-            None => {
-                transcript_in_flight = true;
-                None
+    let subtitle = match (&run.invocation.subtitle, transcript) {
+        (Some(explicit), _) => Some(explicit.clone()),
+        (None, Ok(Some(found))) => found.subtitle(),
+        // The notices of the view name the file that cannot be read.
+        (None, Err(_)) => None,
+        (None, Ok(None)) => {
+            let transcript_id = transcript_id_for(content, deps);
+            let key = (content.clone(), transcript_id.clone());
+            match deps.transcriptions.admit_within(key, deps.transcribe_wait) {
+                Some(_hold) => find_transcript(&deps.cache, content, &transcript_id)
+                    .unwrap_or_else(|fault| {
+                        notices.push(fault.message);
+                        None
+                    })
+                    .and_then(Transcript::subtitle),
+                None => {
+                    notices.push(
+                        "a transcription of this content is still in flight; this render carries \
+                         no subtitles — repeat the call once it lands to re-render with them"
+                            .to_string(),
+                    );
+                    None
+                }
             }
         }
-    });
-    if transcript_in_flight {
-        notices.push(
-            "a transcription of this content is still in flight; this render carries no \
-             subtitles — repeat the call once it lands to re-render with them"
-                .to_string(),
-        );
-    }
+    };
     let meta = run_core(
         deps.core.as_ref(),
         media,
@@ -93,7 +98,7 @@ pub(super) fn audio_flow(
 
 // ── transcription execution ──
 
-/// The `want: "transcript"` flow: reuse a cached transcript, else run
+/// The `want: "transcript"` flow: reuse the `cached` transcript, else run
 /// whisper; answer with the transcript text. The body has no notices, so its
 /// guidance carries `notices`.
 #[allow(clippy::too_many_arguments)]
@@ -102,18 +107,21 @@ pub(super) fn transcribe_flow(
     media: &Path,
     probe: &ProbeSummary,
     content: &ContentId,
+    cached: Result<Option<Transcript>, Fault>,
     window: Window,
     notices: &[String],
     deps: &ServerDeps,
     notify: &Notifier,
 ) -> Result<CallToolResult, Fault> {
-    // The conditioning is content-determined (operator knobs × recorded
-    // title), so the transcript identity — and with it the single-flight
-    // key and the cache path — is the same for every caller of this
-    // content.
-    let prompt = effective_prompt_for(content, deps);
-    let transcript_id = transcribe::transcript_id(&deps.config, &prompt);
-    let (found, done) = {
+    let (found, done) = if let Some(found) = cached? {
+        (found, None)
+    } else {
+        // The conditioning is content-determined (operator knobs × recorded
+        // title), so the transcript identity — and with it the single-flight
+        // key and the cache path — is the same for every caller of this
+        // content.
+        let prompt = effective_prompt_for(content, deps);
+        let transcript_id = transcribe::transcript_id(&deps.config, &prompt);
         // Single-flight per transcript (content × recipe): the cache check
         // and the whisper run share one keyed critical section, so a
         // concurrent transcribe for the same content blocks here and then

@@ -58,10 +58,15 @@ Two notices are about time:
   cannot show is in this answer:
   - A subtitle of a dropped grid that begins before the next page is in the
     text, under `[dropped grids]`.
-  - A dropped picture that begins where this page begins, such as a still
-    beside the grid of the same time, can be on no later page. The notice says so
-    and names the `from` and `until` that show it. When only such pictures were
-    dropped, there is no next page.
+  - A dropped picture that begins where this page begins can be on no later
+    page. The notice says so and names the `from` and `until` that show it.
+  - A dropped STATIC grid does not move the next page, which can lack it: black
+    frames are left out beside other pictures. The notice says from when to when
+    the picture did not change, and names a `from` and `until` of at most 5 s
+    inside that time that show it. A span under 3 s has no such window, because
+    its times are rounded; the notice then gives the span alone.
+
+  When nothing else was dropped, there is no next page.
 - **A quiet end:** the last frame shown is more than a third of the window, and
   more than 5 s, before the end of it. Frames that look like earlier ones are
   left out under every `look` and `strategy`, so a small change, such as new
