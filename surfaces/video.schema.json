@@ -19,7 +19,7 @@
         "description": "Window start: seconds (83) or timestamp (\"1:23\", \"1:02:03\"). A negative time counts from the end: \"-5:00\" is the last 5 minutes. Omit to start from the beginning. Live stream: 0 is now, negative is the past that the stream still keeps; without from and until, the last 30 seconds."
       },
       "look": {
-        "description": "How to look: overview (fast triage), detailed (miss nothing), read_text (few large frames to read on-screen text/UI), track_motion (dense small frames for fast action). Subtitle text always rides along in metadata regardless; this only affects frame size/density. Omit for a balanced default.",
+        "description": "How to look: overview (fast triage), detailed (denser sampling), read_text (few large frames to read on-screen text/UI), track_motion (dense small frames for fast action). Every look drops frames that look alike, so a small change of text can be missing. Subtitles ride along regardless. Omit for a balanced default.",
         "enum": [
           "overview",
           "detailed",
@@ -41,7 +41,7 @@
         "type": "string"
       },
       "strategy": {
-        "description": "Which moments become frames: adaptive (default: keyframes plus fill in sparse stretches, right for most footage), keyframes (cheapest scan, frames land on cuts — triage for edited footage, blind to changes inside static shots), uniform (evenly spaced in time — use when keyframes mislead: screen recordings, slides, long static takes). Orthogonal to look, which sets frame size/density.",
+        "description": "Which moments become frames: adaptive (default: keyframes plus fill in sparse stretches, right for most footage), keyframes (cheapest scan, frames land on cuts — triage for edited footage, blind to changes inside static shots), uniform (evenly spaced samples — use when keyframes mislead: screen recordings, slides, long static takes). Orthogonal to look.",
         "enum": [
           "adaptive",
           "keyframes",

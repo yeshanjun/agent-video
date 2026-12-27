@@ -172,7 +172,20 @@ pub fn title_after_white() -> Option<Fixture> {
     )
 }
 
-/// Six seconds of a lavfi `source` with `filters` drawn on it.
+/// Eighteen seconds of a still picture; a small mark appears at second 9.
+pub fn small_late_change() -> Option<Fixture> {
+    let still = drawn(
+        "small-late-change",
+        "smptebars=duration=18:size=640x360:rate=4",
+        "drawbox=300:100:12:12:black:fill:enable='gte(t,9)'",
+    )?;
+    Some(Fixture {
+        duration: 18.0,
+        ..still
+    })
+}
+
+/// A lavfi `source` of six seconds with `filters` drawn on it.
 fn drawn(tag: &str, source: &str, filters: &str) -> Option<Fixture> {
     require_ffmpeg()?;
     let args = strings(&[

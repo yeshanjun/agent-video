@@ -40,13 +40,24 @@ return a text block followed by media blocks, not a tagged body.
 | `status` | Shape | Meaning | What the caller does |
 |----------|-------|---------|----------------------|
 | `plan` | `probe`, `guidance`, `recommended_calls` | The product of `want: "plan"`: metadata plus ready-to-paste follow-up calls. For a URL, `probe` is absent, nothing is downloaded, and the calls are the watch call and one `want: "file"` call for each rendition, with its size in the note. | Pick a recommended call and copy its args verbatim, or answer from the metadata alone. |
-| `transcript` | `transcript`, `guidance`, `recommended_calls` | The product of `want: "transcript"`: the whole transcript as `MM:SS text` cue lines. It is also cached and rides along with every grid afterwards, sliced per grid. | Read the text; render grids to pair it with frames. |
+| `transcript` | `transcript`, `guidance`, `recommended_calls` | The product of `want: "transcript"`: the lines of the window as `MM:SS text`. The first call transcribes the whole track; the result is cached and rides along with every grid afterwards, sliced per grid. See [the transcript](#the-transcript) for a video without speech. | Read the text; render grids to pair it with frames. |
 | `saved` | `path`, `probe`, `started_at`, `ended_at`, `guidance`, `warning` | The product of `want: "file"`: a video file that belongs to the user. `started_at` and `ended_at` (RFC 3339, UTC, whole seconds) are there for a part of a live stream. `warning` is there when something is wrong with it. | Hand the path over. |
 | `pending` | `message`, `call` | A download or a capture continues in the background after the sync grace window elapsed. `call` is there for a capture. | For a download, repeat the same call; it answers with its own view once the download is there. For a capture, make the call in `call`: the URL would start another capture. |
 | `failed` | `error`, `kind` | The call failed. `error` is model-presentable prose; `kind` is the machine-readable class (see fault taxonomy). This is the one body rendered as an MCP *error* result. | Branch on `kind`: fix arguments, tell the user, retry, or report a bug. |
 
 A ready grid response (not a `VideoBody`) carries one text block — ranges, key
 frames, subtitles, and any notices — followed by one image block per grid.
+
+Two notices are about time:
+
+- **More grids than fit** in `budget.max_response_bytes`: the last ones are
+  dropped, and the notice names the `from` of the next page. It lies a second
+  or so before the end of the grids given, because a subtitle can lie between
+  two grids. So two pages can repeat a frame or a subtitle.
+- **A quiet end:** the last frame shown is more than a third of the window, and
+  more than 5 s, before the end of it. Frames that look like earlier ones are
+  left out under every `look` and `strategy`, so a small change, such as new
+  text, can be missing there. The notice names the call that shows the last 2 s.
 
 A view of a URL says that it comes from the analysis copy, and how large that
 copy is. Grids and audio carry that as a notice; `transcript` carries it in
@@ -61,6 +72,20 @@ video is served without them.
 Grids over a window, with `strategy: "uniform"`, or of a video with few
 keyframes decode every second they cover, so one call covers at most an hour.
 A longer one is `bad_input` and names that limit.
+
+### The transcript
+
+A transcription has three results, and only the first two are cached:
+
+- **Speech:** `transcript` holds the lines of the window. The transcript is
+  listed as a subtitle source and rides along with every grid. A window without
+  a line gives an empty `transcript`.
+- **No speech:** `transcript` is empty and `guidance` says "No speech found". It
+  is no subtitle source, and no answer recommends another transcription. An
+  empty transcript file of an older version counts as this.
+- **Failure:** the call is `failed`. This includes a reply of the API with text
+  but without timed segments, which is `environment`: the endpoint does not
+  support `verbose_json`.
 
 ### The audio clip
 

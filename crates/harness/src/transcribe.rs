@@ -27,9 +27,7 @@ pub(crate) mod wav;
 
 pub use prompt::{PROMPT_MAX_BYTES, effective_prompt};
 
-use std::path::Path;
-#[cfg(feature = "local-asr")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::config::Config;
 use crate::cache::Cache;
@@ -212,6 +210,40 @@ impl TranscriptId {
     }
 }
 
+/// What a finished transcription found. A failed one leaves nothing to find.
+#[derive(Debug)]
+pub enum Transcript {
+    /// Cues: the SRT file that core takes as subtitles, and its text.
+    Speech { path: PathBuf, srt: String },
+    /// Nobody speaks. The file holds no cue, which core refuses as a
+    /// subtitle source, so its path stays in here.
+    NoSpeech,
+}
+
+impl Transcript {
+    /// The file to hand to core, if there is anything in it.
+    pub fn subtitle(self) -> Option<PathBuf> {
+        match self {
+            Transcript::Speech { path, .. } => Some(path),
+            Transcript::NoSpeech => None,
+        }
+    }
+}
+
+/// The cached transcription of this content under `id`, if one is finished.
+pub fn find_transcript(
+    cache: &Cache,
+    fingerprint: &ContentId,
+    id: &TranscriptId,
+) -> Option<Transcript> {
+    let path = cache.find_transcript(fingerprint, id)?;
+    let srt = std::fs::read_to_string(&path).ok()?;
+    Some(match core_subtitle::parse_srt(&srt).is_empty() {
+        true => Transcript::NoSpeech,
+        false => Transcript::Speech { path, srt },
+    })
+}
+
 /// Render the cached SRT as `MM:SS text` lines, keeping the cues that
 /// overlap `window`. Timestamps stay absolute to the source, so a slice
 /// lines up with the grids of the same range.
@@ -287,7 +319,7 @@ pub struct Transcribed {
 }
 
 /// Transcribe `file` into an SRT at `out_srt` (written atomically via
-/// `.part`-then-rename). `prompt` is the effective conditioning text
+/// `.part`-then-rename); without speech it is empty ([`find_transcript`]). `prompt` is the effective conditioning text
 /// ([`effective_prompt`]); the caller must key `out_srt` by
 /// [`transcript_id`] over the same text. `on_step` receives coarse phase
 /// messages suitable for MCP progress notifications.

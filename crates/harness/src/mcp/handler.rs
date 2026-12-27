@@ -15,7 +15,7 @@ use super::deps::{Notifier, ServerDeps};
 use super::download::{Obtained, obtain, wait_out};
 use super::invoke::{audio_flow, run_invocation, transcribe_flow};
 use super::live::{self, Snapshot};
-use super::probe_cache::probe_media;
+use super::probe_cache::{lacks_transcript, probe_media};
 use super::wire::{
     capture_message, coerce_args, failed, foreign_scheme, is_url, json_result, pending_capture,
     pending_result,
@@ -291,7 +291,7 @@ fn view(
             for note in notices.iter().rev() {
                 plan.guidance.insert_str(0, &format!("Note: {note}. "));
             }
-            if probe.subtitles.is_empty() {
+            if lacks_transcript(&probe, &content, deps) {
                 offer_transcription(source, &mut plan, deps);
             }
             return Ok(json_result(&VideoBody::Plan(plan)));
@@ -309,7 +309,7 @@ fn view(
         Intent::Grid(grid) => decide(grid, &probe, &deps.config)?,
         Intent::Raw(raw) => decide_raw(raw.clone(), &probe, &deps.config)?,
     };
-    if probe.subtitles.is_empty() && deps.whisper.available(&deps.config) {
+    if deps.whisper.available(&deps.config) && lacks_transcript(&probe, &content, deps) {
         notices.push(format!(
             "no subtitles found for this source — call again with {} to generate a whisper \
              transcript; it then rides along with every grid",

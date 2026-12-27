@@ -19,7 +19,7 @@ use crate::plan::{Run, Sink, plan_response};
 use crate::schema::{ProbeSummary, VideoBody};
 use crate::sound;
 use crate::time::Window;
-use crate::transcribe::{self, render_transcript};
+use crate::transcribe::{self, Transcript, find_transcript, render_transcript};
 use agent_video_core::types::format_ts;
 
 // ── core invocation ──
@@ -47,7 +47,9 @@ pub(super) fn run_invocation(
         let transcript_id = transcript_id_for(content, deps);
         let key = (content.clone(), transcript_id.clone());
         match deps.transcriptions.admit_within(key, deps.transcribe_wait) {
-            Some(_hold) => deps.cache.find_transcript(content, &transcript_id),
+            Some(_hold) => {
+                find_transcript(&deps.cache, content, &transcript_id).and_then(Transcript::subtitle)
+            }
             None => {
                 transcript_in_flight = true;
                 None
@@ -68,7 +70,7 @@ pub(super) fn run_invocation(
         subtitle.as_deref(),
         &Sink::Json,
     )?;
-    Ok(Wire::new(&deps.config).ready(meta, &notices))
+    Ok(Wire::new(&deps.config).ready(meta, run.window, notices))
 }
 
 // ── original sound ──
@@ -110,7 +112,7 @@ pub(super) fn transcribe_flow(
     let prompt = effective_prompt_for(content, deps);
     let transcript_id = transcribe::transcript_id(&deps.config, &prompt);
     let mut decoded_end_seconds: Option<f64> = None;
-    {
+    let found = {
         // Single-flight per transcript (content × recipe): the cache check
         // and the whisper run share one keyed critical section, so a
         // concurrent transcribe for the same content blocks here and then
@@ -131,11 +133,10 @@ pub(super) fn transcribe_flow(
                  cache when it finishes — repeat this call to adopt it (or to wait again)",
             ));
         };
-        if deps
-            .cache
-            .find_transcript(content, &transcript_id)
-            .is_none()
-        {
+        let cached = || find_transcript(&deps.cache, content, &transcript_id);
+        if let Some(found) = cached() {
+            found
+        } else {
             let out = deps.cache.transcript_path(content, &transcript_id);
             let mut step = 0.0f64;
             let outcome =
@@ -145,26 +146,27 @@ pub(super) fn transcribe_flow(
                         notify(step, None, message.to_string());
                     })?;
             decoded_end_seconds = Some(outcome.decoded_end_seconds);
+            // Just written, so only a concurrent sweep can have taken it: a
+            // benign race, and a retry regenerates it.
+            cached().ok_or_else(|| {
+                Fault::transient(
+                    "the transcript was evicted by a concurrent cache sweep just as it was \
+                     being read back — repeat this call to regenerate it",
+                )
+            })?
         }
-    }
-    // The transcript is this call's product, not a side effect: read it
-    // back and answer with the text itself. With age-sweep removals vetoed
-    // by a concurrent touch ([`crate::cache::Cache::evict`]), the only
-    // remaining way for it to be absent here is the narrow
-    // recheck-to-unlink window of a rival process's sweep — a benign race
-    // at the age boundary, not a bug: a retry regenerates it.
-    let srt_path = deps
-        .cache
-        .find_transcript(content, &transcript_id)
-        .ok_or_else(transcript_swept)?;
-    let srt = std::fs::read_to_string(&srt_path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => transcript_swept(),
-        _ => Fault::internal(format!(
-            "cannot read the cached transcript {}: {e}",
-            srt_path.display()
-        )),
-    })?;
-    let transcript = render_transcript(&srt, window);
+    };
+    let (transcript, outcome) = match &found {
+        Transcript::Speech { srt, .. } => (
+            render_transcript(srt, window),
+            "Transcript cached — it rides along with every grid from now on.",
+        ),
+        Transcript::NoSpeech => (
+            String::new(),
+            "No speech found in this video. That is the answer for all of it, and it is \
+             cached; want: \"audio\" gives the sound itself.",
+        ),
+    };
     // Coverage is measured before VAD; sparse speech is not truncated audio.
     let truncation_note = decoded_end_seconds
         .filter(|&a| crate::probe::materially_truncated(a, probe.duration))
@@ -180,22 +182,9 @@ pub(super) fn transcribe_flow(
     let next = plan_response(source, probe, &deps.config);
     Ok(json_result(&VideoBody::Transcript {
         transcript,
-        guidance: format!(
-            "{truncation_note}{notes}Transcript cached — it rides along with every grid \
-             from now on. {}",
-            next.guidance
-        ),
+        guidance: format!("{truncation_note}{notes}{outcome} {}", next.guidance),
         recommended_calls: next.recommended_calls,
     }))
-}
-
-/// A transcript removed by a concurrent cache sweep between its creation
-/// (or adoption) and its readback: transient, not an agent-video bug.
-fn transcript_swept() -> Fault {
-    Fault::transient(
-        "the transcript was evicted by a concurrent cache sweep just as it was being read \
-         back — repeat this call to regenerate it",
-    )
 }
 
 #[cfg(test)]

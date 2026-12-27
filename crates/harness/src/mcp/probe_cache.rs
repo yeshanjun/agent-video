@@ -11,7 +11,7 @@ use super::deps::ServerDeps;
 use crate::fault::Fault;
 use crate::identity::{ContentId, fingerprint_file};
 use crate::schema::ProbeSummary;
-use crate::transcribe;
+use crate::transcribe::{self, Transcript};
 
 /// The effective whisper conditioning text for this content: the
 /// operator's `whisper.prompt`, else a continuation shaped from the
@@ -126,14 +126,24 @@ pub(super) fn probe_media(
             .into_iter()
             .map(|name| format!("sidecar {name}")),
     );
-    if deps
-        .cache
-        .find_transcript(&fp.id, &transcript_id_for(&fp.id, deps))
-        .is_some()
-    {
+    if let Some(Transcript::Speech { .. }) = cached_transcript(&fp.id, deps) {
         probe.subtitles.push("transcript (whisper)".to_string());
     }
     Ok((probe, fp.id))
+}
+
+/// The finished transcription of this content under today's recipe.
+fn cached_transcript(content: &ContentId, deps: &ServerDeps) -> Option<Transcript> {
+    transcribe::find_transcript(&deps.cache, content, &transcript_id_for(content, deps))
+}
+
+/// Whether a transcription could still give this source its first subtitles.
+pub(super) fn lacks_transcript(
+    probe: &ProbeSummary,
+    content: &ContentId,
+    deps: &ServerDeps,
+) -> bool {
+    probe.subtitles.is_empty() && cached_transcript(content, deps).is_none()
 }
 
 #[cfg(test)]

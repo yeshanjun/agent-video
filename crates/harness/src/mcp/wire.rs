@@ -11,9 +11,10 @@ use rmcp::model::{CallToolResult, ContentBlock};
 
 use super::download::Pace;
 use crate::fault::Fault;
-use crate::plan::format_bytes;
+use crate::plan::{format_bytes, quiet_end};
 use crate::schema::{Look, Strategy, TimeValue, VideoArgs, VideoBody, Want, wire_names};
 use crate::sound::Sound;
+use crate::time::Window;
 use agent_video_core::media::clip::CLIP_MIME;
 use agent_video_core::types::{GridImage, format_ts};
 use agent_video_core::wire::Coverage;
@@ -244,26 +245,36 @@ impl Wire {
         }
     }
 
-    /// Render a document into a result that fits the ceiling.
-    pub(super) fn ready(&self, mut meta: CoreMetadata, notices: &[String]) -> CallToolResult {
-        let mut notices = notices.to_vec();
+    /// Render the document of a run over `window` into a result that fits the
+    /// ceiling.
+    pub(super) fn ready(
+        &self,
+        mut meta: CoreMetadata,
+        window: Option<Window>,
+        mut notices: Vec<String>,
+    ) -> CallToolResult {
         // The text block is charged first and never dropped: it carries
         // the ranges and subtitles that make any returned image legible,
         // and a transcript can make it large enough to matter.
         let spent = describe_grids(&meta, &notices).len() + RESPONSE_OVERHEAD;
         let kept = self.fits(&meta.grids, spent);
         if kept < meta.grids.len() {
-            let resumes_at = format_ts(meta.grids[kept].time_range.start());
+            let start = window.map_or(0.0, |window| window.start());
+            let resumes_at = format_ts(next_page(&meta.grids, kept, start) as f32);
             let dropped = meta.grids.len() - kept;
             let total = meta.grids.len();
             let ceiling = crate::plan::format_bytes(self.max_bytes as u64);
             notices.push(format!(
                 "response budget: {dropped} of {total} grids did not fit the {ceiling} \
-                 ceiling and were dropped. Call again with from: {resumes_at} for the rest, \
-                 or use the CLI (`agent-video watch -o dir/`), which writes grids as files \
-                 and has no such ceiling."
+                 ceiling and were dropped. Call again with from: {resumes_at} for the rest; it \
+                 can repeat a frame or a subtitle of this answer. Or use the CLI \
+                 (`agent-video watch -o dir/`), which writes grids as files and has no such \
+                 ceiling."
             ));
             meta.grids.truncate(kept);
+        } else if let Some(window) = window {
+            // Not when grids are dropped: the end is then on a later page.
+            notices.extend(quiet_end(window, &meta));
         }
         ready_result(meta, &notices)
     }
@@ -318,6 +329,24 @@ impl Wire {
         }
         grids.len()
     }
+}
+
+/// The second at which the next page starts when only the first `kept` of
+/// `grids` fit a page that started at `start`.
+///
+/// Subtitles go to the nearest grid, so everything before the end of the kept
+/// ones was given, and what lies between them and the next grid was not. The
+/// document rounds its times to the nearest second; one second less is never
+/// after the real end. A page too short for that goes on at the first dropped
+/// grid, and always moves forward.
+fn next_page(grids: &[agent_video_core::wire::Grid], kept: usize, start: f64) -> f64 {
+    let ends = grids[..kept].iter().map(|grid| grid.time_range.end());
+    let given = f64::from(ends.fold(0.0, f32::max)) - 1.0;
+    let dropped = f64::from(grids[kept].time_range.start());
+    [given, dropped]
+        .into_iter()
+        .find(|&at| at > start)
+        .unwrap_or(start.floor() + 1.0)
 }
 
 /// Render a parsed core document: one text block, then the grid images.
@@ -459,7 +488,8 @@ mod tests {
                 grid("00:00-01:00", 64 * 1024),
                 grid("01:00-02:00", 64 * 1024),
             ]),
-            &[],
+            None,
+            Vec::new(),
         );
         assert_eq!(images(&r), 2);
         assert!(!text(&r).contains("response budget"), "{}", text(&r));
@@ -476,7 +506,8 @@ mod tests {
                 grid("01:00-02:00", 64 * 1024),
                 grid("02:00-03:00", 64 * 1024),
             ]),
-            &[],
+            None,
+            Vec::new(),
         );
         assert_eq!(images(&r), 2, "the tail goes, the window's start stays");
     }
@@ -492,7 +523,8 @@ mod tests {
                 grid("01:00-02:00", 64 * 1024),
                 grid("02:00-03:00", 64 * 1024),
             ]),
-            &[],
+            None,
+            Vec::new(),
         );
         assert!(
             wire_bytes(&r) <= ceiling_for(2),
@@ -512,7 +544,7 @@ mod tests {
             grid("01:00-02:00", 64 * 1024),
         ];
         grids[0].subtitles = Some("x".repeat(64 * 1024));
-        let r = wire.ready(doc(grids), &[]);
+        let r = wire.ready(doc(grids), None, Vec::new());
         assert_eq!(
             images(&r),
             1,
@@ -521,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn names_the_call_that_resumes_from_the_first_dropped_grid() {
+    fn names_a_call_that_resumes_before_the_end_of_the_last_kept_grid() {
         let wire = Wire {
             max_bytes: ceiling_for(1),
         };
@@ -530,16 +562,30 @@ mod tests {
                 grid("00:00-01:00", 64 * 1024),
                 grid("01:00-02:00", 64 * 1024),
             ]),
-            &[],
+            None,
+            Vec::new(),
         );
         let text = text(&r);
-        assert!(text.contains("from: 01:00"), "{text}");
+        assert!(text.contains("from: 00:59"), "{text}");
+    }
+
+    #[test]
+    fn the_next_page_moves_forward_past_grids_that_overlap() {
+        let at = |ranges: &[&str], start| {
+            let grids: Vec<Grid> = ranges.iter().map(|range| grid(range, 1)).collect();
+            next_page(&grids, 1, start)
+        };
+        // The dropped entry is a static stretch inside the grid that was kept.
+        assert_eq!(at(&["00:00-05:00", "00:10-01:20"], 0.0), 299.0);
+        // The kept grid ends where the page began.
+        assert_eq!(at(&["00:30-00:31", "01:00-02:00"], 30.0), 60.0);
+        assert_eq!(at(&["00:30-00:31", "00:30-02:00"], 30.0), 31.0);
     }
 
     #[test]
     fn answers_one_oversized_grid_rather_than_withholding_everything() {
         let wire = Wire { max_bytes: 10 };
-        let r = wire.ready(doc(vec![grid("00:00-01:00", 64 * 1024)]), &[]);
+        let r = wire.ready(doc(vec![grid("00:00-01:00", 64 * 1024)]), None, Vec::new());
         assert_eq!(
             images(&r),
             1,

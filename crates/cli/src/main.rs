@@ -677,7 +677,7 @@ fn run_watch(
         .ok()
         .and_then(|fp| {
             let id = harness::transcribe::transcript_id_for(&cache, &cfg, &fp.id);
-            cache.find_transcript(&fp.id, &id)
+            harness::transcribe::find_transcript(&cache, &fp.id, &id)?.subtitle()
         });
 
     let meta = run_core(
@@ -689,7 +689,10 @@ fn run_watch(
     )
     .map_err(|e| anyhow::anyhow!("{}", e.message))?;
 
-    for notice in &run.notices {
+    let quiet = run
+        .window
+        .and_then(|window| harness::plan::quiet_end(window, &meta));
+    for notice in run.notices.iter().chain(&quiet) {
         eprintln!("note: {notice}");
     }
     println!("{}", serde_json::to_string_pretty(&meta)?);
@@ -747,11 +750,22 @@ fn run_audio(
 /// `transcript`: the spoken text over a window, cached after the first run.
 fn run_transcript(source: &str, from: Option<String>, until: Option<String>) -> anyhow::Result<()> {
     use harness::schema::TimeValue;
+    use harness::transcribe::{Transcript, find_transcript};
 
     let dirs = harness::config::BaseDirs::detect();
     let cfg = harness::config::load_config(&dirs)?;
     let probe = probe_local(source)?;
     let media = std::path::Path::new(source);
+    // Before the transcription, which costs an upload of the whole track.
+    let (window, notices) = harness::time::resolve_window(
+        from.map(TimeValue::Text).as_ref(),
+        until.map(TimeValue::Text).as_ref(),
+        probe.duration,
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e.0))?;
+    for notice in &notices {
+        eprintln!("note: {notice}");
+    }
 
     if !harness::transcribe::available(&cfg) {
         anyhow::bail!(
@@ -766,29 +780,25 @@ fn run_transcript(source: &str, from: Option<String>, until: Option<String>) -> 
     let prompt = harness::transcribe::effective_prompt_for(&cache, &cfg, &fingerprint);
     let id = harness::transcribe::transcript_id(&cfg, &prompt);
 
-    let srt_path = match cache.find_transcript(&fingerprint, &id) {
-        Some(path) => path,
+    let found = match find_transcript(&cache, &fingerprint, &id) {
+        Some(found) => found,
         None => {
             let out = cache.transcript_path(&fingerprint, &id);
             harness::transcribe::transcribe(&cfg, media, &out, &prompt, &mut |message| {
                 eprintln!("{message}");
             })
             .map_err(|e| anyhow::anyhow!("{}", e.message))?;
-            cache
-                .find_transcript(&fingerprint, &id)
+            find_transcript(&cache, &fingerprint, &id)
                 .ok_or_else(|| anyhow::anyhow!("transcript vanished after being written"))?
         }
     };
 
-    let window = harness::time::resolve_window(
-        from.map(TimeValue::Text).as_ref(),
-        until.map(TimeValue::Text).as_ref(),
-        probe.duration,
-    )
-    .map_err(|e| anyhow::anyhow!("{}", e.0))?
-    .0;
-    let srt = std::fs::read_to_string(&srt_path)?;
-    println!("{}", harness::transcribe::render_transcript(&srt, window));
+    match found {
+        Transcript::Speech { srt, .. } => {
+            println!("{}", harness::transcribe::render_transcript(&srt, window));
+        }
+        Transcript::NoSpeech => eprintln!("note: no speech found in {source}"),
+    }
     Ok(())
 }
 
