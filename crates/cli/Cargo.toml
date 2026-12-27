@@ -23,7 +23,7 @@ local-asr = ["agent-video-harness/local-asr"]
 
 [dependencies]
 agent-video-core = { path = "../core", features = ["clap"] }
-agent-video-harness = { path = "../harness", default-features = false }
+agent-video-harness = { path = "../harness", default-features = false, features = ["clap"] }
 clap = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }

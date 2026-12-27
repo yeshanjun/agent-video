@@ -74,6 +74,11 @@ impl Quality {
 /// Intent-level presets; mapped to core parameters in `look.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "clap",
+    derive(clap::ValueEnum),
+    value(rename_all = "snake_case")
+)]
 pub enum Look {
     Overview,
     Detailed,
@@ -119,12 +124,20 @@ pub fn wire_names<T: Serialize>(all: &[T]) -> Vec<String> {
 /// [`Look`], which controls frame size/density within the chosen moments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "clap",
+    derive(clap::ValueEnum),
+    value(rename_all = "snake_case")
+)]
 pub enum Strategy {
     /// Keyframes plus fill in sparse stretches; the default.
+    #[cfg_attr(feature = "clap", value(help = None))]
     Adaptive,
     /// Only I-frames: cheapest scan, blind inside static shots.
+    #[cfg_attr(feature = "clap", value(help = None))]
     Keyframes,
     /// Evenly spaced in time; for content where keyframes mislead.
+    #[cfg_attr(feature = "clap", value(help = None))]
     Uniform,
 }
 

@@ -23,6 +23,7 @@ use agent_video_core::pipeline::{self, parse_range};
 use agent_video_core::source::Source;
 use agent_video_core::types::{TimeRange, format_ts};
 use agent_video_harness as harness;
+use harness::schema::{Look, Strategy};
 
 /// The CLI's diagnostic renderer: turns the kernel's typed [`Event`]s back
 /// into the exact stderr lines the tool has always printed.
@@ -182,10 +183,10 @@ enum Command {
         until: Option<String>,
         /// How to look; omit for a balanced default.
         #[arg(long, value_enum)]
-        look: Option<LookArg>,
+        look: Option<Look>,
         /// Which moments to sample; omit for the lenient adaptive default.
         #[arg(long, value_enum)]
-        strategy: Option<StrategyArg>,
+        strategy: Option<Strategy>,
     },
     /// Transcribe a video's audio with whisper and print the cue lines.
     /// The result is cached, and later `watch` runs carry it as subtitles.
@@ -242,49 +243,6 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
-}
-
-/// The `look` presets, in the wire spelling the tool advertises. Mirrored
-/// exhaustively so a new preset fails to compile here until it is spelled.
-#[derive(Clone, Copy, clap::ValueEnum)]
-#[value(rename_all = "snake_case")]
-enum LookArg {
-    Overview,
-    Detailed,
-    ReadText,
-    TrackMotion,
-}
-
-impl From<LookArg> for harness::schema::Look {
-    fn from(v: LookArg) -> Self {
-        use harness::schema::Look;
-        match v {
-            LookArg::Overview => Look::Overview,
-            LookArg::Detailed => Look::Detailed,
-            LookArg::ReadText => Look::ReadText,
-            LookArg::TrackMotion => Look::TrackMotion,
-        }
-    }
-}
-
-/// The `strategy` values, same mirror discipline as [`LookArg`].
-#[derive(Clone, Copy, clap::ValueEnum)]
-#[value(rename_all = "snake_case")]
-enum StrategyArg {
-    Adaptive,
-    Keyframes,
-    Uniform,
-}
-
-impl From<StrategyArg> for harness::schema::Strategy {
-    fn from(v: StrategyArg) -> Self {
-        use harness::schema::Strategy;
-        match v {
-            StrategyArg::Adaptive => Strategy::Adaptive,
-            StrategyArg::Keyframes => Strategy::Keyframes,
-            StrategyArg::Uniform => Strategy::Uniform,
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -649,8 +607,8 @@ fn run_watch(
     out: &std::path::Path,
     from: Option<String>,
     until: Option<String>,
-    look: Option<LookArg>,
-    strategy: Option<StrategyArg>,
+    look: Option<Look>,
+    strategy: Option<Strategy>,
 ) -> anyhow::Result<()> {
     use harness::core_run::{SelfSpawn, run_core};
     use harness::plan::Sink;
@@ -666,8 +624,8 @@ fn run_watch(
             from: from.as_ref(),
             until: until.as_ref(),
         },
-        look: look.map(Into::into),
-        strategy: strategy.map(Into::into),
+        look,
+        strategy,
     };
     let run = harness::plan::decide(&grid, &probe, &cfg).map_err(|e| anyhow::anyhow!("{}", e.0))?;
 
