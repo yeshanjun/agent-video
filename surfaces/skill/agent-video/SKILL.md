@@ -60,16 +60,17 @@ Protocol — the response always tells you what to do next:
    text block that places the clip on the video's clock, then one
    `audio/aac` block.
 
-Refining parameters:
+Parameters:
 
-- `from` — Window start: seconds (83) or timestamp ("1:23", "1:02:03"). A negative time counts from the end: "-5:00" is the last 5 minutes. Omit to start from the beginning. Live stream: 0 is now, negative is the past that the stream still keeps; without from and until, the last 30 seconds.
-- `until` — Window end, same formats. Omit to go to the end of the video. Live stream: `from: 0, until: 60` records the next minute.
-- `look` — How to look: overview (fast triage), detailed (denser sampling), read_text (few large frames to read on-screen text/UI), track_motion (dense small frames for fast action). Every look drops frames that look alike, so a small change of text can be missing. Subtitles ride along regardless. Omit for a balanced default.
-- `strategy` — Which moments become frames: adaptive (default: keyframes plus fill in sparse stretches, right for most footage), keyframes (cheapest scan, frames land on cuts — triage for edited footage, blind to changes inside static shots), uniform (evenly spaced samples — use when keyframes mislead: screen recordings, slides, long static takes). Orthogonal to look.
-- `want` — Which view to return over the window: grids (default — frame grids you read directly), transcript (the spoken text as "MM:SS text" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (metadata and follow-up calls, decoding nothing; for a URL, the qualities a file can have with their sizes, downloading nothing), file (save the video file for the user and return its path; URL only; the whole video, or of a live stream the part that from/until name; never hand the user the analysis copy). For a long video, transcript first is the cheapest way to find what is worth looking at.
-- `quality` — For `want: "file"`: "best" (default), or the largest height to accept, such as "720p".
 - `allow_large` — Download a file past the size limit. Set it only after an answer named the size. Not for a live stream.
+- `from` — Window start: seconds (83) or timestamp ("1:23", "1:02:03"). A negative time counts from the end: "-5:00" is the last 5 minutes. Omit to start from the beginning. Live stream: 0 is now, negative is the past that the stream still keeps; without from and until, the last 30 seconds.
+- `look` — How to look: overview (fast triage), detailed (denser sampling), read_text (few large frames to read on-screen text/UI), track_motion (dense small frames for fast action). Every look drops frames that look alike, so a small change of text can be missing. Subtitles ride along regardless. Omit for a balanced default.
+- `quality` — For `want: "file"`: "best" (default), or the largest height to accept, such as "720p".
 - `raw` — Expert escape hatch: verbatim agent-video core CLI arguments starting with the subcommand, e.g. "process --strategy keyframes --base-fps 0.2". Mutually exclusive with every other argument except `allow_large`. Input/output plumbing is injected by the server.
+- `source` — Local video file path or URL. A live URL always captures anew; to look at the same part again, pass the snapshot path from the answer.
+- `strategy` — Which moments become frames: adaptive (default: keyframes plus fill in sparse stretches, right for most footage), keyframes (cheapest scan, frames land on cuts — triage for edited footage, blind to changes inside static shots), uniform (evenly spaced samples — use when keyframes mislead: screen recordings, slides, long static takes). Orthogonal to look.
+- `until` — Window end, same formats as `from`. Omit to go to the end of the video. Live stream: `from: 0, until: 60` records the next minute.
+- `want` — Which view to return over the window: grids (default — frame grids you read directly), transcript (the spoken text as "MM:SS text" lines; whisper runs once and the result then rides along with every grid), audio (the original sound itself on the grids' clock, for what a transcript drops: tone, music, effects, who is speaking; AAC; a window too long for one response answers with its beginning and the `from` for the rest), plan (metadata and follow-up calls, decoding nothing; for a URL, the qualities a file can have with their sizes, downloading nothing), file (save the video file for the user and return its path; URL only; the whole video, or of a live stream the part that from/until name; never hand the user the analysis copy). For a long video, transcript first is the cheapest way to find what is worth looking at.
 
 ## URLs
 

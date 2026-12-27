@@ -332,7 +332,7 @@ pub fn video_input_schema() -> Value {
             },
             "until": {
                 "anyOf": [{ "type": "string" }, { "type": "number" }],
-                "description": "Window end, same formats. Omit to go to the end of the video. Live stream: `from: 0, until: 60` records the next minute."
+                "description": "Window end, same formats as `from`. Omit to go to the end of the video. Live stream: `from: 0, until: 60` records the next minute."
             },
             "look": {
                 "type": "string",
@@ -618,11 +618,12 @@ mod tests {
 
     /// Golden file: `surfaces/video.schema.json` feeds the surface generator
     /// (`scripts/gen-surfaces.ts`), which runs without a Rust toolchain. This
-    /// test keeps the pinned copy in lockstep with the schema here;
-    /// regenerate with `UPDATE_SURFACES=1 cargo test`, then
-    /// `bun run gen:surfaces`.
+    /// test keeps the pinned copy in lockstep with the schema here; the
+    /// failure names the two commands that regenerate everything.
     #[test]
     fn pinned_surface_schema_is_current() {
+        const REGENERATE: &str = "regenerate with `UPDATE_SURFACES=1 cargo test -p agent-video-harness --lib \
+             pinned_surface_schema_is_current`, then `bun run gen:surfaces`";
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../surfaces/video.schema.json");
         let expected = json!({
@@ -635,13 +636,12 @@ mod tests {
         }
         let pinned: Value = serde_json::from_str(
             &std::fs::read_to_string(&path)
-                .expect("surfaces/video.schema.json exists — UPDATE_SURFACES=1 cargo test"),
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}; {REGENERATE}", path.display())),
         )
         .expect("pinned schema is valid JSON");
         assert_eq!(
             pinned, expected,
-            "surfaces/video.schema.json is stale — regenerate with UPDATE_SURFACES=1 cargo \
-             test, then bun run gen:surfaces"
+            "surfaces/video.schema.json is stale; {REGENERATE}"
         );
     }
 
