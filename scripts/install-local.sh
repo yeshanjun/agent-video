@@ -20,6 +20,10 @@
 #   AV_BUILD=dynamic|static    AV_ASSUME_YES=1
 #   AV_INTEGRATE=yes|no        (copy skill + register the video MCP server,
 #                               pointing every entry at the LOCAL binary)
+#
+# Other tools' config is changed only when you agree at a prompt, or with
+# --integrate / AV_INTEGRATE=yes. An entry of the same name that runs another
+# command is kept and reported.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +32,6 @@ ARCH="$(uname -m)"
 
 # ── defaults (env → flag can override) ───────────────────────────────────────
 ASSUME_YES="${AV_ASSUME_YES:-0}"          # 1 = never prompt, take resolved values
-NONINTERACTIVE=0                           # 1 = --non-interactive: prompt-free, no tty
 INSTALL_ASR="${AV_ASR:-}"                  # yes|no|"" (ask)
 INSTALL_YTDLP="${AV_YTDLP:-}"             # yes|no|"" (ask)
 BIN_DIR="${AV_BIN_DIR:-$HOME/.local/bin}"
@@ -45,8 +48,8 @@ usage() {
   cat <<'EOF'
 
 Usage: scripts/install-local.sh [options]
-  -y, --yes                 Non-interactive; accept resolved defaults.
-      --non-interactive     Like --yes but also refuse to read from a tty.
+  -y, --yes, --non-interactive
+                            Never prompt; accept resolved defaults.
       --asr[=yes|no]        Install local ASR weights (default: ask / no).
       --yt-dlp[=yes|no]     Install/verify yt-dlp for site URLs.
       --bin-dir <dir>       Install directory (default: ~/.local/bin).
@@ -57,7 +60,8 @@ Usage: scripts/install-local.sh [options]
       --binary <path>       Install this prebuilt local binary (no build).
       --integrate[=yes|no]  Copy the skill + register the `video` MCP server
                             into detected agents (pi/Claude/Codex/Cursor),
-                            each pointed at the local binary.
+                            each pointed at the local binary (default: ask;
+                            off without a person to ask).
   -h, --help                Show this help.
 EOF
 }
@@ -68,8 +72,7 @@ optval() { # split "--flag=value"; echo value or empty
 }
 while [ $# -gt 0 ]; do
   case "$1" in
-    -y|--yes) ASSUME_YES=1 ;;
-    --non-interactive) ASSUME_YES=1; NONINTERACTIVE=1 ;;
+    -y|--yes|--non-interactive) ASSUME_YES=1 ;;
     --asr|--asr=*) INSTALL_ASR="$(optval "$1")"; INSTALL_ASR="${INSTALL_ASR:-yes}" ;;
     --no-asr) INSTALL_ASR=no ;;
     --yt-dlp|--yt-dlp=*) INSTALL_YTDLP="$(optval "$1")"; INSTALL_YTDLP="${INSTALL_YTDLP:-yes}" ;;
@@ -95,15 +98,13 @@ info() { printf '  %s\n' "$*"; }
 warn() { printf '\033[33mwarn:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
-# ask <prompt> <default yes|no> → returns 0 for yes. Honors --yes/--non-interactive.
+# Whether a person is there to answer.
+interactive() { [ "$ASSUME_YES" != 1 ] && [ -t 0 ]; }
+
+# ask <prompt> <default yes|no> → returns 0 for yes; the default when nobody answers.
 ask() {
   local prompt="$1" default="$2" reply
-  if [ "$ASSUME_YES" = 1 ]; then
-    [ "$default" = yes ] && return 0 || return 1
-  fi
-  if [ "$NONINTERACTIVE" = 1 ] || [ ! -t 0 ]; then
-    [ "$default" = yes ] && return 0 || return 1
-  fi
+  interactive || { [ "$default" = yes ]; return; }
   local hint="[y/N]"; [ "$default" = yes ] && hint="[Y/n]"
   read -r -p "$prompt $hint " reply || reply=""
   reply="${reply:-$default}"
@@ -152,10 +153,9 @@ if [ -z "$INSTALL_YTDLP" ]; then
   fi
 fi
 
-# 4. platform integrations — default: ask (interactive) / off (non-interactive),
-# since it writes into other tools' config. Env/flag override wins.
+# 3. platform integrations
 if [ -z "$DO_INTEGRATE" ]; then
-  if ask "Wire the skill + MCP server into your agents (pi/Claude/Codex/Cursor)?" yes; then
+  if interactive && ask "Wire the skill + MCP server into your agents (pi/Claude/Codex/Cursor)?" yes; then
     DO_INTEGRATE=yes
   else
     DO_INTEGRATE=no
@@ -196,6 +196,7 @@ fi
 
 # ── install ──────────────────────────────────────────────────────────────────
 mkdir -p "$BIN_DIR"
+BIN_DIR="$(cd "$BIN_DIR" && pwd)"  # other tools run it from their own directory
 install -m 0755 "$BIN_SRC" "$BIN_DIR/agent-video"
 BIN="$BIN_DIR/agent-video"
 bold "Installed $BIN"
@@ -245,33 +246,74 @@ if [ "$INSTALL_ASR" = yes ]; then
 fi
 
 # ── platform integrations (skill + MCP + pi extension) ───────────────────────
-# Every wired surface points at the LOCAL binary ($BIN), not npm. The committed
-# surfaces under surfaces/ target the public npm distribution, so we reuse only
-# the skill payload verbatim and synthesize MCP entries against $BIN here.
-SKILL_SRC="$ROOT/surfaces/skill/agent-video"
+# Every wired surface points at the LOCAL binary ($BIN), not npm.
 
-copy_skill() { # <dest-skills-dir> <label>
-  local dir="$1" label="$2"
-  [ -d "$SKILL_SRC" ] || { warn "skill source missing: $SKILL_SRC"; return; }
-  mkdir -p "$dir"
-  cp -R "$SKILL_SRC" "$dir/"
-  info "skill → $dir/agent-video  ($label)"
+# Report an entry that is not this installer's to change.
+kept() { # <label> <where> <what it is>
+  warn "$1: kept $3 in $2; to use this build, remove it and run the installer again"
 }
 
-# Merge a `video` server (→ $BIN mcp) into a JSON mcpServers config, in place.
+# The committed skill names the npm package; the installed one names $BIN.
+copy_skill() { # <dest-skills-dir> <label>
+  local dir="$1/agent-video" label="$2" sh_bin
+  if [ -e "$dir/SKILL.md" ] && ! grep -qF "$BIN" "$dir/SKILL.md"; then
+    kept "$label" "$dir" "a skill that does not run $BIN"; return
+  fi
+  mkdir -p "$dir"
+  printf -v sh_bin %q "$BIN"
+  AV_SH="$sh_bin" AV_JSON="\"$BIN\", \"args\": [\"mcp\"]" awk '
+    function swap(from, to,    at, done) {
+      while ((at = index($0, from)) > 0) {
+        done = done substr($0, 1, at - 1) to
+        $0 = substr($0, at + length(from))
+      }
+      $0 = done $0
+    }
+    {
+      swap("npx -y @agent-video/cli", ENVIRON["AV_SH"])
+      swap("\"npx\", \"args\": [\"-y\", \"@agent-video/cli\", \"mcp\"]", ENVIRON["AV_JSON"])
+      print
+    }' "$ROOT/surfaces/skill/agent-video/SKILL.md" > "$dir/SKILL.md"
+  info "skill → $dir  ($label)"
+}
+
+# Add a `video` server (→ $BIN mcp) to a JSON mcpServers config, in place.
 mcp_merge_json() { # <config-file> <label>
-  local cfg="$1" label="$2" tmp
-  mkdir -p "$(dirname "$cfg")"
-  if command -v jq >/dev/null 2>&1; then
-    [ -f "$cfg" ] || echo '{}' > "$cfg"
-    tmp="$(mktemp)"
-    jq --arg bin "$BIN" '.mcpServers.video = {command: $bin, args: ["mcp"]}' "$cfg" > "$tmp" \
-      && mv "$tmp" "$cfg" && info "mcp → $cfg  ($label)" \
-      || { rm -f "$tmp"; warn "could not update $cfg ($label)"; }
-  else
+  local cfg="$1" label="$2" tmp old
+  if ! command -v jq >/dev/null 2>&1; then
     warn "jq not found — add to $cfg ($label) under \"mcpServers\":"
     printf '\n  "video": { "command": "%s", "args": ["mcp"] }\n\n' "$BIN"
+    return
   fi
+  mkdir -p "$(dirname "$cfg")"
+  [ -f "$cfg" ] || echo '{}' > "$cfg"
+  old="$(jq -c '.mcpServers.video // empty' "$cfg")" || { warn "could not read $cfg ($label)"; return; }
+  if [ -n "$old" ]; then
+    if jq -e --arg bin "$BIN" '.command == $bin and .args == ["mcp"]' <<<"$old" >/dev/null; then
+      info "mcp: already in $cfg  ($label)"
+    else
+      kept "$label" "$cfg" "the MCP server \"video\" $old"
+    fi
+    return
+  fi
+  tmp="$(mktemp)"
+  jq --arg bin "$BIN" '.mcpServers.video = {command: $bin, args: ["mcp"]}' "$cfg" > "$tmp" \
+    && mv "$tmp" "$cfg" && info "mcp → $cfg  ($label)" \
+    || { rm -f "$tmp"; warn "could not update $cfg ($label)"; }
+}
+
+# Claude Code owns its config file, so it is asked instead of read.
+mcp_add_claude() {
+  local old
+  if old="$(claude mcp get video 2>/dev/null)"; then
+    if grep -qF "Command: $BIN" <<<"$old"; then
+      info "mcp: already registered  (claude)"
+    else
+      kept claude "Claude Code" "the MCP server \"video\" ($(sed -n 's/^ *Command: *//p' <<<"$old"))"
+    fi
+    return
+  fi
+  claude mcp add video -- "$BIN" mcp && info "claude mcp add video ✓" || warn "claude mcp add failed"
 }
 
 # node's `${platform}-${arch}` key, matching the extension's resolveBinary().
@@ -295,7 +337,10 @@ node_platform_key() {
 # returns. The package must live at a stable path: pi records the path in
 # settings and loads from it in place, so a temp dir would vanish under it.
 install_pi_extension() { # → 0 on success
-  local key pkg bin_name
+  local key pkg bin_name settings="$HOME/.pi/agent/settings.json"
+  if grep -qF 'npm:@agent-video/pi' "$settings" 2>/dev/null; then
+    kept pi "$settings" "the npm package @agent-video/pi, which has the same tool"; return
+  fi
   key="$(node_platform_key)"
   bin_name=agent-video; [ "$OS" = win32 ] && bin_name=agent-video.exe
   pkg="${AV_PI_PKG_DIR:-$HOME/.local/share/agent-video/pi}"
@@ -326,11 +371,19 @@ EOF
   pi install "$pkg" && info "pi extension → $pkg  (binary: $BIN)"
 }
 
-# Codex uses TOML; append a [mcp_servers.video] block unless one exists.
+# Codex uses TOML; append a [mcp_servers.video] block unless one exists in
+# any spelling: a second one makes the whole file invalid.
 mcp_merge_codex() { # <config.toml>
-  local cfg="$1"
-  if grep -q '^\[mcp_servers\.video\]' "$cfg" 2>/dev/null; then
-    info "codex: [mcp_servers.video] already in $cfg (left as-is)"; return
+  local cfg="$1" old
+  old="$(grep -E -A3 '^[[:space:]]*(\[[[:space:]]*)?(mcp_servers[[:space:]]*\.[[:space:]]*)?"?video"?[[:space:]]*[].=]' \
+    "$cfg" 2>/dev/null || true)"
+  if [ -n "$old" ]; then
+    if grep -qF "\"$BIN\"" <<<"$old"; then
+      info "mcp: already in $cfg  (codex)"
+    else
+      kept codex "$cfg" "the MCP server \"video\" ($(grep -m1 command <<<"$old" || true))"
+    fi
+    return
   fi
   mkdir -p "$(dirname "$cfg")"
   printf '\n[mcp_servers.video]\ncommand = "%s"\nargs = ["mcp"]\n' "$BIN" >> "$cfg"
@@ -355,8 +408,7 @@ if [ "$DO_INTEGRATE" = yes ]; then
     ask "Claude: copy the skill?" yes && copy_skill "$HOME/.claude/skills" claude
     if command -v claude >/dev/null 2>&1 \
        && ask "Claude Code: register MCP via 'claude mcp add'?" yes; then
-      claude mcp add video -- "$BIN" mcp \
-        && info "claude mcp add video ✓" || warn "claude mcp add failed"
+      mcp_add_claude
     fi
   fi
   case "$OS" in
