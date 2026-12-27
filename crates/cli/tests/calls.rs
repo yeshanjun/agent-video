@@ -420,12 +420,13 @@ fn a_still_that_did_not_fit_is_named_with_a_window_that_shows_it() {
             brightness(&pictures[0], &host) > 50.0,
             "the still was dropped"
         );
-        let named = format!("The picture did not change from {span}");
+        let named = format!("The sampled frames looked alike from {span}");
         let Some((from, until)) = window else {
             assert!(text.contains(&(named + ". ")), "{text}");
             continue;
         };
-        let call = format!("; to see it, call with only from: 00:{from:02}, until: 00:{until:02}.");
+        let call =
+            format!("; to see one, call with only from: 00:{from:02}, until: 00:{until:02}.");
         assert!(text.contains(&(named + &call)), "{text}");
         let (text, pictures) = server
             .view(&film.media, json!({"from": from, "until": until}))

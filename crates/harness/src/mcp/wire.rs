@@ -424,7 +424,7 @@ impl Rest {
         }
         for &(start, end) in &self.stills {
             text += &format!(
-                " The picture did not change from {} to {}",
+                " The sampled frames looked alike from {} to {}",
                 clock(start),
                 clock(end)
             );
@@ -432,7 +432,7 @@ impl Rest {
             let until = (end - 1.0).min(from + STILL_SECONDS);
             if from < until {
                 text += &format!(
-                    "; to see it, call with only from: {}, until: {}",
+                    "; to see one, call with only from: {}, until: {}",
                     clock(from),
                     clock(until)
                 );
@@ -884,7 +884,7 @@ mod tests {
                     let window = format!("from: {window}");
                     let (from, until) = (clocks(&window, "from: "), clocks(&window, "until: "));
                     let shown = film.pictures(from[0], until[0]);
-                    if why.contains("did not change") {
+                    if why.contains("looked alike") {
                         assert!(shown[0].black, "case {case}: {part} shows {shown:?}");
                         stills += 1;
                     } else {
@@ -953,7 +953,7 @@ mod tests {
         assert!(text.contains("Call again with from: 05:01 "), "{text}");
         assert!(
             text.contains(
-                "from 00:00 to 01:20; to see it, call with only from: 00:01, until: 00:06."
+                "from 00:00 to 01:20; to see one, call with only from: 00:01, until: 00:06."
             ),
             "{text}"
         );

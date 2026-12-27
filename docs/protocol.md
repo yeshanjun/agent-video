@@ -62,8 +62,8 @@ Two notices are about time:
     page. The notice says so and names the `from` and `until` that show it.
   - A dropped STATIC grid does not move the next page, which can lack it: black
     frames are left out beside other pictures. The notice says from when to when
-    the picture did not change, and names a `from` and `until` of at most 5 s
-    inside that time that show it. A span under 3 s has no such window, because
+    the sampled frames looked alike, which does not rule out a small change, and
+    names a `from` and `until` of at most 5 s inside that time that show one. A span under 3 s has no such window, because
     its times are rounded; the notice then gives the span alone.
 
   When nothing else was dropped, there is no next page.
