@@ -62,7 +62,16 @@ class Home {
 		chmodSync(this.path(`stubs/${name}`), 0o755)
 	}
 
-	command = (...args: string[]) => ['bash', INSTALLER, '--binary', this.path('stubs/stub'), ...args]
+	/** A checkout that has a static build and nothing else. */
+	staticBuild(): string {
+		this.put('repo/scripts/install-local.sh', readFileSync(INSTALLER, 'utf8'))
+		this.put('repo/target/static/agent-video', '#!/bin/sh\necho "$@" >> "$HOME/calls/agent-video"\n')
+		chmodSync(this.path('repo/target/static/agent-video'), 0o755)
+		return this.path('repo/scripts/install-local.sh')
+	}
+
+	installer = [INSTALLER, '--binary', this.path('stubs/stub')]
+	command = (...args: string[]) => ['bash', ...this.installer, ...args]
 	env = () => ({ HOME: this.dir, TMPDIR: tmpdir(), PATH: `${this.dir}/stubs:/usr/bin:/bin` })
 
 	/** Run without a person to ask. */
@@ -366,4 +375,29 @@ test('a refused yt-dlp install does not go on to a manager that would overwrite 
 	home.link('tools/yt-dlp', 'user/nothing')
 	await home.run('--yt-dlp')
 	expect(home.read('calls/yt-dlp')).toBe('uv\n')
+})
+
+test('a static build is installed without a word about local recognition', async () => {
+	home.installer = [home.staticBuild(), '--static', '--no-build']
+	const output = await home.answer(() => 'y\n', '--no-yt-dlp', '--no-integrate')
+	expect(output).toContain('Done.')
+	expect(output).not.toMatch(/weights|install-asr/)
+	expect(home.has(BIN)).toBe(true)
+	expect(home.has('calls/agent-video')).toBe(false)
+})
+
+test('a static build refuses the weights before anything is written', async () => {
+	home.installer = [home.staticBuild(), '--static', '--no-build']
+	const before = home.tree()
+	const { code, output } = await home.run('--asr')
+	expect(code).toBe(1)
+	expect(output).toContain('no local recognition')
+	expect(home.tree()).toEqual(before)
+})
+
+test('with --binary, the build mode does not decide about the weights', async () => {
+	home.script('stub', 'echo "$@" >> "$HOME/calls/agent-video"')
+	expect(await install('--static')).toContain('install-asr')
+	await install('--static', '--asr')
+	expect(home.read('calls/agent-video')).toBe('install-asr\n')
 })
