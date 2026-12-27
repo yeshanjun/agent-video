@@ -353,15 +353,17 @@ mcp_merge_json() { # <config-file> <label>
 
 # Claude Code and Codex own their config files, so their commands are asked.
 # `codex mcp add` replaces an entry: add only after the clear answer that there is none.
+# Without a scope, claude adds the server for the current directory only.
 mcp_add_cli() { # <claude|codex> <where to add by hand> <what>
-  local out
+  local out scope=""
+  [ "$1" != claude ] || scope=user
   if out="$("$1" mcp get video 2>&1 </dev/null)"; then
     if [ "$(sed -n 's/^ *[Cc]ommand: *//p' <<<"$out")" = "$BIN" ]; then
       info "mcp: already registered  ($1)"
     else
       kept "$1" "the MCP server \"video\" in its config" "that entry"
     fi
-  elif grep -q 'No MCP server' <<<"$out" && "$1" mcp add video -- "$BIN" mcp </dev/null; then
+  elif grep -q 'No MCP server' <<<"$out" && "$1" mcp add ${scope:+--scope "$scope"} video -- "$BIN" mcp </dev/null; then
     info "$1 mcp add video ✓"
   else
     snippet "$1" "$2" "$3"
@@ -407,7 +409,7 @@ if [ "$DO_INTEGRATE" = yes ]; then
     ask "Claude: copy the skill?" yes && copy_skill "$HOME/.claude/skills" claude
     if command -v claude >/dev/null 2>&1 \
        && ask "Claude Code: register MCP via 'claude mcp add'?" yes; then
-      mcp_add_cli claude "Claude Code, with this command" "claude mcp add video -- $(printf %q "$BIN") mcp"
+      mcp_add_cli claude "Claude Code, with this command" "claude mcp add --scope user video -- $(printf %q "$BIN") mcp"
     fi
   fi
   case "$OS" in

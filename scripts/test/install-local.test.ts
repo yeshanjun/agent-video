@@ -25,7 +25,7 @@ const INSTALLER = join(import.meta.dir, '../install-local.sh')
 /** `mcp get` and `mcp add` of claude and codex, as far as the installer sees them. */
 const REGISTRY = (missing: string) =>
 	`list="$HOME/calls/\${0##*/}"
-	if [ "$2" = add ]; then echo "$@" >> "$list"; echo "$5" > "$list.video"
+	if [ "$2" = add ]; then echo "$@" >> "$list"; while [ $# -gt 2 ]; do shift; done; echo "$1" > "$list.video"
 	elif [ -e "$list.video" ]; then echo "  command: $(cat "$list.video")"
 	else echo "${missing}" >&2; exit 1; fi`
 
@@ -230,7 +230,8 @@ test('points every new entry at the installed binary, and again on a second run'
 	for (const config of ['.cursor/mcp.json', DESKTOP]) {
 		expect(JSON.parse(home.read(config))).toEqual({ mcpServers: { video: { command: bin, args: ['mcp'] } } })
 	}
-	for (const cli of ['claude', 'codex']) expect(home.read(`calls/${cli}`)).toBe(`mcp add video -- ${bin} mcp\n`)
+	expect(home.read('calls/claude')).toBe(`mcp add --scope user video -- ${bin} mcp\n`)
+	expect(home.read('calls/codex')).toBe(`mcp add video -- ${bin} mcp\n`)
 	expect(home.read('calls/pi')).toContain(`install ${home.path(DATA)}/pi\n`)
 	expect(home.read(`${DATA}/pi/extensions/video.ts`)).toContain(
 		`const override = process.env["AGENT_VIDEO_BIN"] || "${bin}";`,
