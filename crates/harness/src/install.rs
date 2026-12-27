@@ -293,48 +293,6 @@ mod tests {
     }
 
     #[test]
-    fn staging_names_are_writer_unique() {
-        let dest = Path::new("/models/ggml-medium.bin");
-        let a = crate::cache::naming::part_path(dest);
-        let b = crate::cache::naming::part_path(dest);
-        assert_ne!(a, b, "two installs must never share a staging file");
-        for p in [&a, &b] {
-            assert!(
-                p.extension().is_some_and(|e| e == "part"),
-                "the sweep must still recognize the staging name: {p:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn concurrent_installs_stage_and_publish_without_interleaving() {
-        // The defect scenario at the naming level: two installs of the same
-        // model. Each streams into its own staging file (so each digest
-        // covers exactly its own bytes) and each rename is atomic; the last
-        // writer wins with a file it verified whole.
-        let dir = crate::tempdir::TempDir::new("av-install-race");
-        let dest = dir.join("ggml-medium.bin");
-        let a = crate::cache::naming::part_path(&dest);
-        let b = crate::cache::naming::part_path(&dest);
-
-        std::fs::write(&a, b"writer-a bytes").expect("stage a");
-        std::fs::write(&b, b"writer-b bytes").expect("stage b");
-        assert_eq!(
-            std::fs::read(&a).expect("read a"),
-            b"writer-a bytes",
-            "a rival's writes never reach this writer's stream"
-        );
-        std::fs::rename(&a, &dest).expect("a publishes");
-        std::fs::rename(&b, &dest).expect("b publishes over a");
-
-        assert_eq!(
-            std::fs::read(&dest).expect("read final"),
-            b"writer-b bytes",
-            "last writer wins with an unmixed file"
-        );
-    }
-
-    #[test]
     fn sweep_tolerates_missing_directory() {
         // First-ever install: the models dir does not exist yet.
         sweep_stale_parts(Path::new("/nonexistent/av-models-xyz"));

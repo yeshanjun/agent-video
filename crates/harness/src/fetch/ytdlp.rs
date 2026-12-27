@@ -1325,13 +1325,11 @@ mod tests {
 
     #[test]
     fn cache_landing_publishes_only_the_media_and_its_sidecar() {
-        let dir = temp_dir("landing");
+        let root = temp_dir("landing");
+        let cache = crate::cache::Cache::new(&root, std::num::NonZeroU64::MIN);
+        let dir = cache.ensure_downloads_dir().expect("downloads");
         let key = crate::fetch::RipKey::fixture("k");
-        let landing = Landing::prepare(DownloadIo::Cache {
-            dir: &dir,
-            key: &key,
-        })
-        .expect("staging dir");
+        let landing = Landing::prepare(DownloadIo::Cache { dir, key: &key }).expect("staging dir");
         let media = landing.staging.path.join("k.mp4");
         std::fs::write(&media, VIDEO).expect("write media");
         std::fs::write(landing.staging.path.join("k.srt"), b"en").expect("write subs");
@@ -1339,11 +1337,13 @@ mod tests {
         std::fs::write(landing.staging.path.join("k.en.vtt"), b"raw").expect("original");
 
         let downloaded = landing.publish(&media, None, None).expect("publish");
+        // Even over budget, the next caller must be able to read both files.
+        cache.evict(std::time::SystemTime::now());
 
         assert_eq!(downloaded.path, dir.join("k.mp4"));
         assert_eq!(std::fs::read(&downloaded.path).expect("media"), VIDEO);
         assert_eq!(std::fs::read(dir.join("k.srt")).expect("sidecar"), b"en");
-        assert_eq!(std::fs::read_dir(&*dir).expect("dir").count(), 2);
+        assert_eq!(std::fs::read_dir(dir).expect("dir").count(), 2);
     }
 
     #[test]
