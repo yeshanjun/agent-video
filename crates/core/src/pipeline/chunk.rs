@@ -34,8 +34,7 @@ pub fn process_chunk(
     let capacity = layout::grid_capacity(&spec, aspect);
     let span = chunk_span(&chunk);
     let min_gap = (0.5 * span / capacity as f32).max(cfg.min_gap());
-    let slots = score::Slots::new(&chunk, capacity);
-    let selected = score::select_top_k(&chunk, capacity, min_gap);
+    let (selected, slots) = score::select_top_k(&chunk, capacity, min_gap);
     let mut picked = extract_selected(&mut chunk, selected);
 
     // A hero occupies ~4 cells of area, so only capacity/4 heroes ever fit

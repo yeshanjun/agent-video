@@ -220,7 +220,7 @@ fn flush_batch_to_candidates(
     let mut scored = score::score_frames(drained, weights, prev_tail.as_deref());
     *prev_tail = tail;
     let capacity = layout::grid_capacity(spec, aspect);
-    let selected = score::select_top_k(&scored, capacity, min_gap);
+    let (selected, _) = score::select_top_k(&scored, capacity, min_gap);
     candidates.extend(extract_selected(&mut scored, selected));
 }
 
@@ -239,6 +239,6 @@ fn select_capacity(
     min_gap: f32,
 ) -> Vec<ScoredFrame> {
     let mut rescored = score::rescore_frames(candidates, weights);
-    let selected = score::select_top_k(&rescored, capacity, min_gap);
+    let (selected, _) = score::select_top_k(&rescored, capacity, min_gap);
     extract_selected(&mut rescored, selected)
 }
