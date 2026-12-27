@@ -1,5 +1,6 @@
-This license applies to assets/font.ttf (Liberation Sans Bold), which is
-embedded into the agent-video binary for timestamp labels.
+This license applies to font.ttf (Grid Clock Bold), the timestamp subset of
+Liberation Sans Bold 2.1.5 embedded in agent-video. It contains the digits
+and colon used by format_ts, without hinting, and has been renamed.
 
 Digitized data copyright (c) 2010 Google Corporation
 	with Reserved Font Arimo, Tinos and Cousine.
