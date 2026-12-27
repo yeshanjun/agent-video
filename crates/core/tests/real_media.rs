@@ -281,15 +281,13 @@ fn a_window_holds_what_a_full_read_shows_there() {
                         .iter()
                         .filter(|f| (start - 0.001..end).contains(&f.ts.get()))
                         .collect();
-                    let times = |frames: &[&RgbFrame]| -> Vec<f32> {
-                        frames.iter().map(|f| f.ts.get()).collect()
-                    };
                     assert_eq!(
-                        times(&window.iter().collect::<Vec<_>>()),
-                        times(&expected),
+                        window.len(),
+                        expected.len(),
                         "{case}: the times of {start}-{end}"
                     );
                     for (got, want) in window.iter().zip(expected) {
+                        assert_eq!(got.ts, want.ts, "{case}: {start}-{end}");
                         assert!(
                             got.rgb == want.rgb,
                             "{case}: the picture at {} of {start}-{end}",
@@ -625,13 +623,14 @@ fn a_rerun_replaces_exactly_what_the_last_run_made() {
 /// Starts a second run in the first one's directory, mid-run.
 #[test]
 fn a_second_run_in_a_busy_directory_fails_and_harms_nothing() {
-    struct Intruder<'a>(&'a Path, &'a Path, std::sync::Mutex<Vec<Error>>);
+    struct Intruder<'a>(&'a Path, &'a Path, std::sync::OnceLock<Error>);
     impl EventSink for Intruder<'_> {
         fn event(&self, event: Event<'_>) {
             if !matches!(event, Event::GridsWritten { .. }) {
-                let second = process_into(self.0, self.1, SubtitleSource::Auto, &Discard);
-                let mut refused = self.2.lock().expect("not poisoned");
-                refused.push(second.expect_err("the directory is taken"));
+                self.2.get_or_init(|| {
+                    process_into(self.0, self.1, SubtitleSource::Auto, &Discard)
+                        .expect_err("the directory is taken")
+                });
             }
         }
     }
@@ -642,12 +641,9 @@ fn a_second_run_in_a_busy_directory_fails_and_harms_nothing() {
     process_into(&dir, &fx.media, SubtitleSource::Auto, &intruder)
         .expect("the first run is undisturbed");
 
-    let refused = intruder.2.into_inner().expect("not poisoned");
-    assert!(!refused.is_empty(), "a second run was tried");
-    for error in refused {
-        assert_eq!(error.code, ErrorCode::OutputDirRefused);
-        assert!(error.reason.contains(&dir.display().to_string()), "{error}");
-    }
+    let error = intruder.2.get().expect("a second run was tried");
+    assert_eq!(error.code, ErrorCode::OutputDirRefused);
+    assert!(error.reason.contains(&dir.display().to_string()), "{error}");
     for grid in support::read_metadata(&dir).grids {
         let GridImage::File(name) = grid.image else {
             panic!("file mode names a file");

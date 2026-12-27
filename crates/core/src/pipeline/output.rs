@@ -78,8 +78,9 @@ impl<'a> OutputSession<'a> {
                 fs::create_dir_all(dir).map_err(|e| dir_error(dir, "creating", e))?;
                 let lock = lock(dir)?;
                 refuse_own_inputs(dir, inputs)?;
-                own_files(dir, &staging)?;
-                for name in moved_out(&staging) {
+                let moved = moved_out(&staging);
+                own_files(dir, &moved)?;
+                for name in moved {
                     remove_if_present(dir, &name)?;
                 }
                 clear_staging(&staging)?;
@@ -157,14 +158,14 @@ impl<'a> OutputSession<'a> {
                     write_file(staging, SUBTITLES_FILENAME, text.as_bytes())?;
                 }
                 write_file(staging, METADATA_FILENAME, json.as_bytes())?;
-                // The new run is complete, and the sweep makes staging its
-                // only copy. Drop must preserve it from here on.
                 self.preserve_staging = true;
                 let preserved = format!(
                     "the completed run is preserved in {}; re-running rebuilds it",
                     staging.display()
                 );
-                sweep_previous(dir, staging).context(&preserved)?;
+                for name in own_files(dir, &moved_out(staging)).context(&preserved)? {
+                    remove_if_present(dir, &name).context(&preserved)?;
+                }
                 promote(dir, staging).context(&preserved)?;
                 events.event(Event::GridsWritten {
                     count: meta.grids.len(),
@@ -177,7 +178,6 @@ impl<'a> OutputSession<'a> {
     }
 }
 
-/// Take the directory's exclusive lock, or fail at once.
 fn lock(dir: &Path) -> Result<File> {
     let file = File::options()
         .create(true)
@@ -224,9 +224,8 @@ fn refuse_own_inputs(dir: &Path, inputs: &[&Path]) -> Result<()> {
 ///
 /// Records only ever confirm a name found in the directory, so a crafted
 /// `metadata.json` cannot point at anything outside the tool's own names.
-fn own_files(dir: &Path, staging: &Path) -> Result<Vec<String>> {
-    let mut recorded = recorded_files(dir);
-    recorded.extend(moved_out(staging));
+fn own_files(dir: &Path, moved: &HashSet<String>) -> Result<Vec<String>> {
+    let recorded = recorded_files(dir);
     let mut own = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| dir_error(dir, "listing", e))? {
         let entry = entry.map_err(|e| dir_error(dir, "listing", e))?;
@@ -242,7 +241,9 @@ fn own_files(dir: &Path, staging: &Path) -> Result<Vec<String>> {
         if !is_ours {
             continue;
         }
-        if !recorded.contains(&name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+        if !(recorded.contains(&name) || moved.contains(&name))
+            || !entry.file_type().is_ok_and(|t| t.is_file())
+        {
             return Err(refused(
                 dir,
                 &name,
@@ -264,17 +265,13 @@ fn recorded_files(dir: &Path) -> HashSet<String> {
     else {
         return HashSet::new();
     };
-    let images: Option<HashSet<String>> = meta
-        .grids
-        .into_iter()
-        .map(|grid| match grid.image {
-            GridImage::File(name) => Some(name),
-            GridImage::Base64(_) => None,
-        })
-        .collect();
-    let Some(mut names) = images else {
-        return HashSet::new();
-    };
+    let mut names = HashSet::new();
+    for grid in meta.grids {
+        let GridImage::File(name) = grid.image else {
+            return HashSet::new();
+        };
+        names.insert(name);
+    }
     names.extend(meta.subtitles_file);
     names.insert(METADATA_FILENAME.to_string());
     names
@@ -310,16 +307,6 @@ fn clear_staging(staging: &Path) -> Result<()> {
         }
     }
     fs::remove_dir(staging).map_err(|e| dir_error(staging, "clearing", e))
-}
-
-/// Remove the previous run's files. Without the sweep, re-running with
-/// settings that produce fewer grids leaves stale `grid_*.jpg` files that the
-/// new `metadata.json` no longer lists.
-fn sweep_previous(dir: &Path, staging: &Path) -> Result<()> {
-    for name in own_files(dir, staging)? {
-        remove_if_present(dir, &name)?;
-    }
-    Ok(())
 }
 
 fn remove_if_present(dir: &Path, name: &str) -> Result<()> {

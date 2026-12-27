@@ -731,14 +731,6 @@ struct Landing {
     duration: Option<f32>,
 }
 
-/// What a packet read right after a window seek is good for.
-enum Verdict {
-    Decode,
-    Skip,
-    /// Every frame from here on lies past the window start.
-    Late,
-}
-
 impl Landing {
     fn new(start: f32, spec: &SampleSpec, duration: Option<f32>) -> Self {
         Self {
@@ -755,30 +747,6 @@ impl Landing {
 
     fn is_late(&self, ts: f32) -> bool {
         ts > self.start + LANDING_SLACK
-    }
-
-    /// Judge a video packet by its flags and times, so that a late landing
-    /// costs demuxing and no decoding. The decoded frame has the last word.
-    fn judge(&mut self, packet: &Packet, video: &VideoStream) -> Verdict {
-        // No later packet can show anything before its decode time.
-        let ts = if packet.is_key() {
-            packet.pts().or(packet.dts())
-        } else {
-            packet.dts().or(packet.pts())
-        }
-        .map(|ts| video.ts_seconds(ts));
-        self.reached |= ts.is_some_and(|ts| ts >= self.target);
-        if self.keyed {
-            return Verdict::Decode;
-        }
-        if ts.is_some_and(|ts| self.is_late(ts)) {
-            Verdict::Late
-        } else if packet.is_key() {
-            self.keyed = true;
-            Verdict::Decode
-        } else {
-            Verdict::Skip
-        }
     }
 }
 
@@ -820,8 +788,8 @@ impl Worker {
     }
 
     fn pump(&mut self) -> Result<()> {
-        while matches!(self.pass()?, Flow::Retreat) {
-            if matches!(self.retreat()?, Flow::Stop) {
+        while let Flow::Retreat = self.pass()? {
+            if let Flow::Stop = self.retreat()? {
                 break;
             }
         }
@@ -841,8 +809,11 @@ impl Worker {
                 break;
             }
             landing.retreat *= RETREAT_GROWTH;
-            let target = self.video.timeline.seek_target(landing.target.into());
-            let target = target.as_av_time();
+            let target = self
+                .video
+                .timeline
+                .seek_target(landing.target.into())
+                .as_av_time();
             if self.ictx.seek(target, ..target).is_ok() {
                 landing.reached = false;
                 landing.keyed = false;
@@ -892,10 +863,23 @@ impl Worker {
                 continue;
             }
             if let Some(landing) = &mut self.landing {
-                match landing.judge(&packet, &self.video) {
-                    Verdict::Decode => {}
-                    Verdict::Skip => continue,
-                    Verdict::Late => return Ok(Flow::Retreat),
+                // Before the first keyframe, a late packet can rule out the
+                // landing without decoding. Then trust the decoded frame.
+                let ts = if packet.is_key() {
+                    packet.pts().or(packet.dts())
+                } else {
+                    packet.dts().or(packet.pts())
+                }
+                .map(|ts| self.video.ts_seconds(ts));
+                landing.reached |= ts.is_some_and(|ts| ts >= landing.target);
+                if !landing.keyed {
+                    if ts.is_some_and(|ts| landing.is_late(ts)) {
+                        return Ok(Flow::Retreat);
+                    }
+                    if !packet.is_key() {
+                        continue;
+                    }
+                    landing.keyed = true;
                 }
             }
 

@@ -476,13 +476,8 @@ pub fn best_video_stream(
     })
 }
 
-/// The duration the container declares, in seconds, from its header alone.
-///
-/// It says how much time the file spans, not where on the frame clock it
-/// ends: see [`duration_seconds`] for that. Prefers the container header
-/// (`AVFormatContext.duration`), falling back to the best video stream's own
-/// duration. A container that reports neither (fragmented MP4, raw streams)
-/// yields an input-decade error.
+/// Header duration in seconds, falling back to the best video stream's own
+/// length. Does not seek or adjust for the video origin (see [`duration_seconds`]).
 pub fn declared_seconds(ictx: &ffmpeg::format::context::Input, source: &Source) -> Result<f32> {
     let container = ictx.duration();
     if container > 0 {
@@ -532,23 +527,20 @@ pub fn duration_seconds(ictx: &mut InterruptibleInput, source: &Source) -> Resul
         start as f64 / f64::from(AV_TIME_BASE)
     };
     let span = f64::from(declared);
-    let states_end = start >= LATE_START
-        && last_packet_end(ictx, start + span)
-            .is_some_and(|end| (end - span).abs() < (end - (start + span)).abs());
-    let end = if states_end { span } else { start + span };
+    let mut end = start + span;
+    if start >= LATE_START
+        && let Some(last) = last_packet_end(ictx, end)
+        && (last - span).abs() < (last - end).abs()
+    {
+        end = span;
+    }
     let length = end - Timeline::from_input(ictx).origin;
     // A corrupt video origin can lie past the end; the header is then the
     // better answer.
-    Ok(if length > 0.0 {
-        length as f32
-    } else {
-        declared
-    })
+    Ok(if length > 0.0 { length } else { span } as f32)
 }
 
-/// Where the sound or picture that ends last does so, in seconds on the
-/// container's own clock, from the packets after the last seek point before
-/// `latest`. `None` when they cannot be read.
+/// Last audio or video packet end on the container clock, in seconds.
 fn last_packet_end(ictx: &mut InterruptibleInput, latest: f64) -> Option<f64> {
     use ffmpeg::media::Type;
 
