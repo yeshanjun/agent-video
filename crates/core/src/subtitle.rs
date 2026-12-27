@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
-use crate::error::{Error, ErrorCode, ErrorContext, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::event::{Discard, Event, EventSink};
 use crate::media;
 use crate::source::Source;
@@ -91,13 +91,11 @@ pub struct Subtitles {
 
 /// Provenance of the `subtitles.txt` payload.
 ///
-/// A file or sidecar source keeps its original text byte-faithfully; an
-/// embedded track keeps only its cues and serializes SRT on demand — the
-/// cues reside in memory exactly once for the life of a pipeline run,
-/// instead of doubling into an equal-size string at construction.
+/// Explicit files keep their original text. Auto-discovered sidecars keep
+/// the trimmed text, and embedded tracks serialize their cues on demand.
 #[derive(Debug)]
 enum SrtPayload {
-    /// The byte-faithful original SRT text of a file/sidecar source.
+    /// SRT text from disk.
     Verbatim(String),
     /// Cues decoded from an embedded track; text derives on demand.
     Derived,
@@ -125,7 +123,7 @@ impl Subtitles {
         events: &dyn EventSink,
     ) -> Result<Option<Self>> {
         match source {
-            SubtitleSource::File(p) => Ok(Some(Self::from_srt_text(input, extract_from_file(p)?)?)),
+            SubtitleSource::File(p) => Self::from_srt_text(input, read_srt(p, false)?).map(Some),
             SubtitleSource::Track(t) => {
                 let cues =
                     media::embedded_subtitle::extract_track(input, t, "subtitle track", stop)?;
@@ -134,15 +132,11 @@ impl Subtitles {
                         ErrorCode::InputCorrupt,
                         format!("subtitle track {t} contains no text cues"),
                     )
-                    .with_context(ErrorContext::default().with_input(input.as_path())));
+                    .with_input(input.as_path()));
                 }
                 Ok(Some(Self::from_cues(cues)))
             }
-            SubtitleSource::Auto => match auto_detect(input, stop, events)? {
-                Some(AutoSource::Sidecar(text)) => Ok(Some(Self::from_srt_text(input, text)?)),
-                Some(AutoSource::Embedded(cues)) => Ok(Some(Self::from_cues(cues))),
-                None => Ok(None),
-            },
+            SubtitleSource::Auto => auto_detect(input, stop, events),
         }
     }
 
@@ -155,7 +149,7 @@ impl Subtitles {
                 ErrorCode::InputCorrupt,
                 "subtitle source contains no parseable SRT cues; is it a valid SRT file?",
             )
-            .with_context(ErrorContext::default().with_input(input.as_path())));
+            .with_input(input.as_path()));
         }
         Ok(Subtitles {
             payload: SrtPayload::Verbatim(raw),
@@ -211,7 +205,7 @@ impl Subtitles {
     }
 
     /// The full resolved SRT text — the `subtitles.txt` payload: the
-    /// byte-faithful original for file and sidecar sources, or SRT
+    /// text from disk (trimmed for auto-discovered sidecars), or SRT
     /// serialized on demand from embedded cues. A derived payload lives
     /// only as long as the returned value, so embedded cues are never
     /// stored twice.
@@ -223,25 +217,33 @@ impl Subtitles {
     }
 }
 
-/// What auto-detection resolved to: sidecar SRT text, or decoded embedded
-/// cues.
-enum AutoSource {
-    Sidecar(String),
-    Embedded(Vec<Cue>),
-}
-
-/// Extract subtitles from an explicit file path. A missing or unreadable file
-/// maps to the same coded errors as the video input.
-fn extract_from_file(path: &Path) -> Result<String> {
-    fs::read_to_string(path).map_err(|e| {
-        let code = match e.kind() {
-            std::io::ErrorKind::NotFound => ErrorCode::InputNotFound,
-            _ => ErrorCode::InputUnreadable,
-        };
-        Error::new(code, format!("reading subtitle file {}", path.display()))
-            .with_context(ErrorContext::default().with_input(path))
-            .with_source(e)
-    })
+/// Keep the two file contracts: an explicit path preserves its full text;
+/// a discovered sidecar is trimmed and counts as empty if it disappeared.
+fn read_srt(path: &Path, sidecar: bool) -> Result<String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) if !sidecar => return Ok(text),
+        Ok(text) => text,
+        Err(e) if sidecar && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            let code = match e.kind() {
+                std::io::ErrorKind::NotFound => ErrorCode::InputNotFound,
+                _ => ErrorCode::InputUnreadable,
+            };
+            let what = if sidecar { "sidecar" } else { "subtitle file" };
+            return Err(
+                Error::new(code, format!("reading {what} {}", path.display()))
+                    .with_input(path)
+                    .with_source(e),
+            );
+        }
+    };
+    if text.trim().is_empty() {
+        return Err(Error::new(
+            ErrorCode::InputCorrupt,
+            format!("sidecar file is empty: {}", path.display()),
+        ));
+    }
+    Ok(text.trim().to_owned())
 }
 
 /// Extract subtitles with automatic source detection.
@@ -254,7 +256,7 @@ fn auto_detect(
     input: &Source,
     stop: &media::Stop,
     events: &dyn EventSink,
-) -> Result<Option<AutoSource>> {
+) -> Result<Option<Subtitles>> {
     let sidecars = match input {
         Source::Local(path) => find_sidecars_inner(path, events),
         Source::Remote(_) => Vec::new(),
@@ -280,14 +282,8 @@ fn auto_detect(
         ));
     }
 
-    if let Some(path) = sidecars.into_iter().next() {
-        return match read_sidecar(&path)? {
-            Some(content) => Ok(Some(AutoSource::Sidecar(content))),
-            None => Err(Error::new(
-                ErrorCode::InputCorrupt,
-                format!("sidecar file is empty: {}", path.display()),
-            )),
-        };
+    if let Some(path) = sidecars.first() {
+        return Subtitles::from_srt_text(input, read_srt(path, true)?).map(Some);
     }
 
     if embedded.len() == 1 {
@@ -299,7 +295,7 @@ fn auto_detect(
             events.event(Event::EmbeddedSubtitlesEmpty);
             return Ok(None);
         }
-        return Ok(Some(AutoSource::Embedded(cues)));
+        return Ok(Some(Subtitles::from_cues(cues)));
     }
 
     Ok(None)
@@ -317,7 +313,7 @@ pub const SIDECAR_SUBTITLE_EXTS: &[&str] = &["srt"];
 ///
 /// Best-effort: it runs on every auto-detect, so an unlistable directory
 /// degrades to whatever the exact-name check found; a sidecar that is found
-/// but unreadable still fails in `read_sidecar`. Scan diagnostics are
+/// but unreadable still fails in `read_srt`. Scan diagnostics are
 /// discarded here; the pipeline uses `find_sidecars_inner` to keep them.
 pub fn find_sidecars(input: &Path) -> Vec<std::path::PathBuf> {
     find_sidecars_inner(input, &Discard)
@@ -394,33 +390,6 @@ fn sidecar_dir(input: &Path) -> Option<&Path> {
     } else {
         parent
     })
-}
-
-/// Read a sidecar file, distinguishing "not found" from "read error" from "empty".
-///
-/// Returns:
-/// - `Ok(Some(content))` if the file exists and has content
-/// - `Ok(None)` if the file doesn't exist
-/// - `Err` if the file exists but cannot be read (permissions, I/O error),
-///   carrying the same coded error an explicit `--subtitle` path would
-fn read_sidecar(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(content) => {
-            let trimmed = content.trim().to_string();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed))
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::new(
-            ErrorCode::InputUnreadable,
-            format!("reading sidecar {}", path.display()),
-        )
-        .with_context(ErrorContext::default().with_input(path))
-        .with_source(e)),
-    }
 }
 
 /// One cue at SRT's native resolution — integral milliseconds.
@@ -967,7 +936,7 @@ with continuation
 
     #[test]
     fn missing_explicit_subtitle_maps_to_input_not_found() {
-        let err = extract_from_file(Path::new("definitely_missing_subtitle.srt"))
+        let err = read_srt(Path::new("definitely_missing_subtitle.srt"), false)
             .expect_err("missing subtitle file must fail");
         assert_eq!(err.code, ErrorCode::InputNotFound);
     }
@@ -976,7 +945,7 @@ with continuation
     fn maps_unreadable_sidecar_to_coded_error() {
         // A directory is neither a readable file nor NotFound; it must still
         // map to a structured code, not an uncoded exit-1.
-        let err = read_sidecar(Path::new(".")).expect_err("directory read must fail");
+        let err = read_srt(Path::new("."), true).expect_err("directory read must fail");
         assert_eq!(err.code, ErrorCode::InputUnreadable);
     }
 

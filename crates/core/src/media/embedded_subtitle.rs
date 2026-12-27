@@ -9,6 +9,7 @@
 
 use ffmpeg::codec::Context as CodecContext;
 use ffmpeg::codec::subtitle::Rect;
+use ffmpeg::format::stream::Stream;
 use ffmpeg::{Packet, Subtitle as AvSubtitle};
 use ffmpeg_next as ffmpeg;
 
@@ -25,26 +26,34 @@ pub struct EmbeddedTrack {
     pub language: Option<String>,
 }
 
+// Keep the same subtitle-relative indices in the summary, list and decoder.
+// As before, streams whose codec parameters cannot be read do not count.
+pub(super) fn streams(input: &super::InterruptibleInput) -> impl Iterator<Item = Stream<'_>> {
+    input.streams().filter(|s| {
+        let params = s.parameters();
+        params.medium() == ffmpeg::media::Type::Subtitle
+            && CodecContext::from_parameters(params).is_ok()
+    })
+}
+
+pub(super) fn language(stream: &Stream<'_>) -> Option<String> {
+    stream
+        .metadata()
+        .get("language")
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+}
+
 /// List the container's subtitle streams with their language tags. `stop`
 /// bounds the header reads on a stalled source; see [`super::open_input`].
 pub fn list_tracks(input: &Source, stop: &Stop) -> Result<Vec<EmbeddedTrack>> {
     let ictx = open_input(input, stop, &[])?;
-    Ok(ictx
-        .streams()
-        .filter(|s| {
-            CodecContext::from_parameters(s.parameters())
-                .map(|c| c.medium() == ffmpeg::media::Type::Subtitle)
-                .unwrap_or(false)
-        })
+    Ok(streams(&ictx)
         .enumerate()
-        .map(|(i, s)| EmbeddedTrack {
-            index: i,
-            language: s
-                .metadata()
-                .get("language")
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(String::from),
+        .map(|(index, s)| EmbeddedTrack {
+            index,
+            language: language(&s),
         })
         .collect())
 }
@@ -71,12 +80,7 @@ pub fn extract_track(input: &Source, track: usize, what: &str, stop: &Stop) -> R
     let timeline = Timeline::from_input(&ictx);
 
     let (stream_index, time_base, parameters) = {
-        let mut subtitle_streams = ictx.streams().filter(|s| {
-            CodecContext::from_parameters(s.parameters())
-                .map(|c| c.medium() == ffmpeg::media::Type::Subtitle)
-                .unwrap_or(false)
-        });
-        let stream = subtitle_streams.nth(track).ok_or_else(|| {
+        let stream = streams(&ictx).nth(track).ok_or_else(|| {
             Error::new(
                 ErrorCode::InputCorrupt,
                 format!("{what} {track} does not exist in {input}"),

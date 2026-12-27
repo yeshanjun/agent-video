@@ -580,19 +580,10 @@ pub fn summarize_input(ictx: &mut InterruptibleInput, source: &Source) -> Result
         .with_input(source.as_path()));
     }
 
-    let subtitle_tracks = ictx
-        .streams()
-        .filter_map(|s| {
-            let ctx = CodecContext::from_parameters(s.parameters()).ok()?;
-            (ctx.medium() == ffmpeg::media::Type::Subtitle).then(|| SubtitleTrackSummary {
-                language: s
-                    .metadata()
-                    .get("language")
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(String::from),
-                codec: ctx.id().name().to_string(),
-            })
+    let subtitle_tracks = embedded_subtitle::streams(ictx)
+        .map(|s| SubtitleTrackSummary {
+            language: embedded_subtitle::language(&s),
+            codec: s.parameters().id().name().to_string(),
         })
         .collect();
 
