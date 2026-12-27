@@ -1,7 +1,7 @@
 /** scripts/gen-surfaces.ts on a copy of its inputs with a changed schema. */
 
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -41,6 +41,30 @@ test('a new property reaches both skills and keeps its type and its limits in th
 	const pi = read('surfaces/pi/lib/schema.ts')
 	expect(pi).toContain('max_edge: Type.Optional(Type.Integer({ minimum: 64, description: "Longest edge." })),')
 	expect(pi).toContain('scale: Type.Optional(Type.Union([Type.Integer(), Type.Boolean()], { description: "Scale." })),')
+})
+
+test('names that are no identifier still give a pi schema that loads', async () => {
+	addProperty('max-edge', { type: 'integer', 'x-unit': 'px', description: 'Longest edge.' })
+	expect(generate().code).toBe(0)
+	for (const [name, source] of Object.entries({
+		'@earendil-works/pi-ai': 'export const StringEnum = (values, options) => ({ values, ...options })',
+		typebox:
+			'export const Type = new Proxy({}, { get: (_, kind) => (...args) => (kind === "Optional" ? args[0] : { kind, args }) })',
+	})) {
+		const dir = join(copy, 'node_modules', name)
+		mkdirSync(dir, { recursive: true })
+		writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, main: 'index.js', type: 'module' }))
+		writeFileSync(join(dir, 'index.js'), source)
+	}
+	const { PARAMETERS } = await import(join(copy, 'surfaces/pi/lib/schema.ts'))
+	const [properties] = PARAMETERS.args
+	expect(properties['max-edge']).toEqual({
+		kind: 'Integer',
+		args: [{ 'x-unit': 'px', description: 'Longest edge.' }],
+	})
+	expect(Object.keys(properties)).toEqual(
+		Object.keys(JSON.parse(read('surfaces/video.schema.json')).inputSchema.properties),
+	)
 })
 
 test.each([

@@ -168,10 +168,13 @@ const TYPEBOX: Record<string, string> = {
 	boolean: 'Type.Boolean',
 }
 
+/** An object key as TypeScript source. */
+const keyOf = (key: string): string => (/^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key))
+
 /** The TypeBox source of one property. What it does not know stops the run:
  * a guess here would give the model a wrong type. */
 function typeboxOf(key: string, { type, enum: values, anyOf, ...options }: SchemaProp): string {
-	const fields = Object.entries(options).map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+	const fields = Object.entries(options).map(([k, v]) => `${keyOf(k)}: ${JSON.stringify(v)}`)
 	const opts = fields.length > 0 ? `{ ${fields.join(', ')} }` : ''
 	const args = (first: string): string => (opts ? `${first}, ${opts}` : first)
 	if (values && type === 'string' && !anyOf) {
@@ -190,7 +193,7 @@ const paramLines = Object.entries(props)
 	.map(([key, p]) => {
 		if (!p.description) throw new Error(`schema property ${key} has no description`)
 		const t = typeboxOf(key, p)
-		return `\t\t${key}: ${VIDEO_INPUT_SCHEMA.required.includes(key) ? t : `Type.Optional(${t})`},`
+		return `\t\t${keyOf(key)}: ${VIDEO_INPUT_SCHEMA.required.includes(key) ? t : `Type.Optional(${t})`},`
 	})
 	.join('\n')
 
