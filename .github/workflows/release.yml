@@ -308,7 +308,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: echo "draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft -q .isDraft)" >> "$GITHUB_OUTPUT"
+        run: |
+          draft="$(gh release list --json tagName,isDraft -q ".[] | select(.tagName == \"$GITHUB_REF_NAME\") | .isDraft")"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         if: steps.release.outputs.draft != 'false'
         with:
