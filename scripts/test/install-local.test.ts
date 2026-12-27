@@ -257,6 +257,12 @@ test('a server that claude has for one directory only is added for every directo
 	expect(home.read('calls/claude')).toBe(`mcp add --scope user video -- ${home.path(BIN)} mcp\n`)
 })
 
+test('codex is asked and changed from the same directory, for a relative CODEX_HOME', async () => {
+	home.script('codex', 'echo "$2 $PWD" >> "$HOME/calls/codex"; echo "No MCP server named video" >&2; [ "$2" = add ]')
+	await install('--integrate')
+	expect(home.read('calls/codex')).toBe(`get ${process.cwd()}\nadd ${process.cwd()}\n`)
+})
+
 test('a binary that lost its right to run gets it back', async () => {
 	await install()
 	chmodSync(home.path(BIN), 0o644)

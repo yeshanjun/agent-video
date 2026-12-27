@@ -360,11 +360,12 @@ mcp_merge_json() { # <config-file> <label>
 # Claude Code and Codex own their config files, so their commands are asked.
 # `codex mcp add` replaces an entry: add only after the clear answer that there is none.
 # claude keeps servers per directory too. The user scope serves every directory, and
-# from $STAGE an entry of the current directory does not hide that it is missing.
+# from / an entry of the current project does not hide that it is missing. codex is
+# asked from here: a relative CODEX_HOME must name the same config for get and add.
 mcp_add_cli() { # <claude|codex> <where to add by hand> <what>
-  local out scope=""
-  [ "$1" != claude ] || scope=user
-  if out="$(cd "$STAGE" && "$1" mcp get video 2>&1 </dev/null)"; then
+  local out scope="" from=.
+  [ "$1" != claude ] || { scope=user; from=/; }
+  if out="$(cd "$from" && "$1" mcp get video 2>&1 </dev/null)"; then
     if [ "$(sed -n 's/^ *[Cc]ommand: *//p' <<<"$out")" = "$BIN" ]; then
       info "mcp: already registered  ($1)"
     else
