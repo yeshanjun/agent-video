@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Generate a per-platform npm package (esbuild/Biome pattern) that carries
-// the prebuilt core binary. The harness resolves these via optionalDependencies.
+// the prebuilt core binary. @agent-video/cli resolves these via
+// optionalDependencies.
 //
 // Usage: node scripts/npm-platform.mjs <platform> <version> <binary> <out-dir>
 //   platform  one of: linux-x64 linux-arm64 darwin-arm64 win32-x64
@@ -66,7 +67,7 @@ writeFileSync(
   `# @agent-video/${platform}\n\n` +
     `Prebuilt \`agent-video\` core binary for ${spec.os} ${spec.cpu}. ` +
     "Installed automatically as an optional dependency of " +
-    "[@agent-video/harness](https://github.com/yeshanjun/agent-video); " +
+    "[@agent-video/cli](https://github.com/yeshanjun/agent-video); " +
     "not meant to be installed directly.\n",
 );
 

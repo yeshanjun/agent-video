@@ -5,7 +5,11 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
+command -v cargo >/dev/null || {
+    echo "pre-push: cargo is not on PATH, so the docs were not checked" >&2
+    exit 1
+}
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --quiet || {
-    echo "pre-push: rustdoc gate failed — fix doc links before pushing" >&2
+    echo "pre-push: \`cargo doc\` failed, see above for the reason (a broken doc link counts)" >&2
     exit 1
 }

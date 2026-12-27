@@ -107,6 +107,10 @@ place, so a reader can never observe a torn or empty artifact and no later
 writer can dethrone the winner — losers remove their staging and report
 success.
 
+**Where it is weaker:** a file system without hard links (FAT, some network
+mounts) gets a rename instead. A title that is already there still stays, but of
+two writers that publish at the same moment the last one wins.
+
 **Members:**
 
 - **Title sidecars** — `crate::cache::Cache::put_title`. The first-sighted
@@ -167,7 +171,7 @@ pattern.
 | Whisper transcripts (`cache.rs` keying + `transcribe::write_srt`) | 2 | keyed by fingerprint × `transcript_id`; writer-unique `.part` (via `cache::naming`), `rename`, `.part` removed on failure | Yes — the key rules out cross-recipe answers, but decoding is not byte-deterministic, so safety rests on the staged rename: exactly what pattern 2 provides. |
 | Direct downloads (`fetch/direct.rs`) | 2 | writer-unique `.part` (via `cache::naming`), `sync_all`, atomic `rename` | Yes. |
 | yt-dlp downloads (`fetch/ytdlp.rs`) | 2 | per-writer `.staging-…` dir (via `cache::naming`), fsync + per-file `rename` in `Landing::publish` | Yes. |
-| Title sidecars (`cache.rs::put_title`) | 2a | writer-unique `.part` (via `cache::naming`), atomic `hard_link` publish, `.part` removed win or lose | Yes — the link installs the whole title or loses to an existing winner, so first-writer-wins is atomic. |
+| Title sidecars (`cache.rs::put_title`) | 2a | writer-unique `.part` (via `cache::naming`), atomic `hard_link` publish, `.part` removed win or lose | Yes — the link installs the whole title or loses to an existing winner, so first-writer-wins is atomic. Without hard links it is a `rename`, and the last of two simultaneous writers wins. |
 | Cookie jar (`cookies.rs`) | 3 | exclusive `.lock`, checkout/commit delta merge, temp + rename publish | Yes. |
 
 Every write path meets or exceeds its declared pattern. The one over-strength

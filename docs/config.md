@@ -4,7 +4,7 @@ The harness reads one optional TOML file. Every key overrides a built-in
 default; an absent file (or an empty document) yields the defaults verbatim.
 Validation runs at load time and is strict: an unknown key, a zero where a
 positive integer is required, an empty path, or
-an unknown browser all fail the load, and a misconfigured server refuses to
+a malformed browser name all fail the load, and a misconfigured server refuses to
 start rather than run on a half-valid config. A key that this version does not
 have (`budget.max_stretch_seconds` was one) is named with its line; delete that
 line.
@@ -75,7 +75,7 @@ The ceilings on what one render makes and on what one MCP result may carry.
 | Key | Type | Default | Validation | Controls |
 |-----|------|---------|-----------|----------|
 | `max` | integer | `8` | must be > 0 | Chunk-count ceiling. Above it the run's chunks are widened to fit, and a `raw` run is refused with the ways to fit. A bound on grids, never a prediction: dedup decides the real count after decode. |
-| `max_response_bytes` | integer | `8388608` (8 MiB) | must be > 0 | Bytes one MCP tool result may carry, text, images and sound together. Grids past it are dropped from the tail, a sound clip past it is cut, and the reply names the `from` that resumes there. Set it to your client's limit if you know it; the CLI writes files and is not affected. |
+| `max_response_bytes` | integer | `8388608` (8 MiB) | must be > 0 | Bytes one MCP tool result may carry, text, images and sound together. Grids past it are dropped from the tail, a sound clip past it is cut, and the reply names the `from` that resumes there. Not a hard limit: the first grid is always sent, and text (a long transcript) is never cut. Set it to your client's limit if you know it; the CLI writes files and is not affected. |
 
 That last key is a property of your *client*, not of this tool: nothing in
 MCP bounds a message and nothing negotiates a bound. The official
@@ -110,50 +110,3 @@ and used automatically when the file exists and `from_browser` is unset.
 | Key | Type | Default | Validation | Controls |
 |-----|------|---------|-----------|----------|
 | `preferred_langs` | array of strings | `["en", "zh"]` | non-empty list of non-empty prefixes | Which one of the subtitle languages that a site lists is downloaded. Prefix-matched (`"en"` claims `"en-US"`), first hit wins; no hit falls back to the first one listed, in alphabetical order. |
-
-## Complete example
-
-Every key set to its default value. Keys that default to *unset* (whisper
-`api_key`, cookies `from_browser`) are shown commented out —
-their default is absence. Path values use the Linux/XDG spelling; on other
-platforms the same roles resolve to that platform's base directories.
-
-```toml
-[paths]
-cache = "~/.cache/agent-video"
-models = "~/.local/share/agent-video/models"
-keep = "~/Downloads"
-
-[cache]
-max_bytes = 10737418240  # 10 GiB
-
-[whisper]
-# api_key unset by default; WHISPER_API_KEY overrides it at load time.
-# api_key = "gsk_..."
-api_url = "https://api.groq.com/openai/v1/audio/transcriptions"
-# prompt unset by default: URL downloads derive one from the media title.
-# Continuation-style vocabulary bias, not instructions.
-# prompt = "本期课程讲解 Rust 的所有权、借用检查器与生命周期。"
-# language unset by default: whisper auto-detects.
-# language = "zh"
-
-[download]
-analysis_max_height = 480
-max_bytes = 1073741824  # 1 GiB
-sync_wait_seconds = 300
-
-[budget]
-max = 8
-max_response_bytes = 8388608  # 8 MiB
-
-[network]
-allow_private_hosts = false
-
-[cookies]
-# from_browser unset by default (anonymous); the canonical jar under the
-# config dir is used automatically when it exists.
-# from_browser = "firefox"
-
-[subtitles]
-preferred_langs = ["en", "zh"]
-```

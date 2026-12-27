@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Bump the version across core and harness, refresh Cargo.lock, commit, tag.
+# Bump the version everywhere, check the release, commit, tag.
 #
 # Usage: scripts/bump.sh [patch|minor|major]   (default: patch)
 #
 # Pushing the tag triggers .github/workflows/release.yml, which builds and
-# uploads the release binaries: git push --follow-tags
+# publishes the release: git push --follow-tags. To build every platform and
+# publish nothing, start that workflow by hand first.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -39,11 +40,11 @@ sed -i "0,/^  \"version\": \"$current\",\$/s//  \"version\": \"$next\",/" \
 bun run gen:surfaces
 # Sync Cargo.lock's own-package entry without touching dependency versions.
 cargo update --workspace --quiet
-# The tagged commit must at least build; catches a lockfile/toml mishap here
-# rather than in the release workflow.
-cargo check --quiet
+bun install --lockfile-only
+# The first job of the release workflow, run before the tag exists.
+scripts/check-release.sh "v$next"
 
-git add Cargo.toml Cargo.lock packages/harness/package.json surfaces .agents
+git add Cargo.toml Cargo.lock bun.lock packages/harness/package.json surfaces .agents
 git commit -m "Release v$next"
 git tag -a "v$next" -m "Release v$next"
 echo "v$next tagged — publish with: git push --follow-tags"

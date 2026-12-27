@@ -20,6 +20,13 @@
 #   AV_BUILD=dynamic|static    AV_ASSUME_YES=1
 #   AV_INTEGRATE=yes|no        (copy skill + register the video MCP server,
 #                               pointing every entry at the LOCAL binary)
+#
+# Other tools' config is changed only when you agree at a prompt, or with
+# --integrate / AV_INTEGRATE=yes. An entry of the same name is never replaced.
+#
+# A file is replaced only when the record of an earlier install
+# (~/.local/share/agent-video/local-install.sha256) proves that this installer
+# wrote it and nobody changed it since. Any other file stays and is reported.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,11 +35,11 @@ ARCH="$(uname -m)"
 
 # ── defaults (env → flag can override) ───────────────────────────────────────
 ASSUME_YES="${AV_ASSUME_YES:-0}"          # 1 = never prompt, take resolved values
-NONINTERACTIVE=0                           # 1 = --non-interactive: prompt-free, no tty
 INSTALL_ASR="${AV_ASR:-}"                  # yes|no|"" (ask)
 INSTALL_YTDLP="${AV_YTDLP:-}"             # yes|no|"" (ask)
 BIN_DIR="${AV_BIN_DIR:-$HOME/.local/bin}"
 BUILD_MODE="${AV_BUILD:-dynamic}"          # dynamic|static
+DATA="$HOME/.local/share/agent-video"      # the record and the pi package
 REUSE_BINARY=""                            # --binary <path>: skip build
 DO_BUILD=1                                 # --no-build: reuse the last build
 DO_INTEGRATE="${AV_INTEGRATE:-}"           # yes|no|"" (ask): skill + MCP wiring
@@ -45,10 +52,10 @@ usage() {
   cat <<'EOF'
 
 Usage: scripts/install-local.sh [options]
-  -y, --yes                 Non-interactive; accept resolved defaults.
-      --non-interactive     Like --yes but also refuse to read from a tty.
+  -y, --yes, --non-interactive
+                            Never prompt; accept resolved defaults.
       --asr[=yes|no]        Install local ASR weights (default: ask / no).
-      --yt-dlp[=yes|no]     Install/verify yt-dlp for site URLs.
+      --yt-dlp[=yes|no]     Install yt-dlp (site URLs) if it is not on PATH.
       --bin-dir <dir>       Install directory (default: ~/.local/bin).
       --static | --dynamic  FFmpeg linkage (default: dynamic). Static is a
                             fully static Linux binary built in a container
@@ -57,7 +64,8 @@ Usage: scripts/install-local.sh [options]
       --binary <path>       Install this prebuilt local binary (no build).
       --integrate[=yes|no]  Copy the skill + register the `video` MCP server
                             into detected agents (pi/Claude/Codex/Cursor),
-                            each pointed at the local binary.
+                            each pointed at the local binary (default: ask;
+                            off without a person to ask).
   -h, --help                Show this help.
 EOF
 }
@@ -68,8 +76,7 @@ optval() { # split "--flag=value"; echo value or empty
 }
 while [ $# -gt 0 ]; do
   case "$1" in
-    -y|--yes) ASSUME_YES=1 ;;
-    --non-interactive) ASSUME_YES=1; NONINTERACTIVE=1 ;;
+    -y|--yes|--non-interactive) ASSUME_YES=1 ;;
     --asr|--asr=*) INSTALL_ASR="$(optval "$1")"; INSTALL_ASR="${INSTALL_ASR:-yes}" ;;
     --no-asr) INSTALL_ASR=no ;;
     --yt-dlp|--yt-dlp=*) INSTALL_YTDLP="$(optval "$1")"; INSTALL_YTDLP="${INSTALL_YTDLP:-yes}" ;;
@@ -95,17 +102,15 @@ info() { printf '  %s\n' "$*"; }
 warn() { printf '\033[33mwarn:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
-# ask <prompt> <default yes|no> → returns 0 for yes. Honors --yes/--non-interactive.
+# Whether a person is there to answer.
+interactive() { [ "$ASSUME_YES" != 1 ] && [ -t 0 ]; }
+
+# ask <prompt> <default yes|no> → returns 0 for yes; the default when nobody answers.
 ask() {
   local prompt="$1" default="$2" reply
-  if [ "$ASSUME_YES" = 1 ]; then
-    [ "$default" = yes ] && return 0 || return 1
-  fi
-  if [ "$NONINTERACTIVE" = 1 ] || [ ! -t 0 ]; then
-    [ "$default" = yes ] && return 0 || return 1
-  fi
+  interactive || { [ "$default" = yes ]; return; }
   local hint="[y/N]"; [ "$default" = yes ] && hint="[Y/n]"
-  read -r -p "$prompt $hint " reply || reply=""
+  read -r -p "$prompt $hint " reply || { echo; return 1; }  # end of input is no answer
   reply="${reply:-$default}"
   case "$reply" in [Yy]*) return 0 ;; *) return 1 ;; esac
 }
@@ -119,6 +124,60 @@ config_file() {
     Darwin) printf '%s' "$HOME/Library/Application Support/agent-video/config.toml" ;;
     *)      printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/agent-video/config.toml" ;;
   esac
+}
+
+# ── what this installer may write ────────────────────────────────────────────
+RECORD="$DATA/local-install.sha256"
+NOT_OURS="which this installer did not write or which changed since"
+RECORD_HEAD="# SHA-256 and path of each file that agent-video's scripts/install-local.sh wrote"
+
+sha() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -c1-64
+}
+
+# own <top> <rest>: whether the file <top><rest> may be written. It is missing,
+# or it is as the record says. From <top> down, nothing may be a link.
+own() {
+  local p="$1$2"
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    [ -f "$p" ] && [ ! -L "$p" ] && [ "$(sha "$p")  $p" = "$(
+      P="$p" awk 'substr($0, 67) == ENVIRON["P"] { last = $0 } END { print last }' "$RECORD" 2>/dev/null
+    )" ] || return 1
+  fi
+  while [ "$p" != "$1" ]; do
+    p="${p%/*}"
+    [ ! -L "$p" ] && { [ -d "$p" ] || [ ! -e "$p" ]; } || return 1
+  done
+}
+
+# same <from> <to>: whether <to> needs no write, its right to run included.
+same() { cmp -s "$1" "$2" && { [ ! -x "$1" ] || [ -x "$2" ]; }; }
+
+# place <label> <from> <to>: install a file, or a directory with all its files.
+# One file that is not ours, and nothing is written.
+place() {
+  local label="$1" from="$2" to="$3" files="" rest p tmp sum
+  [ ! -d "$from" ] || files="$(cd "$from" && find . -type f | sed 's/^\.//')"
+  while IFS= read -r rest; do
+    if ! same "$from$rest" "$to$rest" && ! own "$to" "$rest"; then
+      kept "$label" "$to$rest, $NOT_OURS" "$to"
+      return 1
+    fi
+  done <<<"$files"
+  while IFS= read -r rest; do
+    p="$to$rest"
+    same "$from$rest" "$p" && continue
+    tmp=""
+    sum="$(sha "$from$rest")" && mkdir -p "${p%/*}" && tmp="$(mktemp "$p.XXXXXX")" \
+      && cp -p "$from$rest" "$tmp" && mv -f "$tmp" "$p" \
+      && printf '%s  %s\n' "$sum" "$p" >> "$RECORD" \
+      || { [ -z "$tmp" ] || rm -f "$tmp"; warn "$label: could not write $p"; return 1; }
+  done <<<"$files"
+}
+
+# Report what is not this installer's to change.
+kept() { # <label> <what> <what to remove>
+  warn "$1: kept $2; to use this build, move or delete $3 and run the installer again"
 }
 
 # ── resolve choices ──────────────────────────────────────────────────────────
@@ -142,20 +201,16 @@ if [ -z "$INSTALL_ASR" ]; then
 fi
 
 # 2. yt-dlp
-if [ -z "$INSTALL_YTDLP" ]; then
-  if command -v yt-dlp >/dev/null 2>&1; then
-    INSTALL_YTDLP=no  # already present; nothing to do
-  elif ask "yt-dlp not found — install it (needed for site URLs)?" yes; then
-    INSTALL_YTDLP=yes
-  else
-    INSTALL_YTDLP=no
-  fi
+if command -v yt-dlp >/dev/null 2>&1; then
+  INSTALL_YTDLP=no  # already present; nothing to do
+elif [ -z "$INSTALL_YTDLP" ]; then
+  INSTALL_YTDLP=no
+  if ask "yt-dlp not found — install it (needed for site URLs)?" yes; then INSTALL_YTDLP=yes; fi
 fi
 
-# 4. platform integrations — default: ask (interactive) / off (non-interactive),
-# since it writes into other tools' config. Env/flag override wins.
+# 3. platform integrations
 if [ -z "$DO_INTEGRATE" ]; then
-  if ask "Wire the skill + MCP server into your agents (pi/Claude/Codex/Cursor)?" yes; then
+  if interactive && ask "Wire the skill + MCP server into your agents (pi/Claude/Codex/Cursor)?" yes; then
     DO_INTEGRATE=yes
   else
     DO_INTEGRATE=no
@@ -173,6 +228,19 @@ info "integrations : $DO_INTEGRATE  (skill + MCP → local binary)"
 info "config       : $(config_file)"
 echo
 ask "Proceed?" yes || { echo "aborted."; exit 0; }
+
+# Everything that ends the install is checked before the build.
+mkdir -p "$BIN_DIR" "$DATA"
+BIN_DIR="$(cd "$BIN_DIR" && pwd)"  # other tools run it from their own directory
+BIN="$BIN_DIR/agent-video"
+case "$BIN" in *[\"\\]*|*$'\n'*) die "cannot write this path into a config: $BIN" ;; esac
+if [ -e "$RECORD" ] || [ -L "$RECORD" ]; then
+  [ -f "$RECORD" ] && [ ! -L "$RECORD" ] && [ "$(head -n 1 "$RECORD")" = "$RECORD_HEAD" ] \
+    || die "$RECORD is not the record of this installer; move it away and run the installer again"
+fi
+own "$BIN" "" || { kept agent-video "$BIN, $NOT_OURS" "$BIN"; exit 1; }
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
 
 # ── build ────────────────────────────────────────────────────────────────────
 BIN_SRC=""
@@ -195,9 +263,9 @@ else
 fi
 
 # ── install ──────────────────────────────────────────────────────────────────
-mkdir -p "$BIN_DIR"
-install -m 0755 "$BIN_SRC" "$BIN_DIR/agent-video"
-BIN="$BIN_DIR/agent-video"
+{ [ -s "$RECORD" ] || echo "$RECORD_HEAD"; } >> "$RECORD"
+install -m 0755 "$BIN_SRC" "$STAGE/agent-video"
+place agent-video "$STAGE/agent-video" "$BIN" || exit 1
 bold "Installed $BIN"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
@@ -211,30 +279,24 @@ esac
 # The file stays the operator's to write.
 
 # ── yt-dlp ───────────────────────────────────────────────────────────────────
-# Prefer an isolated-tool manager over pip: uv and pipx sidestep PEP 668
-# (Debian/Ubuntu's externally-managed-environment refusal) by owning their own
-# venvs, and both land the executable in ~/.local/bin. uv is first — fastest,
-# self-contained, and can provision Python itself when the host lacks one.
+# uv, pipx and brew keep their own environment and refuse to replace a yt-dlp
+# that they did not install. pip would overwrite it, so it is not used.
+# uv and pipx do replace a link whose target is missing, so a link stops them.
 install_ytdlp() {
-  if command -v uv   >/dev/null 2>&1; then uv tool install yt-dlp && return 0; fi
-  if command -v pipx >/dev/null 2>&1; then pipx install yt-dlp     && return 0; fi
-  if command -v brew >/dev/null 2>&1; then brew install yt-dlp     && return 0; fi
-  if command -v pip3 >/dev/null 2>&1; then pip3 install --user -U yt-dlp && return 0; fi
-  if command -v pip  >/dev/null 2>&1; then pip  install --user -U yt-dlp && return 0; fi
-  return 1
+  local dir
+  if command -v uv >/dev/null 2>&1; then
+    dir="$(uv tool dir --bin)" && [ ! -L "$dir/yt-dlp" ] && uv tool install yt-dlp
+  elif command -v pipx >/dev/null 2>&1; then
+    dir="$(pipx environment --value PIPX_BIN_DIR)" && [ ! -L "$dir/yt-dlp" ] && pipx install yt-dlp
+  elif command -v brew >/dev/null 2>&1; then brew install yt-dlp
+  else return 1; fi
 }
 if [ "$INSTALL_YTDLP" = yes ]; then
   bold "Installing yt-dlp..."
-  if install_ytdlp; then
-    if command -v yt-dlp >/dev/null 2>&1; then
-      info "yt-dlp: $(command -v yt-dlp)"
-    else
-      # Installed, but its bin dir is not on PATH — agent-video resolves
-      # yt-dlp via PATH at runtime, so this would still read as "missing".
-      warn "yt-dlp installed but not on PATH; add its bin dir (usually ~/.local/bin) to PATH, or site URLs will report yt-dlp missing"
-    fi
-  else
-    warn "could not install yt-dlp automatically (no uv/pipx/brew/pip found) — install it manually: https://github.com/yt-dlp/yt-dlp"
+  if ! install_ytdlp; then
+    warn "could not install yt-dlp with uv, pipx or brew — install it yourself: https://github.com/yt-dlp/yt-dlp"
+  elif ! command -v yt-dlp >/dev/null 2>&1; then
+    warn "yt-dlp is not on PATH, the only place where agent-video looks; add its directory (usually ~/.local/bin)"
   fi
 fi
 
@@ -245,96 +307,96 @@ if [ "$INSTALL_ASR" = yes ]; then
 fi
 
 # ── platform integrations (skill + MCP + pi extension) ───────────────────────
-# Every wired surface points at the LOCAL binary ($BIN), not npm. The committed
-# surfaces under surfaces/ target the public npm distribution, so we reuse only
-# the skill payload verbatim and synthesize MCP entries against $BIN here.
-SKILL_SRC="$ROOT/surfaces/skill/agent-video"
+# Every wired surface points at the LOCAL binary ($BIN), not npm.
 
+snippet() { # <label> <where> <text>
+  warn "$1: not registered; if it has no MCP server \"video\" yet, add to $2:"
+  printf '\n%s\n\n' "$3"
+}
+
+# swap <from> <to>: replace plain text in a stream.
+swap() {
+  FROM="$1" TO="$2" awk '{
+    done = ""
+    while ((at = index($0, ENVIRON["FROM"])) > 0) {
+      done = done substr($0, 1, at - 1) ENVIRON["TO"]
+      $0 = substr($0, at + length(ENVIRON["FROM"]))
+    }
+    print done $0
+  }'
+}
+
+# The committed skill names the npm package; the installed one names $BIN.
 copy_skill() { # <dest-skills-dir> <label>
-  local dir="$1" label="$2"
-  [ -d "$SKILL_SRC" ] || { warn "skill source missing: $SKILL_SRC"; return; }
-  mkdir -p "$dir"
-  cp -R "$SKILL_SRC" "$dir/"
-  info "skill → $dir/agent-video  ($label)"
+  mkdir -p "$STAGE/skill"
+  swap "npx -y @agent-video/cli" "$(printf %q "$BIN")" < "$ROOT/surfaces/skill/agent-video/SKILL.md" \
+    | swap '"npx", "args": ["-y", "@agent-video/cli", ' "\"$BIN\", \"args\": [" > "$STAGE/skill/SKILL.md"
+  ! place "$2" "$STAGE/skill" "$1/agent-video" || info "skill → $1/agent-video  ($2)"
 }
 
-# Merge a `video` server (→ $BIN mcp) into a JSON mcpServers config, in place.
+# Add a `video` server (→ $BIN mcp) to a JSON mcpServers config. A config that
+# is a link keeps the link. jq must give the file back as it was, apart from
+# white space; else a rewrite would lose something (a comment, a double key).
 mcp_merge_json() { # <config-file> <label>
-  local cfg="$1" label="$2" tmp
-  mkdir -p "$(dirname "$cfg")"
-  if command -v jq >/dev/null 2>&1; then
-    [ -f "$cfg" ] || echo '{}' > "$cfg"
-    tmp="$(mktemp)"
-    jq --arg bin "$BIN" '.mcpServers.video = {command: $bin, args: ["mcp"]}' "$cfg" > "$tmp" \
-      && mv "$tmp" "$cfg" && info "mcp → $cfg  ($label)" \
-      || { rm -f "$tmp"; warn "could not update $cfg ($label)"; }
+  local cfg="$1" label="$2" file tmp=""
+  [ -e "$cfg" ] || [ -L "$cfg" ] || ! command -v jq >/dev/null 2>&1 || echo '{}' > "$cfg" || true
+  file="$(readlink -f "$cfg" 2>/dev/null)" || file=""
+  if [ -f "$file" ] && jq -es 'length == 1 and (.[0] | type == "object")' "$file" >/dev/null 2>&1 \
+     && [ "$(jq . "$file" | tr -d '[:space:]')" = "$(tr -d '[:space:]' < "$file")" ]; then
+    if jq -e --arg bin "$BIN" '.mcpServers.video | .command == $bin and .args == ["mcp"]' "$file" >/dev/null 2>&1; then
+      info "mcp: already in $cfg  ($label)"; return
+    elif jq -e '.mcpServers | has("video")' "$file" >/dev/null 2>&1; then
+      kept "$label" "the MCP server \"video\" in $cfg" "that entry"; return
+    elif tmp="$(mktemp "$file.XXXXXX" 2>/dev/null)" && cp -p "$file" "$tmp" \
+      && jq --arg bin "$BIN" '.mcpServers.video = {command: $bin, args: ["mcp"]}' "$file" 2>/dev/null > "$tmp" \
+      && mv -f "$tmp" "$file"; then
+      info "mcp → $cfg  ($label)"; return
+    fi
+    [ -z "$tmp" ] || rm -f "$tmp"
+  fi
+  snippet "$label" "$cfg under \"mcpServers\"" "  \"video\": { \"command\": \"$BIN\", \"args\": [\"mcp\"] }"
+}
+
+# Claude Code and Codex own their config files, so their commands are asked.
+# `codex mcp add` replaces an entry: add only after the clear answer that there is none.
+# claude keeps servers per directory too. The user scope serves every directory, and
+# from / an entry of the current project does not hide that it is missing. codex is
+# asked from here: a relative CODEX_HOME must name the same config for get and add.
+mcp_add_cli() { # <claude|codex> <where to add by hand> <what>
+  local out scope="" from=.
+  [ "$1" != claude ] || { scope=user; from=/; }
+  if out="$(cd "$from" && "$1" mcp get video 2>&1 </dev/null)"; then
+    if [ "$(sed -n 's/^ *[Cc]ommand: *//p' <<<"$out")" = "$BIN" ]; then
+      info "mcp: already registered  ($1)"
+    else
+      kept "$1" "the MCP server \"video\" in its config" "that entry"
+    fi
+  elif grep -q 'No MCP server' <<<"$out" && "$1" mcp add ${scope:+--scope "$scope"} video -- "$BIN" mcp </dev/null; then
+    info "$1 mcp add video ✓"
   else
-    warn "jq not found — add to $cfg ($label) under \"mcpServers\":"
-    printf '\n  "video": { "command": "%s", "args": ["mcp"] }\n\n' "$BIN"
+    snippet "$1" "$2" "$3"
   fi
 }
 
-# node's `${platform}-${arch}` key, matching the extension's resolveBinary().
-node_platform_key() {
-  local os arch
-  case "$OS" in
-    Darwin) os=darwin ;; Linux) os=linux ;;
-    MINGW*|MSYS*|CYGWIN*) os=win32 ;; *) os="$OS" ;;
-  esac
-  case "$ARCH" in
-    x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) arch="$ARCH" ;;
-  esac
-  printf '%s-%s' "$os" "$arch"
-}
-
-# Build a self-contained LOCAL pi package whose video tool resolves to $BIN
-# with no npm and no network. pi references local-path packages without
-# running `npm install`, so the committed npm dependency never fires; we vendor
-# a @agent-video/<platform> shim whose bin/ symlinks the installed binary —
-# exactly what the extension's require.resolve('@agent-video/<key>/bin/…')
-# returns. The package must live at a stable path: pi records the path in
-# settings and loads from it in place, so a temp dir would vanish under it.
-install_pi_extension() { # → 0 on success
-  local key pkg bin_name
-  key="$(node_platform_key)"
-  bin_name=agent-video; [ "$OS" = win32 ] && bin_name=agent-video.exe
-  pkg="${AV_PI_PKG_DIR:-$HOME/.local/share/agent-video/pi}"
-  [ -d "$ROOT/surfaces/pi/extensions" ] || { warn "pi source missing: $ROOT/surfaces/pi"; return 1; }
-
-  rm -rf "$pkg"
-  mkdir -p "$pkg/node_modules/@agent-video/$key/bin"
-  cp -R "$ROOT/surfaces/pi/extensions" "$ROOT/surfaces/pi/lib" "$pkg/"
-  # No @agent-video/cli dependency: nothing for pi (or npm) to fetch. Peer deps
-  # are bundled by pi; convention discovery picks up extensions/.
-  cat > "$pkg/package.json" <<'EOF'
-{
-  "name": "@agent-video/pi-local",
-  "version": "0.0.0-local",
-  "private": true,
-  "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "typebox": "*"
-  },
-  "files": ["extensions", "lib"]
-}
-EOF
-  printf '{ "name": "@agent-video/%s", "version": "0.0.0-local" }\n' "$key" \
-    > "$pkg/node_modules/@agent-video/$key/package.json"
-  ln -sf "$BIN" "$pkg/node_modules/@agent-video/$key/bin/$bin_name"
-
-  pi install "$pkg" && info "pi extension → $pkg  (binary: $BIN)"
-}
-
-# Codex uses TOML; append a [mcp_servers.video] block unless one exists.
-mcp_merge_codex() { # <config.toml>
-  local cfg="$1"
-  if grep -q '^\[mcp_servers\.video\]' "$cfg" 2>/dev/null; then
-    info "codex: [mcp_servers.video] already in $cfg (left as-is)"; return
+# Build a LOCAL pi package whose video tool runs $BIN, with no npm and no
+# network. Its path must stay: pi records it and loads the package in place.
+install_pi_extension() {
+  local pkg="$DATA/pi" settings="$HOME/.pi/agent/settings.json"
+  if grep -qF 'npm:@agent-video/pi' "$settings" 2>/dev/null; then
+    kept pi "the npm package @agent-video/pi in $settings, which has the same tool" "that entry"; return
   fi
-  mkdir -p "$(dirname "$cfg")"
-  printf '\n[mcp_servers.video]\ncommand = "%s"\nargs = ["mcp"]\n' "$BIN" >> "$cfg"
-  info "mcp → $cfg  (codex)"
+  mkdir -p "$STAGE/pi/extensions"
+  cp -R "$ROOT/surfaces/pi/lib" "$STAGE/pi/"
+  swap 'process.env["AGENT_VIDEO_BIN"]' "process.env[\"AGENT_VIDEO_BIN\"] || \"$BIN\"" \
+    < "$ROOT/surfaces/pi/extensions/video.ts" > "$STAGE/pi/extensions/video.ts"
+  # No dependency: nothing for pi to fetch. It finds extensions/ by convention.
+  echo '{ "name": "@agent-video/pi-local", "version": "0.0.0-local", "private": true }' > "$STAGE/pi/package.json"
+  place pi "$STAGE/pi" "$pkg" || return 0
+  if pi install "$pkg" </dev/null; then
+    info "pi extension → $pkg  (binary: $BIN)"
+  else
+    warn "pi install $pkg failed; the skill path still works"
+  fi
 }
 
 if [ "$DO_INTEGRATE" = yes ]; then
@@ -346,7 +408,7 @@ if [ "$DO_INTEGRATE" = yes ]; then
     ask "pi: copy the skill?" yes && copy_skill "$HOME/.pi/agent/skills" pi
     if command -v pi >/dev/null 2>&1 \
        && ask "pi: install the video extension (wired to the local binary)?" yes; then
-      install_pi_extension || warn "pi extension install failed; the skill path still works"
+      install_pi_extension
     fi
   fi
 
@@ -355,8 +417,7 @@ if [ "$DO_INTEGRATE" = yes ]; then
     ask "Claude: copy the skill?" yes && copy_skill "$HOME/.claude/skills" claude
     if command -v claude >/dev/null 2>&1 \
        && ask "Claude Code: register MCP via 'claude mcp add'?" yes; then
-      claude mcp add video -- "$BIN" mcp \
-        && info "claude mcp add video ✓" || warn "claude mcp add failed"
+      mcp_add_cli claude "Claude Code, with this command" "claude mcp add --scope user video -- $(printf %q "$BIN") mcp"
     fi
   fi
   case "$OS" in
@@ -370,10 +431,11 @@ if [ "$DO_INTEGRATE" = yes ]; then
   [ -d "$HOME/.cursor" ] && ask "Cursor: register MCP server?" yes \
     && mcp_merge_json "$HOME/.cursor/mcp.json" Cursor
 
-  # Codex — skill dir + TOML mcp_servers.
+  # Codex — skill dir + MCP via its own command.
   if [ -d "$HOME/.codex" ]; then
     ask "Codex: copy the skill?" yes && copy_skill "$HOME/.codex/skills" codex
-    ask "Codex: register MCP server?" yes && mcp_merge_codex "$HOME/.codex/config.toml"
+    ask "Codex: register MCP server?" yes && mcp_add_cli codex "$HOME/.codex/config.toml" \
+      "$(printf '[mcp_servers.video]\ncommand = "%s"\nargs = ["mcp"]' "$BIN")"
   fi
 fi
 

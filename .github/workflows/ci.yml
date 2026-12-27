@@ -72,10 +72,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - run: bun run gen:surfaces
-      # -N stages new files as intent-to-add so the diff also catches them
-      - run: git add -N surfaces .agents && git diff --exit-code surfaces .agents
-      # The pi extension's MCP client is host-side TypeScript with real
-      # boundary logic (param narrowing, framing, fault-kind fidelity);
-      # its behavior tests run against an in-memory fake server.
-      - run: bun test surfaces/pi
+      - run: bun run gen:surfaces --check
+      # The scripts run on copies and a temporary HOME. The pi extension's MCP
+      # client is host-side TypeScript with real boundary logic (param
+      # narrowing, framing, fault-kind fidelity); its behavior tests run
+      # against an in-memory fake server.
+      - run: bun test ./scripts ./surfaces
