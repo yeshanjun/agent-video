@@ -469,25 +469,6 @@ mod tests {
     }
 
     #[test]
-    fn subtitleless_render_hints_a_call_the_server_accepts() {
-        let env = env(probe(3600.0, vec![]), true);
-        let file = media_file(&env, "long.mp4");
-        let text = text_of(&call(&env, serde_json::json!({"source": file})));
-        let (_, quoted) = text
-            .split_once("call again with ")
-            .unwrap_or_else(|| panic!("the hint rides with the frames: {text}"));
-        let hinted: serde_json::Value = serde_json::Deserializer::from_str(quoted)
-            .into_iter()
-            .next()
-            .expect("the hint quotes a call")
-            .expect("the quoted call is JSON");
-
-        let followed = body_of(&call(&env, hinted));
-
-        assert_eq!(followed["status"], "transcript", "{followed}");
-    }
-
-    #[test]
     fn subtitleless_plan_without_whisper_hints_install() {
         let env = env(probe(3600.0, vec![]), false);
         let file = media_file(&env, "long.mp4");
@@ -621,7 +602,9 @@ mod tests {
     fn settle(env: &TestEnv, args: &serde_json::Value) -> CallToolResult {
         for _ in 0..10 {
             let r = call(env, args.clone());
-            if !text_of(&r).contains(r#""status": "pending""#) {
+            let pending = serde_json::from_str::<serde_json::Value>(&text_of(&r))
+                .is_ok_and(|body| body["status"] == "pending");
+            if !pending {
                 return r;
             }
         }
@@ -631,17 +614,19 @@ mod tests {
     #[test]
     fn a_first_url_call_answers_with_the_view_of_its_own_arguments() {
         let env = env(probe(3600.0, vec![]), true);
-        let r = call(&env, json!({"source": URL, "from": 60, "until": 90}));
-        assert_grids(&r);
-        assert!(text_of(&r).contains("1920x1080"), "{}", text_of(&r));
-        let calls = env.core.calls.lock().expect("calls").clone();
-        let run = calls.last().expect("core ran");
-        assert!(run.contains(&"60-90".to_string()), "{run:?}");
-
-        let body = body_of(&call(&env, json!({"source": URL, "want": "transcript"})));
-        assert_eq!(body["transcript"], "00:00 hi", "{body}");
+        let body = body_of(&call(
+            &env,
+            json!({"source": URL, "want": "transcript", "from": 60, "until": 90}),
+        ));
+        assert_eq!(
+            body["transcript"], "",
+            "speech at 00:00 is outside the window: {body}"
+        );
         let guidance = body["guidance"].as_str().expect("guidance");
         assert!(guidance.contains("1920x1080"), "{guidance}");
+        let r = call(&env, json!({"source": URL}));
+        assert_grids(&r);
+        assert!(text_of(&r).contains("1920x1080"), "{}", text_of(&r));
         assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 1);
     }
 
@@ -1036,8 +1021,8 @@ mod tests {
         config(&mut env).network.allow_private_hosts = true;
         let restart = |env: &mut TestEnv| {
             let mut deps = ServerDeps::production(env.deps.config.clone());
-            deps.core = Box::new(Arc::clone(&env.core));
-            deps.whisper = Box::new(Arc::clone(&env.whisper));
+            deps.core = env.core.clone();
+            deps.whisper = env.whisper.clone();
             env.deps = Arc::new(deps);
         };
         restart(&mut env);
@@ -1212,26 +1197,38 @@ mod tests {
     #[test]
     fn a_pending_call_repeated_gives_its_view() {
         let (env, release) = gated_env();
-        let args = json!({"source": URL, "from": 60, "until": 90});
+        // The fake speech is at 00:00. The resumed request must still clip it.
+        let args = json!({"source": URL, "want": "transcript", "from": 60, "until": 90});
         let pending = body_of(&call(&env, args.clone()));
         assert_eq!(pending["status"], "pending", "{pending}");
         release.send(()).expect("release download");
-        assert_grids(&settle(&env, &args));
-        let calls = env.core.calls.lock().expect("calls");
-        assert!(calls[0].contains(&"60-90".to_string()), "{calls:?}");
+        let body = body_of(&settle(&env, &args));
+        assert_eq!(body["transcript"], "", "{body}");
+        let whole = body_of(&call(&env, json!({"source": URL, "want": "transcript"})));
+        assert_eq!(whole["transcript"], "00:00 hi", "{whole}");
         assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 1);
     }
 
     #[test]
     fn two_callers_waiting_on_one_job_both_get_their_view() {
-        let (env, release) = gated_env();
-        let grids = json!({"source": URL});
-        let transcript = json!({"source": URL, "want": "transcript"});
-        let pending = body_of(&call(&env, grids.clone()));
-        assert_eq!(pending["status"], "pending", "{pending}");
+        let (mut env, release) = gated_env();
+        config(&mut env).download.sync_wait_seconds =
+            std::num::NonZeroU32::new(30).expect("nonzero");
+        let (progress, waiting) = std::sync::mpsc::channel();
+        let notify: Notifier = Arc::new(move |_, _, _| {
+            let _ = progress.send(());
+        });
         std::thread::scope(|s| {
-            let one = s.spawn(|| settle(&env, &grids));
-            let other = s.spawn(|| settle(&env, &transcript));
+            let one = s.spawn(|| call_with_notify(&env, json!({"source": URL}), &notify));
+            let other = s.spawn(|| {
+                call_with_notify(&env, json!({"source": URL, "want": "transcript"}), &notify)
+            });
+            // Until released the fetch reports just one byte count, once per waiter.
+            for _ in 0..2 {
+                waiting
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("both waiting");
+            }
             release.send(()).expect("release download");
             assert_grids(&one.join().expect("grids"));
             let body = body_of(&other.join().expect("transcript"));

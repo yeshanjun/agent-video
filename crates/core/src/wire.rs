@@ -107,40 +107,34 @@ pub enum Coverage {
 /// finite, `start <= end`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "(f32, f32)", into = "(f32, f32)")]
-pub struct Segment {
-    start: f32,
-    end: f32,
-}
+pub struct Segment(TimeRange);
 
 impl Segment {
     /// Start of the segment in seconds.
     pub fn start(self) -> f32 {
-        self.start
+        self.0.start()
     }
 
     /// End of the segment in seconds; at least `start`.
     pub fn end(self) -> f32 {
-        self.end
+        self.0.end()
     }
 
     /// Seconds covered; non-negative by construction.
     pub fn span(self) -> f32 {
-        self.end - self.start
+        self.0.duration()
     }
 }
 
 impl From<TimeRange> for Segment {
     fn from(r: TimeRange) -> Self {
-        Segment {
-            start: r.start(),
-            end: r.end(),
-        }
+        Segment(r)
     }
 }
 
 impl From<Segment> for (f32, f32) {
     fn from(s: Segment) -> (f32, f32) {
-        (s.start, s.end)
+        (s.start(), s.end())
     }
 }
 
@@ -149,7 +143,7 @@ impl TryFrom<(f32, f32)> for Segment {
 
     fn try_from((start, end): (f32, f32)) -> Result<Self, Self::Error> {
         TimeRange::new(start, end)
-            .map(Segment::from)
+            .map(Segment)
             .ok_or_else(|| format!("range [{start}, {end}] must be finite and ordered"))
     }
 }

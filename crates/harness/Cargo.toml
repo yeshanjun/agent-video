@@ -12,6 +12,7 @@ workspace = true
 
 [features]
 default = ["local-asr"]
+clap = ["dep:clap"]
 # Local CPU recognition via sherpa-onnx. On by default; a build without it
 # transcribes only through the API route.
 #
@@ -24,6 +25,7 @@ local-asr = ["dep:sherpa-onnx"]
 
 [dependencies]
 agent-video-core = { path = "../core" }
+clap = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

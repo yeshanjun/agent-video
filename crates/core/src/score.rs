@@ -35,8 +35,8 @@ impl Dim {
 /// Raw per-dimension scores, in their natural (incomparable) units — a scoring
 /// transient, never stored on a frame. Indexed by [`Dim`]: `Scene` is a mean
 /// absolute grayscale difference (0-255) from the previous frame, `Clarity` a
-/// Laplacian variance, `Edge` a Sobel energy mean. Slots of inactive
-/// dimensions stay at their zero default and are never read.
+/// Laplacian variance, `Edge` a Sobel energy mean. Inactive convolutions
+/// stay at zero; scene difference is always available to hero selection.
 #[derive(Debug, Clone, Copy, Default)]
 struct RawScores([f32; 3]);
 
@@ -297,19 +297,7 @@ fn mint_score(score: f32) -> Score {
 pub fn rescore_frames(mut frames: Vec<ScoredFrame>, weights: &Weights) -> Vec<ScoredFrame> {
     let raws: Vec<RawScores> = frames
         .par_iter()
-        .map(|f| {
-            let mut raw = RawScores::default();
-            raw[Dim::Scene] = f.scene_diff.get();
-            for (dim, _) in weights.active() {
-                match dim {
-                    Dim::Clarity => raw[Dim::Clarity] = clarity(&f.gray),
-                    Dim::Edge => raw[Dim::Edge] = edge_density(&f.gray),
-                    // Carried, never recomputed — filled above.
-                    Dim::Scene => {}
-                }
-            }
-            raw
-        })
+        .map(|f| raw_scores(&f.gray, f.scene_diff.get(), weights))
         .collect();
     let scores = rank_normalize(&raws, weights);
     for (f, score) in frames.iter_mut().zip(scores) {
@@ -318,41 +306,36 @@ pub fn rescore_frames(mut frames: Vec<ScoredFrame>, weights: &Weights) -> Vec<Sc
     frames
 }
 
-/// Compute raw scores (clarity, edge density, scene diff) for a competition set.
-///
-/// `scene_diff` of the first frame is its difference from `prev` when given
-/// (the frame just before this set), else 0; each subsequent frame's is its
-/// difference from the previous frame in the slice.
-///
-/// Each frame's dimensions are independent reads (scene_diff reads the
-/// previous frame's grayscale, never mutates it), so the per-frame work runs
-/// in parallel — this is the pipeline's hottest CPU stage. Inactive
-/// convolution dimensions are structurally absent from [`Weights::active`],
-/// so their cost is never paid. `scene_diff` is computed unconditionally: it
-/// is a cheap linear pass, and hero detection reads its raw magnitude even
-/// when the dimension is inactive.
+/// The caller supplies the true scene difference, including when re-scoring
+/// non-consecutive frames. Only active convolutions are worth computing.
+fn raw_scores(gray: &GrayImage, scene_diff: f32, weights: &Weights) -> RawScores {
+    let mut raw = RawScores::default();
+    raw[Dim::Scene] = scene_diff;
+    for (dim, _) in weights.active() {
+        raw[dim] = match dim {
+            Dim::Clarity => clarity(gray),
+            Dim::Edge => edge_density(gray),
+            Dim::Scene => continue,
+        };
+    }
+    raw
+}
+
+/// Measure the first frame against the previous chunk's tail when present.
 fn compute_raw(
     frames: &[CandidateFrame],
     prev: Option<&GrayImage>,
     weights: &Weights,
 ) -> Vec<RawScores> {
-    (0..frames.len())
-        .into_par_iter()
-        .map(|i| {
-            let mut raw = RawScores::default();
-            raw[Dim::Scene] = match i.checked_sub(1) {
-                Some(p) => frame_diff(&frames[i].gray, &frames[p].gray),
-                None => prev.map_or(0.0, |p| frame_diff(&frames[0].gray, p)),
+    frames
+        .par_iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let scene = match i.checked_sub(1) {
+                Some(p) => frame_diff(&f.gray, &frames[p].gray),
+                None => prev.map_or(0.0, |p| frame_diff(&f.gray, p)),
             };
-            for (dim, _) in weights.active() {
-                match dim {
-                    Dim::Clarity => raw[Dim::Clarity] = clarity(&frames[i].gray),
-                    Dim::Edge => raw[Dim::Edge] = edge_density(&frames[i].gray),
-                    // Unconditional — filled above.
-                    Dim::Scene => {}
-                }
-            }
-            raw
+            raw_scores(&f.gray, scene, weights)
         })
         .collect()
 }
@@ -448,8 +431,8 @@ impl Slots {
 ///
 /// Greedy, best-first, in two rounds: the best frame of each time slot
 /// ([`Slots`]), then the best of the rest. Returns indices into `frames`,
-/// sorted by timestamp ascending.
-pub fn select_top_k(frames: &[ScoredFrame], k: usize, min_gap: f32) -> Vec<usize> {
+/// sorted by timestamp ascending, and the same slots for hero eviction.
+pub fn select_top_k(frames: &[ScoredFrame], k: usize, min_gap: f32) -> (Vec<usize>, Slots) {
     let mut order: Vec<usize> = (0..frames.len()).collect();
     order.sort_by(|&a, &b| frames[b].score.get().total_cmp(&frames[a].score.get()));
 
@@ -471,7 +454,7 @@ pub fn select_top_k(frames: &[ScoredFrame], k: usize, min_gap: f32) -> Vec<usize
         }
     }
     chosen.sort_by(|&a, &b| frames[a].ts.cmp(&frames[b].ts));
-    chosen
+    (chosen, slots)
 }
 
 /// Default minimum raw `scene_diff` (mean absolute grayscale difference,
@@ -778,7 +761,7 @@ mod tests {
     fn enforces_minimum_temporal_gap() {
         // Two high scorers 0.5s apart; NMS with gap 2.0 keeps only the better.
         let fs = vec![scored(0.0, 90.0), scored(0.5, 95.0), scored(5.0, 80.0)];
-        let sel = select_top_k(&fs, 3, 2.0);
+        let (sel, _) = select_top_k(&fs, 3, 2.0);
         assert_eq!(sel, vec![1, 2], "0.5s neighbor of the best is suppressed");
     }
 
@@ -788,7 +771,7 @@ mod tests {
         let fs: Vec<ScoredFrame> = (0..60)
             .map(|i| scored(i as f32, if i < 20 { 10.0 } else { 50.0 } + (i % 7) as f32))
             .collect();
-        let sel = select_top_k(&fs, 12, 0.5);
+        let (sel, _) = select_top_k(&fs, 12, 0.5);
         assert_eq!(sel.len(), 12);
         let mut last = 0.0;
         for i in sel {
@@ -810,7 +793,7 @@ mod tests {
     #[test]
     fn returns_indices_sorted_by_time() {
         let fs = vec![scored(9.0, 50.0), scored(1.0, 99.0)];
-        let sel = select_top_k(&fs, 2, 0.0);
+        let (sel, _) = select_top_k(&fs, 2, 0.0);
         assert_eq!(sel, vec![1, 0], "output ordered by timestamp, not score");
     }
 

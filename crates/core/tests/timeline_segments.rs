@@ -12,6 +12,7 @@
 
 #[allow(dead_code)]
 mod support;
+use support::require_fixture;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -33,18 +34,6 @@ const FUTURE: &str = "7776000000";
 /// +12 hours in 90 kHz ticks: a second, mutually inconsistent corrupt
 /// clock regime for the three-clock-domain fixture.
 const HALF_FUTURE: &str = "3888000000";
-
-macro_rules! require_fixture {
-    ($e:expr) => {
-        match $e {
-            Some(fx) => fx,
-            None => {
-                eprintln!("skipping: no ffmpeg CLI on PATH");
-                return;
-            }
-        }
-    };
-}
 
 /// Records every event's Debug rendering, so assertions can pin which
 /// diagnostics a run emitted without depending on CLI wording.

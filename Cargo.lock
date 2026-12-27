@@ -74,6 +74,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "chrono",
+ "clap",
  "dirs",
  "libc",
  "m3u8-rs",

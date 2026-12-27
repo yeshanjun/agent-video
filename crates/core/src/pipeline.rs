@@ -28,6 +28,7 @@ use crate::config::Config;
 use crate::error::{Context as _, Error, ErrorCode, ErrorContext, Result};
 use crate::event::{Event, EventSink};
 use crate::media;
+use crate::media::decode::SampleSpec;
 use crate::probe::{KeyframeInfo, SampleStrategy};
 use crate::source::Source;
 use crate::subtitle::Subtitles;
@@ -94,12 +95,7 @@ pub enum OutputSink<'a> {
     JsonStdout,
 }
 
-/// Strategy resolved and validated against the probed input; keyframe
-/// data rides inside the variant that needs it, so "keyframe strategy
-/// without probe data" is unrepresentable. Every value is already valid:
-/// [`resolve_plan`] is the only constructor, and it folds probing and
-/// validation in before returning, so no downstream code has to re-check
-/// the pairing invariant.
+/// Strategy after probing and validation, with the data each mode needs.
 enum ResolvedPlan {
     /// `probed_duration` is `None` exactly when `--force` skipped the
     /// duration probe (see the fixed-fps arm of [`resolve_plan`]).
@@ -168,11 +164,8 @@ pub fn process(
     // First of all the work: a directory this run may not write to must not
     // cost a probe or a decode.
     let session = OutputSession::open(sink, &run_inputs(input, subs))?;
-    // One door: window resolution, probe, keyframe-poor degradation, and
-    // validation fold into a single plan. Two adjustments can move a
-    // defaulted keyframe/adaptive request onto fixed-fps: a window (pairing
-    // can't survive a seek) and a keyframe-poor source. An explicit
-    // --strategy is honored and validated instead.
+    // A window or too few keyframes can move a defaulted strategy to
+    // fixed-fps. An explicit strategy is honored or rejected.
     let plan = resolve_plan(input, cfg, window, &stop, events)?;
     // Before the decode: a subtitle failure must not cost one.
     let subs = Subtitles::resolve(input, subs, &stop, events)?;
@@ -219,30 +212,26 @@ fn open_stream<'a>(
     plan: &ResolvedPlan,
     window: Option<Window>,
 ) -> Result<sample::FrameStream<'a>> {
-    let (input, cfg, events) = (ctx.input, ctx.cfg, ctx.events);
-    match plan {
-        ResolvedPlan::FixedFps { .. } => match window {
-            Some(w) => {
-                events.event(Event::FixedFpsWindow {
-                    fps: cfg.base_fps(),
-                    start: w.start(),
-                    end: w.end(),
-                });
-                sample::stream_window(
-                    input,
-                    cfg.base_fps(),
-                    w.start(),
-                    w.end(),
-                    ctx.stream_params(),
-                )
-            }
-            None => {
-                events.event(Event::FixedFps {
-                    fps: cfg.base_fps(),
-                });
-                sample::stream_frames(input, cfg.base_fps(), ctx.stream_params())
-            }
-        },
+    let fps = ctx.cfg.base_fps();
+    let events = ctx.events;
+    let spec = match plan {
+        ResolvedPlan::FixedFps { .. } => {
+            let (start, end) = match window {
+                Some(w) => {
+                    events.event(Event::FixedFpsWindow {
+                        fps,
+                        start: w.start(),
+                        end: w.end(),
+                    });
+                    (w.start(), w.end())
+                }
+                None => {
+                    events.event(Event::FixedFps { fps });
+                    (0.0, None)
+                }
+            };
+            SampleSpec::Fps { fps, start, end }
+        }
         ResolvedPlan::Keyframes(info) => {
             events.event(Event::KeyframesMode {
                 count: info.count(),
@@ -250,25 +239,22 @@ fn open_stream<'a>(
                 mean_gap: info.mean_gap(),
                 max_gap: info.max_gap(),
             });
-            sample::stream_keyframes(input, ctx.stream_params())
+            SampleSpec::Keyframes
         }
-        ResolvedPlan::Adaptive(info) => adaptive_stream(ctx, info),
-    }
+        ResolvedPlan::Adaptive(info) => adaptive_spec(ctx.cfg, info, events),
+    };
+    ctx.stream_params().open(ctx.input, spec)
 }
 
-/// Build the adaptive sampling stream: keyframes everywhere, fixed-fps fill
-/// inside sparse regions, all from a single decode pass ([`SampleSpec::Mixed`]
-/// executes the plan; no per-region sub-streams to interleave).
-///
-/// [`SampleSpec::Mixed`]: crate::media::decode::SampleSpec::Mixed
-fn adaptive_stream<'a>(ctx: &RunCtx<'a>, info: &KeyframeInfo) -> Result<sample::FrameStream<'a>> {
-    let cfg = ctx.cfg;
+/// One pass over keyframes and the ordered, non-overlapping fill regions.
+fn adaptive_spec(cfg: &Config, info: &KeyframeInfo, events: &dyn EventSink) -> SampleSpec {
+    let fps = cfg.base_fps();
     let threshold = cfg.gap_threshold();
     let fill = merge_regions(
         info.sparse_regions(threshold),
         threshold.min(MAX_FILL_BRIDGE),
     );
-    ctx.events.event(Event::AdaptiveMode {
+    events.event(Event::AdaptiveMode {
         keyframes: info.count(),
         max_gap: info.max_gap(),
         sparse_regions: fill.len(),
@@ -279,27 +265,29 @@ fn adaptive_stream<'a>(ctx: &RunCtx<'a>, info: &KeyframeInfo) -> Result<sample::
     // packet anyway; a plain fixed-fps pass covers the same ground.
     let covered: f32 = fill.iter().map(TimeRange::duration).sum();
     if covered > 0.5 * info.duration {
-        ctx.events.event(Event::AdaptiveFallbackFixedFps {
+        events.event(Event::AdaptiveFallbackFixedFps {
             coverage_percent: 100.0 * covered / info.duration,
         });
-        return sample::stream_frames(ctx.input, cfg.base_fps(), ctx.stream_params());
+        return SampleSpec::Fps {
+            fps,
+            start: 0.0,
+            end: None,
+        };
     }
 
     for region in &fill {
-        ctx.events.event(Event::FillingSparseRegion {
+        events.event(Event::FillingSparseRegion {
             start: region.start(),
             end: region.end(),
         });
     }
-    sample::stream_mixed(ctx.input, cfg.base_fps(), fill, ctx.stream_params())
+    SampleSpec::Mixed { fps, fill }
 }
 
 /// Resolve the strategy against a window (`--from/--until`).
 ///
-/// A window is fixed-fps only: keyframe strategies pair decoded frames with
-/// probed timestamps by index, and a seek shifts every pairing. An explicit
-/// keyframe/adaptive request with a window is a user error; a defaulted one
-/// silently uses fixed-fps.
+/// Only fixed-fps sampling takes start and end bounds. A window with an
+/// explicit keyframe strategy is an error; a defaulted one uses fixed-fps.
 fn resolve_windowed_strategy(cfg: &Config, window: Option<Window>) -> Result<SampleStrategy> {
     let requested = cfg.strategy();
     if window.is_none() || requested == SampleStrategy::FixedFps {
@@ -314,11 +302,7 @@ fn resolve_windowed_strategy(cfg: &Config, window: Option<Window>) -> Result<Sam
     Ok(SampleStrategy::FixedFps)
 }
 
-/// The single door onto a validated [`ResolvedPlan`]: resolve the strategy
-/// against the window, probe the input, degrade a keyframe-poor default to
-/// fixed-fps, and validate — folded so every returned plan is already valid
-/// and no caller has to re-establish the "keyframe strategy implies probe
-/// data" invariant.
+/// Probe the input and validate the resolved sampling strategy.
 fn resolve_plan(
     input: &Source,
     cfg: &Config,
@@ -326,80 +310,46 @@ fn resolve_plan(
     stop: &media::Stop,
     events: &dyn EventSink,
 ) -> Result<ResolvedPlan> {
-    let strategy = resolve_windowed_strategy(cfg, window)?;
-    match strategy {
+    match resolve_windowed_strategy(cfg, window)? {
         SampleStrategy::FixedFps if cfg.force_long_video() => Ok(ResolvedPlan::FixedFps {
             probed_duration: None,
         }),
-        // The typed `.context` decorates the reason and keeps the code, so
-        // the exit code names the real cause rather than a generic wrapper.
         SampleStrategy::FixedFps => {
             let duration = probe::probe_duration(input, stop)
                 .context("cannot verify duration safety for fixed-fps sampling (use --force to skip this check)")?;
-            let probed_duration = Some(duration);
-            validate_fixed_fps(cfg, probed_duration, window)?;
-            Ok(ResolvedPlan::FixedFps { probed_duration })
+            fixed_fps_plan(cfg, duration, window)
         }
         SampleStrategy::Keyframes | SampleStrategy::Adaptive => {
-            let info = probe::probe_keyframes(input, stop)?;
-            // A defaulted keyframe/adaptive request degrades to fixed-fps for a
-            // keyframe-poor source; its probed duration still carries forward.
-            if degrade_if_keyframe_poor(cfg, strategy, &info, events) == SampleStrategy::FixedFps {
-                let probed_duration = Some(info.duration);
-                validate_fixed_fps(cfg, probed_duration, window)?;
-                return Ok(ResolvedPlan::FixedFps { probed_duration });
-            }
-            validate_keyframe_sufficiency(cfg, &info)?;
-            Ok(match strategy {
-                SampleStrategy::Keyframes => ResolvedPlan::Keyframes(info),
-                _ => ResolvedPlan::Adaptive(info),
-            })
+            keyframe_plan(cfg, probe::probe_keyframes(input, stop)?, events)
         }
     }
 }
 
-/// Degrade a *defaulted* keyframe/adaptive strategy to fixed-fps when the
-/// source has fewer than `min_keyframes`, so a bare `process` always produces
-/// output regardless of keyframe density. An explicit request is left intact
-/// for [`validate_keyframe_sufficiency`] to reject with `InsufficientKeyframes`.
-/// `events` receives a [`Event::KeyframePoorDegrade`] on the degrade path.
-fn degrade_if_keyframe_poor(
-    cfg: &Config,
-    strategy: SampleStrategy,
-    info: &KeyframeInfo,
-    events: &dyn EventSink,
-) -> SampleStrategy {
-    if cfg.strategy_explicit()
-        || !matches!(
-            strategy,
-            SampleStrategy::Keyframes | SampleStrategy::Adaptive
-        )
-    {
-        return strategy;
-    }
+/// Keyframe strategies always cover the whole input. Only the default may
+/// fall back to fixed-fps, carrying forward the duration we already probed.
+fn keyframe_plan(cfg: &Config, info: KeyframeInfo, events: &dyn EventSink) -> Result<ResolvedPlan> {
     let count = info.count();
-    if count >= cfg.min_keyframes() {
-        return strategy;
+    let minimum = cfg.min_keyframes();
+    if count < minimum {
+        if cfg.strategy_explicit() {
+            return Err(Error::new(
+                ErrorCode::InsufficientKeyframes,
+                format!(
+                    "video has only {count} keyframes (<{minimum} required); \
+                    lower --min-keyframes or use --strategy fixed-fps"
+                ),
+            ));
+        }
+        events.event(Event::KeyframePoorDegrade { count, minimum });
+        return fixed_fps_plan(cfg, info.duration, None);
     }
-    events.event(Event::KeyframePoorDegrade {
-        count,
-        minimum: cfg.min_keyframes(),
-    });
-    SampleStrategy::FixedFps
+    Ok(match cfg.strategy() {
+        SampleStrategy::Keyframes => ResolvedPlan::Keyframes(info),
+        _ => ResolvedPlan::Adaptive(info),
+    })
 }
 
-/// Validate a fixed-fps plan against its probed duration and any window.
-///
-/// `probed_duration` is `None` only for a forced run that skipped the probe,
-/// in which case there is nothing to check.
-fn validate_fixed_fps(
-    cfg: &Config,
-    probed_duration: Option<f32>,
-    window: Option<Window>,
-) -> Result<()> {
-    let Some(duration) = probed_duration else {
-        return Ok(());
-    };
+fn fixed_fps_plan(cfg: &Config, duration: f32, window: Option<Window>) -> Result<ResolvedPlan> {
     if let Some(w) = window
         && w.start() >= duration
     {
@@ -432,25 +382,9 @@ fn validate_fixed_fps(
             ),
         ));
     }
-    Ok(())
-}
-
-/// Reject a keyframe/adaptive plan whose source has fewer than
-/// `min_keyframes`. Reached only for an explicit request; a defaulted one has
-/// already degraded to fixed-fps by this point.
-fn validate_keyframe_sufficiency(cfg: &Config, info: &KeyframeInfo) -> Result<()> {
-    if info.count() < cfg.min_keyframes() {
-        return Err(Error::new(
-            ErrorCode::InsufficientKeyframes,
-            format!(
-                "video has only {} keyframes (<{} required); \
-                 lower --min-keyframes or use --strategy fixed-fps",
-                info.count(),
-                cfg.min_keyframes()
-            ),
-        ));
-    }
-    Ok(())
+    Ok(ResolvedPlan::FixedFps {
+        probed_duration: Some(duration),
+    })
 }
 
 /// Reject a missing, unreadable, or non-file local input before any media
@@ -706,27 +640,30 @@ mod tests {
     #[test]
     fn degrades_defaulted_adaptive_when_keyframe_poor() {
         let cfg = cfg_with_strategy(None);
-        // 2 < default min_keyframes (10): a bare `process` must still produce
-        // output, so the plan degrades to fixed-fps.
-        let resolved =
-            degrade_if_keyframe_poor(&cfg, SampleStrategy::Adaptive, &keyframes(2), &Discard);
-        assert_eq!(resolved, SampleStrategy::FixedFps);
+        assert!(matches!(
+            keyframe_plan(&cfg, keyframes(2), &Discard),
+            Ok(ResolvedPlan::FixedFps {
+                probed_duration: Some(2.0)
+            })
+        ));
     }
 
     #[test]
     fn keeps_defaulted_adaptive_when_keyframes_sufficient() {
         let cfg = cfg_with_strategy(None);
-        let resolved =
-            degrade_if_keyframe_poor(&cfg, SampleStrategy::Adaptive, &keyframes(20), &Discard);
-        assert_eq!(resolved, SampleStrategy::Adaptive);
+        assert!(matches!(
+            keyframe_plan(&cfg, keyframes(10), &Discard),
+            Ok(ResolvedPlan::Adaptive(_))
+        ));
     }
 
     #[test]
-    fn keeps_explicit_adaptive_when_keyframe_poor() {
+    fn rejects_explicit_adaptive_when_keyframe_poor() {
         let cfg = cfg_with_strategy(Some(SampleStrategy::Adaptive));
-        let resolved =
-            degrade_if_keyframe_poor(&cfg, SampleStrategy::Adaptive, &keyframes(2), &Discard);
-        assert_eq!(resolved, SampleStrategy::Adaptive);
+        let err = keyframe_plan(&cfg, keyframes(2), &Discard)
+            .err()
+            .expect("explicit adaptive must fail");
+        assert_eq!(err.code, ErrorCode::InsufficientKeyframes);
     }
 
     #[test]

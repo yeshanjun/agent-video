@@ -4,16 +4,6 @@
 //! Probes direct media links in-process (the demuxer reads the container
 //! header over http without downloading the payload) and streams downloads
 //! to a staging file. Only a completed transfer is published at its final path.
-//!
-//! Stall discipline: ureq's per-phase timeouts cannot express "abort when
-//! the peer goes silent" (see `agent`), so every connection is wrapped in
-//! a `StallGuard` transport that bounds each receive wait to a short
-//! tick. Sends are not guarded — request heads fit the socket buffer and
-//! the whole-call ceiling still bounds them. The guard aborts a transfer
-//! whose peer sent nothing for `IDLE_LIMIT`
-//! and observes the job's [`CancelSignal`] every tick, so a download whose
-//! tracker slot was abandoned stops promptly instead of pinning its thread,
-//! socket and `.part` file.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -64,14 +54,8 @@ const BODY_CEILING: Duration = Duration::from_secs(4 * 60 * 60);
 /// Error note for a transfer whose job was given up.
 const CANCELLED_NOTE: &str = "download cancelled: its tracker slot was abandoned";
 
-/// Agent wired for one download job: explicit deadlines, the
-/// egress-screening resolver (every connection this client makes —
-/// redirect targets included — passes the host policy), no proxy, and a
-/// `StallGuard` wrapping every transport.
-///
-/// `.proxy(None)` must stay: ureq otherwise adopts `HTTP_PROXY` from the
-/// environment and dials the proxy in place of every target, so the
-/// resolver would screen only the proxy's address.
+/// Screen every target (including redirects) with the policy resolver.
+/// Disable environment proxies or only the proxy's address would be checked.
 ///
 /// Deadlines are only `connect` + `global`. ureq 3 has no idle timeout, and
 /// its phase timeouts cannot stand in: `recv_body` bounds each read, not the
@@ -82,17 +66,12 @@ pub(super) fn agent(cfg: &Config, cancel: &CancelSignal) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(BODY_CEILING))
-        // See the contract above: overrides the env-proxy default so the
-        // GuardedResolver screens the real target of every connection.
         .proxy(None)
         .build();
     let connector = DefaultConnector::default().chain(StallGuardConnector(cancel.clone()));
     ureq::Agent::with_parts(config, connector, GuardedResolver::new(cfg))
 }
 
-/// Terminal link of the connector chain: wraps whatever transport the
-/// default chain produced (TCP or TLS) in a `StallGuard` sharing the
-/// job's cancel signal.
 #[derive(Debug)]
 struct StallGuardConnector(CancelSignal);
 
@@ -108,14 +87,9 @@ impl Connector<Box<dyn Transport>> for StallGuardConnector {
     }
 }
 
-/// Transport wrapper that chops every receive wait into `tick`-sized
-/// slices: each slice re-checks the cancel signal, and slices accumulate
-/// into at most `idle_limit` of peer silence before the wait fails. Sends
-/// pass through unguarded — see the module doc. Data flowing resets
-/// nothing here — a wait that yields bytes returns immediately, and
-/// the next wait starts a fresh idle budget — which is exactly an idle
-/// timeout. The caller's own deadline (the global ceiling) still applies
-/// as an upper bound on every slice.
+/// Each receive wait gets a fresh idle budget. Check cancellation every tick
+/// until bytes arrive, silence exhausts the budget or the global deadline
+/// passes. Sends (small request heads) keep the global deadline alone.
 struct StallGuard<T> {
     inner: T,
     cancel: CancelSignal,
@@ -291,47 +265,44 @@ pub fn download(
         DownloadIo::Cache { dir, key } => dir.join(format!("{key}.{}", recipe.ext)),
         DownloadIo::File { dir, .. } => dir.join(&recipe.filename),
     };
-    let part = crate::cache::naming::part_path(&match io {
-        DownloadIo::Cache { .. } => dest.clone(),
-        DownloadIo::File { staging, .. } => staging.join("file"),
-    });
-    let mut body = res.body_mut().as_reader();
-    let result =
-        stream_to_part(&mut body, &part, total, limit, cancel, progress).and_then(|streamed| {
-            match streamed {
-                Streamed::Short(evidence) => Ok(Attempt::Short {
+    let part = match io {
+        DownloadIo::Cache { .. } => crate::cache::naming::part_path(&dest),
+        DownloadIo::File { staging, .. } => crate::cache::naming::part_path(&staging.join("file")),
+    };
+    let publish = || {
+        let mut body = res.body_mut().as_reader();
+        let file = match stream_to_part(&mut body, &part, total, limit, cancel, progress)? {
+            Streamed::Short(evidence) => {
+                return Ok(Attempt::Short {
                     evidence,
                     landed: None,
-                }),
-                Streamed::Complete(file) => {
-                    // Synced before the rename, so a crash never publishes bytes
-                    // still in the page cache.
-                    file.sync_all().map_err(|e| {
-                        Fault::environment(format!("cannot sync {}: {e}", part.display()))
-                    })?;
-                    if cancel.is_cancelled() {
-                        return Err(Fault::transient(CANCELLED_NOTE));
-                    }
-                    check_opens(&part)?;
-                    let path = match io {
-                        // Last writer wins: equal keys mean equal recipes.
-                        DownloadIo::Cache { .. } => {
-                            std::fs::rename(&part, &dest).map(|()| dest).map_err(|e| {
-                                Fault::environment(format!(
-                                    "cannot finalize {}: {e}",
-                                    part.display()
-                                ))
-                            })?
-                        }
-                        DownloadIo::File { .. } => move_to_free_name(&part, &dest)?,
-                    };
-                    Ok(Attempt::Complete(Downloaded {
-                        path,
-                        warning: None,
-                    }))
-                }
+                });
             }
-        });
+            Streamed::Complete(file) => file,
+        };
+        // Sync before the rename so a crash cannot publish unwritten bytes.
+        file.sync_all()
+            .map_err(|e| Fault::environment(format!("cannot sync {}: {e}", part.display())))?;
+        if cancel.is_cancelled() {
+            return Err(Fault::transient(CANCELLED_NOTE));
+        }
+        check_opens(&part)?;
+        let path = match io {
+            // Last writer wins: equal keys mean equal recipes.
+            DownloadIo::Cache { .. } => {
+                std::fs::rename(&part, &dest).map_err(|e| {
+                    Fault::environment(format!("cannot finalize {}: {e}", part.display()))
+                })?;
+                dest
+            }
+            DownloadIo::File { .. } => move_to_free_name(&part, &dest)?,
+        };
+        Ok(Attempt::Complete(Downloaded {
+            path,
+            warning: None,
+        }))
+    };
+    let result = publish();
     let _ = std::fs::remove_file(&part);
     result
 }
@@ -418,10 +389,7 @@ enum Streamed {
     Short(Shortfall),
 }
 
-/// Stream the body into `part`. The cancel signal is checked before every
-/// read: while data flows, that is at least once per received chunk, and a
-/// read blocked on a silent peer is unblocked by the stall guard within
-/// [`CANCEL_TICK`].
+/// Check cancellation between chunks too, even when data never stops flowing.
 fn stream_to_part(
     reader: &mut dyn Read,
     part: &Path,

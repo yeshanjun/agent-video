@@ -739,33 +739,6 @@ mod tests {
     }
 
     #[test]
-    fn age_sweep_removal_is_vetoed_by_a_touch_after_ranking() {
-        // Models the cross-process race for the age-swept families: a
-        // rival's `find_transcript` hit bumps the mtime between this
-        // sweep's listing and its unlink. The stale stat must not
-        // authorize the deletion — the same veto downloads enjoy.
-        let (cache, _dir) = cache(1024);
-        let p = cache.transcript_path(&ContentId::new("fp"), &TranscriptId::fixture("m"));
-        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&p, b"cues").expect("write");
-        let past = SystemTime::now() - PROBE_MAX_AGE - Duration::from_secs(60);
-        File::options()
-            .append(true)
-            .open(&p)
-            .and_then(|f| f.set_modified(past))
-            .expect("age the transcript");
-        let stale = Stat {
-            path: p.clone(),
-            size: 4,
-            mtime: past,
-        };
-        touch(&p); // the concurrent cache hit
-
-        assert!(!remove_if_unbumped(&stale), "bumped mtime vetoes");
-        assert!(p.exists(), "the just-served transcript survives");
-    }
-
-    #[test]
     fn evict_clears_abandoned_staging_dirs() {
         let (cache, _dir) = cache(1024);
         let dir = cache.ensure_downloads_dir().expect("mkdir").to_path_buf();

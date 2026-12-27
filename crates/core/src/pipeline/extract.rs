@@ -14,6 +14,7 @@ use image::GrayImage;
 use crate::config::Config;
 use crate::error::{Error, ErrorCode, ErrorContext, Result};
 use crate::event::EventSink;
+use crate::media::decode::SampleSpec;
 use crate::source::Source;
 use crate::subtitle::Subtitles;
 use crate::types::{
@@ -72,15 +73,18 @@ fn run(
 ) -> Result<()> {
     let fps = cfg.extract_fps();
     // `extract` exposes no --threads flag; the decoder auto-sizes its pool.
-    let stream = sample::stream_range(
+    let stream = sample::StreamParams {
+        cell_min_edge: cfg.min_frame_size(),
+        score_edge: cfg.score_edge(),
+        threads: None,
+        events,
+    }
+    .open(
         input,
-        fps,
-        range,
-        sample::StreamParams {
-            cell_min_edge: cfg.min_frame_size(),
-            score_edge: cfg.score_edge(),
-            threads: None,
-            events,
+        SampleSpec::Fps {
+            fps,
+            start: range.start(),
+            end: Some(range.end()),
         },
     )?;
 
@@ -216,7 +220,7 @@ fn flush_batch_to_candidates(
     let mut scored = score::score_frames(drained, weights, prev_tail.as_deref());
     *prev_tail = tail;
     let capacity = layout::grid_capacity(spec, aspect);
-    let selected = score::select_top_k(&scored, capacity, min_gap);
+    let (selected, _) = score::select_top_k(&scored, capacity, min_gap);
     candidates.extend(extract_selected(&mut scored, selected));
 }
 
@@ -235,6 +239,6 @@ fn select_capacity(
     min_gap: f32,
 ) -> Vec<ScoredFrame> {
     let mut rescored = score::rescore_frames(candidates, weights);
-    let selected = score::select_top_k(&rescored, capacity, min_gap);
+    let (selected, _) = score::select_top_k(&rescored, capacity, min_gap);
     extract_selected(&mut rescored, selected)
 }

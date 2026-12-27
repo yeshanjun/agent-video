@@ -175,9 +175,9 @@ pub struct ServerDeps {
     /// [`TRANSCRIBE_WAIT`] in production; a field so tests can shrink it.
     pub transcribe_wait: Duration,
     pub prober: Box<dyn FileProber>,
-    pub fetcher: Box<dyn UrlFetcher>,
-    pub whisper: Box<dyn Whisper>,
-    pub core: Box<dyn CoreRunner>,
+    pub fetcher: Arc<dyn UrlFetcher>,
+    pub whisper: Arc<dyn Whisper>,
+    pub core: Arc<dyn CoreRunner>,
     /// The egress policy relay, bound lazily on first URL use so a
     /// local-file-only session never opens a listener. See [`ServerDeps::relay`].
     pub(crate) relay: RelaySlot,
@@ -219,16 +219,11 @@ impl RelaySlot {
     }
 }
 
-/// The production [`ServerDeps::transcribe_wait`]: long enough that a
-/// rival to a short transcription still answers inline (the one-blocked-
-/// call-over-poll-chains stance of docs/config.md), short enough that a
-/// long-running winner cannot pin every rival's thread for hours. Mirrors
-/// the download sync grace window's default.
+/// How long a second caller waits for an in-flight transcription before
+/// it gets a retry hint instead of tying up a thread for the entire job.
 pub const TRANSCRIBE_WAIT: Duration = Duration::from_secs(90);
 
 impl ServerDeps {
-    /// Production wiring: disk cache, in-process probe, real sources,
-    /// whisper-rs, self-spawned core.
     pub fn production(config: Config) -> Self {
         let cache = Cache::new(&config.paths.cache, config.cache.max_bytes);
         ServerDeps {
@@ -239,9 +234,9 @@ impl ServerDeps {
             transcriptions: KeyedGate::default(),
             transcribe_wait: TRANSCRIBE_WAIT,
             prober: Box::new(RealProber),
-            fetcher: Box::new(RealFetcher),
-            whisper: Box::new(RealWhisper),
-            core: Box::new(SelfSpawn),
+            fetcher: Arc::new(RealFetcher),
+            whisper: Arc::new(RealWhisper),
+            core: Arc::new(SelfSpawn),
             relay: RelaySlot::new(),
             config,
         }

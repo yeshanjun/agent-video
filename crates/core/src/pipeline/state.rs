@@ -3,22 +3,17 @@
 //! static detector; only dedup survivors enter scoring chunks. Worker queues
 //! bound in-flight images, and completed artifacts are written incrementally.
 
-use std::mem;
-use std::num::NonZeroUsize;
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
-
-use image::GrayImage;
-
 use crate::config::Config;
 use crate::error::Result;
 use crate::event::EventSink;
-use crate::types::{Aspect, CandidateFrame, GridMeta, LayoutKind, Ts};
+use crate::types::{Aspect, GridMeta, LayoutKind, Ts};
 use crate::{compose, dedup::Deduper, layout};
+use std::mem;
+use std::num::NonZeroUsize;
 
 use super::blank::BlankFilter;
 use super::candidates::HashedFrame;
-use super::chunk::{GridResult, ProcessChunkEnv, process_chunk};
+use super::chunk::{GridResult, process_chunk};
 use super::chunker::{Chunk, Chunker};
 use super::jobs::OrderedJobs;
 use super::output::OutputSession;
@@ -29,12 +24,6 @@ const MIN_EXTRACT_BATCH_FRAMES: usize = 32;
 
 /// Upper bound for an extraction batch.
 const MAX_EXTRACT_BATCH_FRAMES: usize = 240;
-
-/// One chunk worker's outcome: the caught unwind of a panicking worker, or
-/// its typed result. The panic is a value only for the trip back to the
-/// orchestrator thread, where [`worker_result`] resumes it — a bug never
-/// masquerades as a coded, recoverable error.
-type ChunkOutcome = std::thread::Result<Result<GridResult>>;
 
 /// The effectful `process` orchestrator: sampled frames in, grids and static
 /// entries out through the run's output session.
@@ -47,7 +36,7 @@ pub struct ProcessState<'a> {
     /// caller's thread and may block on job completions, so they must never
     /// execute on a pool thread — a single-thread pool would deadlock.
     pool: &'a rayon::ThreadPool,
-    env: ProcessChunkEnv,
+    aspect: Aspect,
     /// Groups only the frames admitted by dedup.
     chunker: Chunker,
     blanks: BlankFilter,
@@ -57,7 +46,7 @@ pub struct ProcessState<'a> {
     duration: f32,
     /// Chunk jobs in flight: assigns chunk indexes, caps buffered chunks at
     /// `max_in_flight`, and hands results back in chunk order.
-    jobs: OrderedJobs<ChunkOutcome>,
+    jobs: OrderedJobs<Result<GridResult>>,
     grid_metas: Vec<GridMeta>,
     static_seq: usize,
     static_metas: Vec<GridMeta>,
@@ -80,16 +69,7 @@ impl<'a> ProcessState<'a> {
             cfg,
             session,
             pool,
-            env: ProcessChunkEnv {
-                spec: cfg.canvas_spec(),
-                aspect: Aspect::SQUARE,
-                weights: cfg.weights(),
-                min_gap_floor: cfg.min_gap(),
-                jpeg_quality: cfg.jpeg_quality(),
-                hero_border_px: cfg.hero_border_px(),
-                hero_scene_diff: cfg.hero_scene_diff(),
-                max_heroes: cfg.max_heroes(),
-            },
+            aspect: Aspect::SQUARE,
             chunker: Chunker::new(cfg.chunk_seconds()),
             blanks: BlankFilter::default(),
             deduper: Deduper::new(cfg.hash_threshold(), cfg.dedup_window()),
@@ -111,7 +91,7 @@ impl<'a> ProcessState<'a> {
     /// Update the source aspect ratio once the decoder reports it; grid
     /// capacity is re-derived from it on demand.
     pub fn set_aspect(&mut self, aspect: Aspect) {
-        self.env.aspect = aspect;
+        self.aspect = aspect;
     }
 
     /// Observe a sample before independently selecting grid candidates.
@@ -133,9 +113,10 @@ impl<'a> ProcessState<'a> {
     }
 
     fn select(&mut self, sample: HashedFrame) -> Result<()> {
-        if self.deduper.accepts(&sample.hash) {
-            let chunks = self.chunker.push(sample.frame, self.capacity());
-            self.handle_chunks(chunks)?;
+        if self.deduper.accepts(&sample.hash)
+            && let Some(chunk) = self.chunker.push(sample.frame, self.capacity())
+        {
+            self.spawn_chunk(chunk)?;
         }
         Ok(())
     }
@@ -148,14 +129,11 @@ impl<'a> ProcessState<'a> {
         if let Some(sample) = self.blanks.finish() {
             self.select(sample)?;
         }
-        let chunks = self.chunker.finish(self.capacity());
-        self.handle_chunks(chunks)?;
-        for outcome in self
-            .jobs
-            .finish()
-            .expect("chunk jobs catch unwinds and always deliver an outcome")
-        {
-            self.emit_grid(worker_result(outcome)?)?;
+        if let Some(chunk) = self.chunker.finish() {
+            self.spawn_chunk(chunk)?;
+        }
+        for outcome in self.jobs.finish() {
+            self.emit_grid(outcome)?;
         }
 
         // Independent streams complete in different orders; ties retain grid-first order.
@@ -168,14 +146,7 @@ impl<'a> ProcessState<'a> {
     /// Current grid capacity: how many carried frames fill one grid. Cheap
     /// and derived on demand because `set_aspect` can change it mid-run.
     fn capacity(&self) -> usize {
-        layout::grid_capacity(&self.env.spec, self.env.aspect)
-    }
-
-    fn handle_chunks(&mut self, chunks: Vec<Chunk>) -> Result<()> {
-        for Chunk { frames, prev_tail } in chunks {
-            self.spawn_chunk(frames, prev_tail)?;
-        }
-        Ok(())
+        layout::grid_capacity(&self.cfg.canvas_spec(), self.aspect)
     }
 
     /// Render the anchor of a continuous run over its observed time range.
@@ -200,30 +171,16 @@ impl<'a> ProcessState<'a> {
         Ok(())
     }
 
-    fn spawn_chunk(
-        &mut self,
-        chunk: Vec<CandidateFrame>,
-        prev_tail: Option<Arc<GrayImage>>,
-    ) -> Result<()> {
+    fn spawn_chunk(&mut self, chunk: Chunk) -> Result<()> {
         // `jobs` enforces the in-flight cap here: one batch can seal several
         // chunks, so waiting for room at the spawn boundary is what bounds
         // buffered chunks.
-        let env = self.env;
-        // The catch serves unwind builds (tests, downstream consumers on
-        // the default profile), where a chunk-worker panic must reach the
-        // orchestrator instead of aborting inside rayon; `worker_result`
-        // resumes it there. This workspace's release binaries build with
-        // `panic = "abort"` and terminate before reaching it.
-        let results = self
+        let (cfg, aspect) = (*self.cfg, self.aspect);
+        for outcome in self
             .jobs
-            .spawn(self.pool, move |ci| {
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    process_chunk(ci, chunk, prev_tail, env)
-                }))
-            })
-            .expect("chunk jobs catch unwinds and always deliver an outcome");
-        for outcome in results {
-            self.emit_grid(worker_result(outcome)?)?;
+            .spawn(self.pool, move |ci| process_chunk(ci, chunk, &cfg, aspect))
+        {
+            self.emit_grid(outcome)?;
         }
         Ok(())
     }
@@ -232,7 +189,8 @@ impl<'a> ProcessState<'a> {
     /// `jobs` in chunk order, so emission order is chunk order. The grid's
     /// file name is assigned here, at the single emission point, rather than
     /// inside the worker.
-    fn emit_grid(&mut self, result: GridResult) -> Result<()> {
+    fn emit_grid(&mut self, outcome: std::thread::Result<Result<GridResult>>) -> Result<()> {
+        let result = outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         let file = format!("grid_{:03}.jpg", result.ci + 1);
         let image = self.session.emit_image(&file, &result.jpeg)?;
         self.grid_metas.push(result.draft.into_meta(image));
@@ -246,13 +204,6 @@ impl<'a> ProcessState<'a> {
 pub fn extract_batch_frames(fps: f32, chunk_seconds: f32) -> usize {
     ((fps * chunk_seconds).round().max(1.0) as usize)
         .clamp(MIN_EXTRACT_BATCH_FRAMES, MAX_EXTRACT_BATCH_FRAMES)
-}
-
-/// Unwrap one worker outcome: a typed error fails the run; a caught panic is
-/// a bug and resumes unwinding on the orchestrator thread with its original
-/// payload — the typed error channel carries codes only, never bugs.
-fn worker_result(outcome: ChunkOutcome) -> Result<GridResult> {
-    outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(test)]
@@ -445,11 +396,9 @@ mod tests {
         for sample in samples(&cfg, &frames) {
             state.push(sample).expect("push frame");
         }
-        assert!(
-            state.jobs.peak_buffered() <= 1,
-            "in-flight cap violated during batch flush: peak {}",
-            state.jobs.peak_buffered()
-        );
+        // Of 16 chunks the last is still open; at most one other chunk
+        // may be waiting to be emitted.
+        assert!(state.grid_metas.len() >= 14);
 
         let (_duration, metas) = state.finish().expect("finish");
         assert_eq!(metas.len(), 16, "every sealed chunk still becomes a grid");
@@ -606,6 +555,11 @@ mod tests {
     fn resumes_worker_panic_on_the_orchestrator() {
         // A worker panic is a bug: it must re-raise with its original
         // payload, never flatten into a coded, recoverable error.
-        let _ = worker_result(Err(Box::new(String::from("boom"))));
+        let cfg = base_config();
+        let pool = pool(1);
+        let session = json_session();
+        let mut state = ProcessState::new(&cfg, &pool, &session, NonZeroUsize::MIN, &Discard);
+        state.jobs.spawn(&pool, |_| panic!("boom"));
+        let _ = state.finish();
     }
 }

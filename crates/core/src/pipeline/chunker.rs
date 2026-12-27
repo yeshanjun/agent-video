@@ -2,7 +2,6 @@
 //! Scoring chunks over admitted frames: time buckets, sparse-bucket merging,
 //! and boundary context. Under-full buckets merge until a grid can be filled.
 
-use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Arc;
 
@@ -36,90 +35,44 @@ pub(super) struct Chunk {
 /// Groups admitted frames in timestamp order without retaining rejected samples.
 pub(super) struct Chunker {
     chunk_seconds: f32,
-    pending: BTreeMap<usize, Vec<CandidateFrame>>,
-    /// Frames from sealed time chunks that have not yet filled a grid. The
-    /// time chunk is a throttle (at most one grid per `chunk_seconds`), not a
-    /// floor: sparse chunks merge forward here until they can fill a grid.
-    carry: Vec<CandidateFrame>,
-    /// Grayscale of the previously emitted chunk's last frame — scene-diff
-    /// boundary context, so the next chunk's first frame is scored against
-    /// its true predecessor instead of a hardcoded zero. Shared, not copied:
-    /// retaining the tail is a pointer clone, like the RGB representative.
-    prev_chunk_tail: Option<Arc<GrayImage>>,
-    high_water_mark: Option<usize>,
+    bucket: usize,
+    frames: Vec<CandidateFrame>,
+    prev_tail: Option<Arc<GrayImage>>,
 }
 
 impl Chunker {
-    /// Group frames by time, merging sparse buckets until capacity is reached.
     pub fn new(chunk_seconds: f32) -> Self {
         Self {
             chunk_seconds,
-            pending: BTreeMap::new(),
-            carry: Vec::new(),
-            prev_chunk_tail: None,
-            high_water_mark: None,
+            bucket: 0,
+            frames: Vec::new(),
+            prev_tail: None,
         }
     }
 
-    /// Admit one selected frame to the scoring chunks.
-    pub fn push(&mut self, frame: CandidateFrame, capacity: usize) -> Vec<Chunk> {
-        let mut events = Vec::new();
-        self.push_chunked_frame(frame, capacity, &mut events);
-        events
+    /// ProcessState checks timestamp order before filtering, so only the
+    /// current bucket can still grow. Merge sparse buckets forward until a
+    /// boundary where the accumulated frames can fill a grid.
+    pub fn push(&mut self, frame: CandidateFrame, capacity: usize) -> Option<Chunk> {
+        let bucket = chunk_at(frame.ts.get(), self.chunk_seconds);
+        let sealed = if bucket > self.bucket && self.frames.len() >= capacity {
+            self.finish()
+        } else {
+            None
+        };
+        self.bucket = bucket;
+        self.frames.push(frame);
+        sealed
     }
 
-    /// Seal the remaining chunks and any under-full carry.
-    pub fn finish(&mut self, capacity: usize) -> Vec<Chunk> {
-        let mut events = Vec::new();
-        self.seal_up_to(usize::MAX, capacity, &mut events);
-        self.emit_carry(&mut events);
-        events
-    }
-
-    fn push_chunked_frame(
-        &mut self,
-        frame: CandidateFrame,
-        capacity: usize,
-        events: &mut Vec<Chunk>,
-    ) {
-        let key = chunk_at(frame.ts.get(), self.chunk_seconds);
-        self.pending.entry(key).or_default().push(frame);
-
-        if let Some(hwm) = self.high_water_mark
-            && key > hwm
-        {
-            self.seal_up_to(hwm, capacity, events);
-        }
-        self.high_water_mark = Some(self.high_water_mark.map_or(key, |hwm| hwm.max(key)));
-    }
-
-    fn seal_up_to(&mut self, seal_key: usize, capacity: usize, events: &mut Vec<Chunk>) {
-        let keys: Vec<usize> = self
-            .pending
-            .keys()
-            .copied()
-            .take_while(|&k| k <= seal_key)
-            .collect();
-        for key in keys {
-            if let Some(chunk) = self.pending.remove(&key) {
-                self.carry.extend(chunk);
-            }
-            // Lazy sealing: emit only once the carry can fill a grid, so a
-            // sparse chunk merges forward instead of wasting a half-empty grid.
-            if self.carry.len() >= capacity {
-                self.emit_carry(events);
-            }
-        }
-    }
-
-    fn emit_carry(&mut self, events: &mut Vec<Chunk>) {
-        if self.carry.is_empty() {
-            return;
-        }
-        let frames = mem::take(&mut self.carry);
-        let tail = frames.last().map(|f| f.gray.clone());
-        let prev_tail = mem::replace(&mut self.prev_chunk_tail, tail);
-        events.push(Chunk { frames, prev_tail });
+    /// Flush even an underfull tail. Retain its last grayscale for the
+    /// scene difference at the start of the next batch.
+    pub fn finish(&mut self) -> Option<Chunk> {
+        let tail = self.frames.last()?.gray.clone();
+        Some(Chunk {
+            frames: mem::take(&mut self.frames),
+            prev_tail: self.prev_tail.replace(tail),
+        })
     }
 }
 
@@ -210,9 +163,9 @@ mod tests {
         for ts in [0.0, 10.0] {
             chunker.push(frame(ts), 4);
         }
-        let events = chunker.finish(4);
+        let events = chunker.finish();
 
-        assert_eq!(chunk_ts(&events), vec![vec![0.0, 10.0]]);
+        assert_eq!(chunk_ts(events.as_slice()), vec![vec![0.0, 10.0]]);
     }
 
     #[test]
@@ -223,7 +176,7 @@ mod tests {
         for ts in [0.0, 10.0, 65.0, 70.0] {
             events.extend(chunker.push(frame(ts), 2));
         }
-        events.extend(chunker.finish(2));
+        events.extend(chunker.finish());
 
         let tails: Vec<bool> = events
             .iter()

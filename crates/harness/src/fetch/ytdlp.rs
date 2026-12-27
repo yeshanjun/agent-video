@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{
     Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SizeLimit, StagingDir, check_opens,
@@ -29,6 +29,10 @@ use document::analysis_recipe;
 
 mod document;
 mod subtitles;
+mod watchdog;
+
+pub(crate) use watchdog::NO_PROGRESS_LIMIT;
+use watchdog::{ChildOutcome, LIFETIME_CEILING, Pulse, STALL_LIMIT, WatchdogGuard};
 
 pub use document::{YtdlpFormat, YtdlpJson, site_info};
 
@@ -232,26 +236,6 @@ const ONE_VIDEO: [&str; 3] = ["--no-playlist", "--playlist-items", "1"];
 /// slow one.
 const PROBE_DEADLINE: Duration = Duration::from_secs(60);
 
-/// Assemble the `yt-dlp -J` probe arguments, routing every connection
-/// through the relay with `--proxy`. Extracted so a test can assert the
-/// proxy is wired without spawning yt-dlp.
-fn probe_args(
-    url: &VettedUrl,
-    analysis: &YtdlpRecipe,
-    relay: &PolicyRelay,
-    cookies: &CookieHandle,
-) -> Vec<String> {
-    let mut args: Vec<String> = ["-J", "--proxy", &relay.url()]
-        .into_iter()
-        .chain(ONE_VIDEO)
-        .map(String::from)
-        .collect();
-    args.extend(analysis.args());
-    args.extend(cookies.args());
-    args.push(url.as_str().to_string());
-    args
-}
-
 /// Set proxy environment variables so the ffmpeg yt-dlp spawns internally
 /// inherits the same egress route as yt-dlp itself — `--proxy` binds
 /// yt-dlp's own requests, the env vars bind its children's.
@@ -273,15 +257,8 @@ fn set_proxy_env(cmd: &mut Command, relay: &PolicyRelay) {
 /// Probe a site page: the `yt-dlp -J` document, for [`site_info`] to reduce.
 pub fn probe(url: &VettedUrl, cfg: &Config, relay: &PolicyRelay) -> Result<YtdlpJson, Fault> {
     let cookies = acquire_cookies(cfg)?;
-    let mut cmd = Command::new("yt-dlp");
-    let max_height = cfg.download.analysis_max_height.get();
-    cmd.args(probe_args(
-        url,
-        &analysis_recipe(max_height),
-        relay,
-        &cookies,
-    ));
-    set_proxy_env(&mut cmd, relay);
+    let recipe = analysis_recipe(cfg.download.analysis_max_height.get());
+    let mut cmd = command(url, &recipe, None, relay, &cookies);
     let out = crate::proc::output_with_deadline(&mut cmd, PROBE_DEADLINE).map_err(spawn_error)?;
     // Even a probe rotates cookies on some sites; adopt them whatever the
     // verdict (a deadline-killed child left an empty delta). A probe's
@@ -339,195 +316,6 @@ fn parse_probe_doc(bytes: &[u8]) -> Result<YtdlpJson, Fault> {
 }
 
 // ── downloading ──
-
-/// No output on either pipe for this long means the download hung; the
-/// watchdog kills it. Progress lines arrive at least once a second while
-/// bytes flow, so this is generous even across silent phase transitions.
-const STALL_LIMIT: Duration = Duration::from_secs(300);
-
-/// No *byte progress* for this long means the download is wedged even if
-/// it keeps logging (a fragment-retry loop chatters forever without moving
-/// bytes). Long enough to cover the chatter-only pre-download phase
-/// (extractor negotiation) and post-download remuxing, and strictly inside
-/// the tracker's abandon limit — see the compile-time assertion in
-/// `mcp::download` — so an abandoned slot can never leave a live child
-/// behind.
-pub(crate) const NO_PROGRESS_LIMIT: Duration = Duration::from_secs(480);
-
-/// One liveness signal from the pipe readers. The two variants feed two
-/// clocks: `Chatter` proves the child is talking, `Bytes` proves it is
-/// working. Only the stdout progress parse — the same parse that feeds
-/// the tracker — may claim `Bytes`, so the watchdog and the tracker's
-/// abandon clock share one definition of progress and cannot disagree.
-#[derive(Debug, Clone, Copy)]
-enum Pulse {
-    /// A parsed progress line: bytes moved. Resets both clocks.
-    Bytes,
-    /// Any other output line. Resets only the silence clock.
-    Chatter,
-    /// Kill the child now: the size limit is passed, or the downloader is
-    /// unwinding ([`WatchdogGuard`]).
-    Abort,
-}
-
-/// Absolute wall-clock ceiling on a yt-dlp child's lifetime, progress or
-/// not: a server drip-feeding one progress tick every few minutes resets
-/// both stall clocks forever, so the stall machinery alone never ends it.
-/// Matches the direct path's `BODY_CEILING`.
-const LIFETIME_CEILING: Duration = Duration::from_secs(4 * 60 * 60);
-
-/// The watchdog's deadlines, injectable so tests run in milliseconds.
-#[derive(Debug, Clone, Copy)]
-struct StallLimits {
-    /// Kill after this long with no output at all.
-    silence: Duration,
-    /// Kill after this long with no byte progress, chatter or not.
-    no_progress: Duration,
-    /// Kill after this long since spawn, whatever the progress.
-    lifetime: Duration,
-}
-
-const STALL_LIMITS: StallLimits = StallLimits {
-    silence: STALL_LIMIT,
-    no_progress: NO_PROGRESS_LIMIT,
-    lifetime: LIFETIME_CEILING,
-};
-
-/// How long a child may linger after closing its output before being killed.
-const REAP_GRACE: Duration = Duration::from_secs(30);
-
-/// Grace between SIGINT and SIGKILL when aborting a stalled child: enough
-/// for yt-dlp's KeyboardInterrupt path to save rotated cookies into the
-/// staged jar, far below every caller-facing wait bound.
-const INT_GRACE: Duration = Duration::from_secs(10);
-
-/// Terminal state of the yt-dlp child, decided by the watchdog thread that
-/// owns it.
-#[derive(Debug)]
-enum ChildOutcome {
-    /// Exited on its own after closing both pipes.
-    Exited(ExitStatus),
-    /// Silent past [`StallLimits::silence`]; killed mid-download.
-    Stalled,
-    /// Kept chattering but moved no bytes for [`StallLimits::no_progress`];
-    /// killed mid-download.
-    NoProgress,
-    /// Alive past [`StallLimits::lifetime`], progress or not; killed.
-    Expired,
-    /// Closed both pipes but did not exit within [`REAP_GRACE`]; killed.
-    Unreaped,
-    /// Killed on [`Pulse::Abort`].
-    Aborted,
-}
-
-/// Own the child until it terminates. Liveness is typed: a [`Pulse::Bytes`]
-/// resets both clocks, a [`Pulse::Chatter`] only the silence clock, so a
-/// child that logs forever without moving bytes still dies. All senders
-/// dropping (both pipes at EOF) means the work is done and the child only
-/// needs reaping. Sole owner of the child, so the kill paths cannot race a
-/// wait.
-fn watch_child(
-    mut child: Child,
-    pulses: mpsc::Receiver<Pulse>,
-    limits: StallLimits,
-) -> ChildOutcome {
-    let start = Instant::now();
-    let mut last_any = start;
-    let mut last_bytes = start;
-    loop {
-        let deadline = (last_any + limits.silence)
-            .min(last_bytes + limits.no_progress)
-            .min(start + limits.lifetime);
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match pulses.recv_timeout(wait) {
-            Ok(Pulse::Bytes) => {
-                let now = Instant::now();
-                last_any = now;
-                last_bytes = now;
-            }
-            Ok(Pulse::Chatter) => last_any = Instant::now(),
-            Ok(Pulse::Abort) => {
-                // Gently, as on a stall: the INT path saves rotated cookies.
-                crate::proc::kill_tree_graceful(&mut child, INT_GRACE);
-                return ChildOutcome::Aborted;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return match crate::proc::wait_with_deadline(&mut child, REAP_GRACE) {
-                    Some(status) => ChildOutcome::Exited(status),
-                    None => ChildOutcome::Unreaped,
-                };
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Gently first: a SIGKILLed yt-dlp never saves rotated
-                // cookies to its jar, so a stall would burn the login
-                // session on top of the download. The whole group either
-                // way: a stalled yt-dlp may have live ffmpeg children
-                // holding the pipes, and the pipe readers only unblock
-                // once every write end is gone.
-                crate::proc::kill_tree_graceful(&mut child, INT_GRACE);
-                return if start.elapsed() >= limits.lifetime {
-                    ChildOutcome::Expired
-                } else if last_any.elapsed() >= limits.silence {
-                    ChildOutcome::Stalled
-                } else {
-                    ChildOutcome::NoProgress
-                };
-            }
-        }
-    }
-}
-
-/// Pins the child's lifetime to the download call. The tracker
-/// (`crate::mcp::tracker`) re-admits a URL's slot the moment this thread's
-/// reporter drops, so a child that outlives its call would run beside the
-/// retry, writing into a staging directory that is already gone.
-/// A normal path takes the watchdog's verdict through [`Self::join`]; an
-/// unwind (a panicking progress callback) reaches `Drop`, which orders the
-/// kill and waits for it before the unwinding continues.
-struct WatchdogGuard {
-    abort: mpsc::Sender<Pulse>,
-    handle: Option<std::thread::JoinHandle<ChildOutcome>>,
-}
-
-impl WatchdogGuard {
-    /// Spawn the watchdog thread owning `child`; `abort` must be a sender
-    /// into the same channel `pulses` reads.
-    fn spawn(
-        child: Child,
-        pulses: mpsc::Receiver<Pulse>,
-        abort: mpsc::Sender<Pulse>,
-        limits: StallLimits,
-    ) -> Self {
-        WatchdogGuard {
-            abort,
-            handle: Some(std::thread::spawn(move || {
-                watch_child(child, pulses, limits)
-            })),
-        }
-    }
-
-    /// Wait for the watchdog's verdict. The abort sender is released before
-    /// the join: the watchdog's normal exit condition is the pulse
-    /// channel's disconnect, which a sender parked here would veto.
-    fn join(mut self) -> ChildOutcome {
-        let handle = self.handle.take().expect("join consumes the only handle");
-        drop(self); // no handle left: Drop only releases the abort sender
-        handle.join().expect("watchdog thread does not panic")
-    }
-}
-
-impl Drop for WatchdogGuard {
-    fn drop(&mut self) {
-        let Some(handle) = self.handle.take() else {
-            return;
-        };
-        // Unwinding: order the kill and wait for the reap, so the child is
-        // provably dead before the tracker can hand its key to a retry. A
-        // failed send means the watchdog already returned; join either way.
-        let _ = self.abort.send(Pulse::Abort);
-        let _ = handle.join();
-    }
-}
 
 const PROGRESS_PREFIX: &str = "AVDL ";
 const PROGRESS_TEMPLATE: &str = "download:AVDL %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(info.format_id)s";
@@ -641,9 +429,7 @@ pub fn download(
 ) -> Result<Attempt, Fault> {
     let landing = Landing::prepare(io)?;
     let cookies = acquire_cookies(cfg)?;
-    let mut cmd = Command::new("yt-dlp");
-    cmd.args(download_args(url, recipe, &landing, relay, &cookies));
-    set_proxy_env(&mut cmd, relay);
+    let mut cmd = command(url, recipe, Some(&landing), relay, &cookies);
     let run = run_child(&mut cmd, limit, progress)?;
     // Whatever the verdict: a normal exit and a graceful abort both saved
     // the staged jar, a hard-killed child left an empty delta. A failed
@@ -787,74 +573,62 @@ fn replace(staged: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Assemble the yt-dlp download arguments: machine progress on stdout, the
-/// final path via `--print after_move:filepath`, every connection through
-/// the policy relay. Extracted so tests can pin the wiring — in particular
-/// that `-o` is followed by its template — without spawning yt-dlp.
-fn download_args(
+/// Probe with `-J`, or download into `landing`. Both must ask for the same
+/// video through the same relay, with the URL last.
+fn command(
     url: &VettedUrl,
     recipe: &YtdlpRecipe,
-    landing: &Landing<'_>,
+    landing: Option<&Landing<'_>>,
     relay: &PolicyRelay,
     cookies: &CookieHandle,
-) -> Vec<String> {
-    // `--no-quiet` is load-bearing: `--print` turns quiet on, and quiet
-    // mutes the screen channel, the only place yt-dlp reports a pending
-    // retry's short transfer ([`short_transfer`]). stdout lines are typed
-    // by sentinel ([`classify`]), so the extra chatter is safe.
-    //
-    // No `--retries`: yt-dlp's own retries resume the same signed URL; only
-    // a fresh invocation re-extracts, so the retry loop lives in
-    // `mcp::download`.
-    let mut args: Vec<String> = [
-        "--no-simulate",
-        "--no-quiet",
-        "--progress",
-        "--newline",
-        "--progress-delta",
-        "1",
-        "--progress-template",
-        PROGRESS_TEMPLATE,
-        // A configuration file of the user can name another downloader. Those
-        // report no progress before the end, which the size limit and the
-        // watchdog live on. A source that yt-dlp's own one cannot take still
-        // goes to ffmpeg.
-        "--downloader",
-        "http,ftp,m3u8,dash:native",
-        // Every yt-dlp connection (and its ffmpeg children, via the env
-        // set at spawn) routes through the policy relay.
-        "--proxy",
-        &relay.url(),
-    ]
-    .into_iter()
-    .chain(ONE_VIDEO)
-    .map(String::from)
-    .collect();
-    args.extend(recipe.args());
-    args.push("--print".to_string());
-    args.push(format!("after_move:{FILEPATH_PREFIX}%(filepath)s"));
-    args.push("-o".to_string());
-    args.push(landing.media_template().to_string_lossy().into_owned());
-    if matches!(landing.io, DownloadIo::Cache { .. }) {
-        // Some extractors only list tracks under --write-subs. Fetch none yet.
-        args.extend(
-            [
+) -> Command {
+    let mut cmd = Command::new("yt-dlp");
+    if landing.is_some() {
+        // `--print` turns quiet on, hiding short transfers from `short_transfer`.
+        // Leave retries to mcp::download: only a fresh invocation re-extracts.
+        cmd.args([
+            "--no-simulate",
+            "--no-quiet",
+            "--progress",
+            "--newline",
+            "--progress-delta",
+            "1",
+            "--progress-template",
+            PROGRESS_TEMPLATE,
+            // Override configured downloaders that report no progress before
+            // the end: the size limit and watchdog need it during the transfer.
+            "--downloader",
+            "http,ftp,m3u8,dash:native",
+        ]);
+    } else {
+        cmd.arg("-J");
+    }
+    cmd.arg("--proxy")
+        .arg(relay.url())
+        .args(ONE_VIDEO)
+        .args(recipe.args());
+    if let Some(landing) = landing {
+        let template = landing.media_template();
+        cmd.arg("--print")
+            .arg(format!("after_move:{FILEPATH_PREFIX}%(filepath)s"));
+        cmd.arg("-o").arg(template.to_string_lossy().as_ref());
+        if matches!(landing.io, DownloadIo::Cache { .. }) {
+            // Some extractors only list tracks under --write-subs. Fetch none yet.
+            cmd.args([
                 "--write-subs",
                 "--sub-langs",
                 "-all",
                 "--write-info-json",
-                // That of a playlist would take the name of the video's own,
-                // which lists the subtitles.
+                // Playlist metadata would overwrite the video's track listing.
                 "--no-write-playlist-metafiles",
                 "-o",
-            ]
-            .map(String::from),
-        );
-        args.push(format!("infojson:{}", landing.media_template().display()));
+            ])
+            .arg(format!("infojson:{}", template.display()));
+        }
     }
-    args.extend(cookies.args());
-    args.push(url.as_str().to_string());
-    args
+    cmd.args(cookies.args()).arg(url.as_str());
+    set_proxy_env(&mut cmd, relay);
+    cmd
 }
 
 /// What a yt-dlp child left behind once the watchdog settled it.
@@ -916,7 +690,7 @@ fn run_child(
         })
     };
 
-    let watchdog = WatchdogGuard::spawn(child, watchdog_rx, activity.clone(), STALL_LIMITS);
+    let watchdog = WatchdogGuard::spawn(child, watchdog_rx, activity.clone());
 
     let mut filepath: Option<PathBuf> = None;
     let mut chatter = TailBuf::new(LOG_TAIL_LIMIT);
@@ -1119,6 +893,12 @@ mod tests {
         );
     }
 
+    fn argv(cmd: Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
     #[test]
     fn download_args_name_the_media_path_channel_and_keep_yt_dlp_talking() {
         let relay = crate::relay::PolicyRelay::start(false).expect("relay starts");
@@ -1138,7 +918,7 @@ mod tests {
             sort: None,
         };
 
-        let args = download_args(&url, &recipe, &landing, &relay, &cookies);
+        let args = argv(command(&url, &recipe, Some(&landing), &relay, &cookies));
 
         let print = args.iter().position(|a| a == "--print").expect("--print");
         assert!(
@@ -1299,8 +1079,8 @@ mod tests {
         })
         .expect("staging dir");
         let recipe = analysis_recipe(480);
-        let probe = probe_args(&url, &recipe, &relay, &cookies);
-        let args = download_args(&url, &recipe, &landing, &relay, &cookies);
+        let probe = argv(command(&url, &recipe, None, &relay, &cookies));
+        let args = argv(command(&url, &recipe, Some(&landing), &relay, &cookies));
         for argv in [&probe, &args] {
             let proxy = argv.iter().position(|a| a == "--proxy").expect("--proxy");
             assert_eq!(argv[proxy + 1], relay.url());
@@ -1325,13 +1105,11 @@ mod tests {
 
     #[test]
     fn cache_landing_publishes_only_the_media_and_its_sidecar() {
-        let dir = temp_dir("landing");
+        let root = temp_dir("landing");
+        let cache = crate::cache::Cache::new(&root, std::num::NonZeroU64::MIN);
+        let dir = cache.ensure_downloads_dir().expect("downloads");
         let key = crate::fetch::RipKey::fixture("k");
-        let landing = Landing::prepare(DownloadIo::Cache {
-            dir: &dir,
-            key: &key,
-        })
-        .expect("staging dir");
+        let landing = Landing::prepare(DownloadIo::Cache { dir, key: &key }).expect("staging dir");
         let media = landing.staging.path.join("k.mp4");
         std::fs::write(&media, VIDEO).expect("write media");
         std::fs::write(landing.staging.path.join("k.srt"), b"en").expect("write subs");
@@ -1339,11 +1117,13 @@ mod tests {
         std::fs::write(landing.staging.path.join("k.en.vtt"), b"raw").expect("original");
 
         let downloaded = landing.publish(&media, None, None).expect("publish");
+        // Even over budget, the next caller must be able to read both files.
+        cache.evict(std::time::SystemTime::now());
 
         assert_eq!(downloaded.path, dir.join("k.mp4"));
         assert_eq!(std::fs::read(&downloaded.path).expect("media"), VIDEO);
         assert_eq!(std::fs::read(dir.join("k.srt")).expect("sidecar"), b"en");
-        assert_eq!(std::fs::read_dir(&*dir).expect("dir").count(), 2);
+        assert_eq!(std::fs::read_dir(dir).expect("dir").count(), 2);
     }
 
     #[test]
@@ -1413,7 +1193,7 @@ mod tests {
             smaller: String::new(),
         };
         let mut reports = Vec::new();
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         // The background sleep stands for ffmpeg: it holds the pipes too.
         let run = run_child(
             Command::new("sh").current_dir(&landing.staging.path).args([
@@ -1439,140 +1219,6 @@ mod tests {
         );
         drop(landing);
         assert_eq!(std::fs::read_dir(&*dir).expect("dir").count(), 0);
-    }
-
-    /// A long-sleeping child in its own process group, as production spawns
-    /// them, so the watchdog's group kill cannot reach the test process.
-    #[cfg(unix)]
-    fn sleeping_child() -> Child {
-        crate::proc::isolate_group(&mut Command::new("sleep"))
-            .arg("60")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep")
-    }
-
-    #[cfg(unix)]
-    const TEST_LIMITS: StallLimits = StallLimits {
-        silence: Duration::from_millis(100),
-        no_progress: Duration::from_millis(250),
-        lifetime: Duration::from_secs(60),
-    };
-
-    #[cfg(unix)]
-    #[test]
-    fn guard_drop_kills_the_child_before_unwinding_continues() {
-        // The Fold::Dead race: a panicking download thread drops its
-        // reporter, the tracker re-admits the URL at once, and a surviving
-        // yt-dlp would share the keep path with the retry. The guard's
-        // Drop must therefore not return until the child is dead.
-        let child = sleeping_child();
-        let pid = child.id() as i32;
-        let (tx, rx) = mpsc::channel::<Pulse>();
-        let guard = WatchdogGuard::spawn(child, rx, tx, TEST_LIMITS);
-        drop(guard);
-        // SAFETY: signal 0 probes existence only; the pid was just reaped
-        // by the guard's kill path, so ESRCH is the expected verdict.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!alive, "the child must be dead when Drop returns");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn silent_child_is_killed_as_stalled() {
-        let child = sleeping_child();
-        let (_tx, rx) = mpsc::channel::<Pulse>();
-        let outcome = watch_child(child, rx, TEST_LIMITS);
-        assert!(matches!(outcome, ChildOutcome::Stalled), "{outcome:?}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn chatter_without_bytes_is_killed_as_no_progress() {
-        // Chatter faster than the silence limit, never a byte: the old
-        // single-clock watchdog lived forever here while the tracker
-        // abandoned the slot — the orphan-process bug.
-        //
-        // Load-tolerant limits: the verdict still requires chatter to have
-        // reset the silence clock (silence < no_progress), but the nominal
-        // 50ms chatter gap sits 40× under the silence limit, so a scheduling
-        // stall on a contended machine cannot misread chatter as Stalled.
-        let child = sleeping_child();
-        let limits = StallLimits {
-            silence: Duration::from_secs(2),
-            no_progress: Duration::from_secs(5),
-            lifetime: Duration::from_secs(60),
-        };
-        let (tx, rx) = mpsc::channel::<Pulse>();
-        let chatterer = std::thread::spawn(move || {
-            // Chatter until the watchdog hangs up (its verdict drops the
-            // receiver) — no fixed count that could fall short under load.
-            while tx.send(Pulse::Chatter).is_ok() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
-        let outcome = watch_child(child, rx, limits);
-        chatterer.join().expect("chatterer");
-        assert!(matches!(outcome, ChildOutcome::NoProgress), "{outcome:?}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn byte_pulses_reset_both_clocks() {
-        // Bytes arriving slower than the silence limit but faster than the
-        // no-progress limit must keep the child alive: a slow but moving
-        // download is progress, not a stall.
-        let child = crate::proc::isolate_group(&mut Command::new("true"))
-            .stdin(Stdio::null())
-            .spawn()
-            .expect("spawn true");
-        let limits = StallLimits {
-            silence: Duration::from_millis(150),
-            no_progress: Duration::from_millis(300),
-            lifetime: Duration::from_secs(60),
-        };
-        let (tx, rx) = mpsc::channel::<Pulse>();
-        let pulser = std::thread::spawn(move || {
-            // 8 × 50ms = 400ms of liveness, past both raw limits.
-            for _ in 0..8 {
-                if tx.send(Pulse::Bytes).is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            // Sender drops: EOF, the exited child is reaped as Exited.
-        });
-        let outcome = watch_child(child, rx, limits);
-        pulser.join().expect("pulser");
-        assert!(matches!(outcome, ChildOutcome::Exited(_)), "{outcome:?}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn aborts_a_child_past_the_lifetime_ceiling() {
-        // Byte pulses faster than both stall clocks — a drip-feeding
-        // server resets them forever; only the lifetime ceiling may end
-        // the child.
-        let child = sleeping_child();
-        let limits = StallLimits {
-            silence: Duration::from_millis(200),
-            no_progress: Duration::from_millis(400),
-            lifetime: Duration::from_millis(300),
-        };
-        let (tx, rx) = mpsc::channel::<Pulse>();
-        let pulser = std::thread::spawn(move || {
-            for _ in 0..20 {
-                if tx.send(Pulse::Bytes).is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
-        let outcome = watch_child(child, rx, limits);
-        pulser.join().expect("pulser");
-        assert!(matches!(outcome, ChildOutcome::Expired), "{outcome:?}");
     }
 
     #[test]

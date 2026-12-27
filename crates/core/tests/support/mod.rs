@@ -11,6 +11,19 @@ use std::path::{Path, PathBuf};
 use agent_video_core::config::{Config, Overrides, StrategyOpts};
 use agent_video_core::wire;
 
+macro_rules! require_fixture {
+    ($e:expr) => {
+        match $e {
+            Some(fx) => fx,
+            None => {
+                eprintln!("skipping: no ffmpeg CLI on PATH");
+                return;
+            }
+        }
+    };
+}
+pub(crate) use require_fixture;
+
 /// Build a test [`Config`] with no profile and default strategy options.
 pub fn config(max_edge: u32, overrides: Overrides) -> Config {
     Config::new(max_edge, None, &overrides, StrategyOpts::default()).expect("test config builds")

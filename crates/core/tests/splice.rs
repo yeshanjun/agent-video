@@ -7,6 +7,7 @@
 // subset, so unused items are expected here.
 #[allow(dead_code)]
 mod support;
+use support::require_fixture;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -27,18 +28,6 @@ const WRAP: f64 = (1u64 << 33) as f64 / 90_000.0;
 
 /// Length of the silence that the AAC encoder puts before the first sample.
 const PRIMING: f64 = 1024.0 / 48_000.0;
-
-macro_rules! require_fixture {
-    ($e:expr) => {
-        match $e {
-            Some(fx) => fx,
-            None => {
-                eprintln!("skipping: no ffmpeg CLI on PATH");
-                return;
-            }
-        }
-    };
-}
 
 fn piece(file: &Path, at: f64) -> Piece {
     Piece {

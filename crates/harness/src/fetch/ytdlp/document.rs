@@ -22,25 +22,16 @@ pub struct YtdlpFormat {
     #[serde(default, deserialize_with = "positive_height")]
     pub height: Option<u32>,
     /// The codec of each stream; `None` = the document does not name it.
-    #[serde(default)]
     pub vcodec: Option<String>,
-    #[serde(default)]
     pub acodec: Option<String>,
-    #[serde(default)]
     pub filesize: Option<f64>,
-    #[serde(default)]
     pub filesize_approx: Option<f64>,
     /// The address of a live playlist, when `protocol` says that it is one.
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub protocol: Option<String>,
-    #[serde(default)]
     pub ext: Option<String>,
     /// Kilobits per second, picture and sound together.
-    #[serde(default)]
     pub tbr: Option<f64>,
-    #[serde(default)]
     pub http_headers: Option<BTreeMap<String, String>>,
 }
 
@@ -75,33 +66,22 @@ pub struct YtdlpJson {
     /// How many entries the playlist has, asked for or not; `None` = a site
     /// that lists them page by page does not say.
     pub playlist_count: Option<u64>,
-    #[serde(default)]
     pub title: Option<String>,
     /// The title without the clock time that yt-dlp puts behind a live one.
-    #[serde(default)]
     pub fulltitle: Option<String>,
-    #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
     pub duration: Option<f64>,
-    #[serde(default)]
     pub subtitles: Option<BTreeMap<String, serde_json::Value>>,
-    #[serde(default)]
     pub formats: Option<Vec<YtdlpFormat>>,
-    #[serde(default)]
     pub is_live: Option<bool>,
-    #[serde(default)]
     pub live_status: Option<String>,
     /// When the stream started, or will start, in Unix time.
-    #[serde(default)]
     pub release_timestamp: Option<f64>,
     /// What yt-dlp itself picks as the analysis copy: its height, and the
     /// size of all its streams.
     #[serde(default, deserialize_with = "positive_height")]
     pub height: Option<u32>,
-    #[serde(default)]
     pub filesize: Option<f64>,
-    #[serde(default)]
     pub filesize_approx: Option<f64>,
 }
 

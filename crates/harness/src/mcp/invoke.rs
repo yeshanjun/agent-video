@@ -10,7 +10,6 @@ use std::path::Path;
 use rmcp::model::CallToolResult;
 
 use super::deps::{Notifier, ServerDeps};
-use super::probe_cache::{effective_prompt_for, transcript_id_for};
 use super::wire::{Wire, guidance_notes, json_result};
 use crate::core_run::run_core;
 use crate::fault::Fault;
@@ -50,7 +49,7 @@ pub(super) fn run_invocation(
         // The notices of the view name the file that cannot be read.
         (None, Err(_)) => None,
         (None, Ok(None)) => {
-            let transcript_id = transcript_id_for(content, deps);
+            let transcript_id = transcribe::transcript_id_for(&deps.cache, &deps.config, content);
             let key = (content.clone(), transcript_id.clone());
             match deps.transcriptions.admit_within(key, deps.transcribe_wait) {
                 Some(_hold) => find_transcript(&deps.cache, content, &transcript_id)
@@ -120,7 +119,7 @@ pub(super) fn transcribe_flow(
         // title), so the transcript identity — and with it the single-flight
         // key and the cache path — is the same for every caller of this
         // content.
-        let prompt = effective_prompt_for(content, deps);
+        let prompt = transcribe::effective_prompt_for(&deps.cache, &deps.config, content);
         let transcript_id = transcribe::transcript_id(&deps.config, &prompt);
         // Single-flight per transcript (content × recipe): the cache check
         // and the whisper run share one keyed critical section, so a
@@ -345,7 +344,6 @@ mod tests {
             entered_rx.recv().expect("reached whisper");
             evict_downloads(&env);
             release_tx.send(()).expect("release the failing run");
-            release_tx.send(()).expect("release the second run");
             transcriber.join().expect("the call answers");
         });
         assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 2);
@@ -391,178 +389,54 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_transcribes_run_whisper_once() {
-        use std::sync::mpsc;
-        let env = env(probe(3600.0, vec![]), true);
-        let file = media_file(&env, "talk.mp4");
-        let request = serde_json::json!({
-            "source": file.to_string_lossy(),
-            "want": "transcript",
-        });
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        *env.whisper.gate.lock().expect("whisper gate") = Some((entered_tx, release_rx));
-
-        let (winner, rival) = std::thread::scope(|s| {
-            let winner = s.spawn(|| call(&env, request.clone()));
-            entered_rx
-                .recv()
-                .expect("the first request reached whisper");
-            let rival = s.spawn(|| call(&env, request.clone()));
-            // Two releases on purpose: if single-flight were broken, the
-            // second whisper run unblocks too and the test fails on the
-            // call count instead of deadlocking.
-            release_tx.send(()).expect("release the winner");
-            let _ = release_tx.send(());
-            (
-                winner.join().expect("winner completes"),
-                rival.join().expect("rival completes"),
-            )
-        });
-
-        assert_eq!(
-            *env.whisper.calls.lock().expect("calls"),
-            1,
-            "one content key, one whisper run — the rival adopts the cached transcript"
-        );
-        for (name, result) in [("winner", &winner), ("rival", &rival)] {
-            let body = body_of(result);
-            assert_eq!(body["status"], "transcript", "{name}: {body}");
-            assert_eq!(
-                body["transcript"], "00:00 hi",
-                "{name}: both callers answer with the cached transcript text"
-            );
-        }
-    }
-
-    #[test]
-    fn rival_outwaiting_the_bound_reports_in_flight() {
-        use std::sync::mpsc;
-        let mut env = env(probe(3600.0, vec![]), true);
-        std::sync::Arc::get_mut(&mut env.deps)
-            .expect("sole owner before threads spawn")
-            .transcribe_wait = std::time::Duration::from_millis(50);
-        let file = media_file(&env, "talk.mp4");
-        let request = serde_json::json!({
-            "source": file.to_string_lossy(),
-            "want": "transcript",
-        });
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        *env.whisper.gate.lock().expect("whisper gate") = Some((entered_tx, release_rx));
-
-        std::thread::scope(|s| {
-            let winner = s.spawn(|| call(&env, request.clone()));
-            entered_rx
-                .recv()
-                .expect("the first request reached whisper");
-            // The winner is wedged inside whisper; the rival must give up
-            // at its own bound instead of riding out the winner's wall
-            // clock on a pinned thread.
-            let rival = body_of(&call(&env, request.clone()));
-            assert_eq!(rival["kind"], "transient", "{rival}");
-            assert!(
-                rival["error"]
-                    .as_str()
-                    .expect("error text")
-                    .contains("in flight"),
-                "{rival}"
-            );
-            release_tx.send(()).expect("release the winner");
-            let winner = body_of(&winner.join().expect("winner completes"));
-            assert_eq!(winner["status"], "transcript", "the winner is unaffected");
-        });
-        assert_eq!(
-            *env.whisper.calls.lock().expect("calls"),
-            1,
-            "the refused rival never started a second whisper run"
-        );
-    }
-
-    #[test]
-    fn grid_render_waits_for_an_in_flight_transcription() {
-        use std::sync::mpsc;
-        let env = env(probe(90.0, vec![]), true);
-        let file = media_file(&env, "v.mp4");
-        let source = file.to_string_lossy().into_owned();
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        *env.whisper.gate.lock().expect("whisper gate") = Some((entered_tx, release_rx));
-
-        std::thread::scope(|s| {
-            let transcriber = s.spawn(|| {
-                call(
-                    &env,
-                    serde_json::json!({"source": source.clone(), "want": "transcript"}),
-                )
-            });
-            entered_rx
-                .recv()
-                .expect("the transcription reached whisper");
-            // The grid call lands mid-transcription: it must rendezvous on
-            // the transcript gate and attach the fresh transcript, never
-            // render silently without it.
-            let grid = s.spawn(|| call(&env, serde_json::json!({"source": source.clone()})));
-            release_tx.send(()).expect("release whisper");
-            let grid = grid.join().expect("grid completes");
-            assert_ne!(grid.is_error, Some(true), "{}", text_of(&grid));
-            transcriber.join().expect("transcribe completes");
-        });
-
-        let calls = env.core.calls.lock().expect("calls");
-        let last = calls.last().expect("core ran");
-        assert!(
-            last.iter().any(|a| a == "--subtitle"),
-            "the mid-flight transcript must ride along: {last:?}"
-        );
-    }
-
-    #[test]
-    fn grid_render_notes_a_transcription_it_outwaited() {
+    fn rivals_that_outwait_whisper_can_retry_and_share_the_result() {
+        use serde_json::json;
         use std::sync::mpsc;
         let mut env = env(probe(90.0, vec![]), true);
         std::sync::Arc::get_mut(&mut env.deps)
             .expect("sole owner before threads spawn")
             .transcribe_wait = std::time::Duration::from_millis(50);
-        let file = media_file(&env, "v.mp4");
-        let source = file.to_string_lossy().into_owned();
+        let file = media_file(&env, "talk.mp4");
+        let transcribe = || call(&env, json!({"source": file, "want": "transcript"}));
+        let grids = || call(&env, json!({"source": file}));
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         *env.whisper.gate.lock().expect("whisper gate") = Some((entered_tx, release_rx));
 
         std::thread::scope(|s| {
-            let transcriber = s.spawn(|| {
-                call(
-                    &env,
-                    serde_json::json!({"source": source.clone(), "want": "transcript"}),
-                )
-            });
+            let winner = s.spawn(transcribe);
             entered_rx
                 .recv()
-                .expect("the transcription reached whisper");
-            // The waiter outlasts its own bound: the render proceeds, but
-            // the silent-degradation state is gone — the response says the
-            // transcript is still in flight.
-            let grid = call(&env, serde_json::json!({"source": source.clone()}));
+                .expect("the first request reached whisper");
+            let rival = body_of(&transcribe());
+            let grid = grids();
+            release_tx.send(()).expect("release whisper");
+            let winner = body_of(&winner.join().expect("winner completes"));
+            assert_eq!(winner["transcript"], "00:00 hi", "{winner}");
+            assert_eq!(rival["kind"], "transient", "{rival}");
+            assert!(
+                rival["error"]
+                    .as_str()
+                    .expect("error")
+                    .contains("in flight"),
+                "{rival}"
+            );
             assert_ne!(grid.is_error, Some(true), "{}", text_of(&grid));
             assert!(
                 text_of(&grid).contains("still in flight"),
-                "the render must disclose the missing transcript: {}",
+                "{}",
                 text_of(&grid)
             );
-            release_tx.send(()).expect("release whisper");
-            transcriber.join().expect("transcribe completes");
         });
 
+        assert_eq!(body_of(&transcribe())["transcript"], "00:00 hi");
+        let grid = grids();
+        assert_ne!(grid.is_error, Some(true), "{}", text_of(&grid));
+        assert!(!text_of(&grid).contains("still in flight"));
+        assert_eq!(*env.whisper.calls.lock().expect("calls"), 1);
         let calls = env.core.calls.lock().expect("calls");
-        let grid_run = calls
-            .iter()
-            .find(|args| args.iter().any(|a| a == "process"))
-            .expect("core ran the grid");
-        assert!(
-            !grid_run.iter().any(|a| a == "--subtitle"),
-            "an outwaited transcript cannot half-attach: {grid_run:?}"
-        );
+        assert!(!calls[0].iter().any(|a| a == "--subtitle"));
+        assert!(calls[1].iter().any(|a| a == "--subtitle"));
     }
 
     #[test]

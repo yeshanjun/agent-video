@@ -7,6 +7,7 @@
 // binary uses its own subset, so unused items are expected here.
 #[allow(dead_code)]
 mod support;
+use support::require_fixture;
 
 use agent_video_core::config::Overrides;
 use agent_video_core::error::{Error, ErrorCode};
@@ -52,18 +53,6 @@ fn audio_blocks(path: &Path, bound: usize) -> Vec<AudioChunk> {
             .is_none()
     );
     blocks
-}
-
-macro_rules! require_fixture {
-    ($e:expr) => {
-        match $e {
-            Some(fx) => fx,
-            None => {
-                eprintln!("skipping: no ffmpeg CLI on PATH");
-                return;
-            }
-        }
-    };
 }
 
 fn source_of(media: &Path) -> Source {

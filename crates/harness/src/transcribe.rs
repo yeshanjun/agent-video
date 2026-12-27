@@ -76,14 +76,6 @@ mod names {
     /// same architecture is a different engine, so the pinned date rides in
     /// the key.
     pub const SENSE_CACHE_ID: &str = "sense-voice-2024-07-17";
-
-    /// The install hint shown when local weights are missing.
-    pub fn install_hint(cfg: &Config) -> String {
-        format!(
-            "no local recognizer under {} — run `agent-video install-asr` to provision it",
-            cfg.paths.models.display()
-        )
-    }
 }
 
 #[cfg(feature = "local-asr")]

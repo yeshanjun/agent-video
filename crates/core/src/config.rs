@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Unified runtime configuration.
 //!
-//! Parse, don't validate: [`Config`] is a bundle of domain groups whose
-//! invariants live in their constructors — holding a `Config` means every
-//! parameter has already been checked, and there is no post-hoc `validate()`
-//! step to forget or bypass. Fields are private; the pipeline reads through
-//! getters. Construction resolves named profiles, quality/detail tiers, and
-//! CLI overrides in one place — no layered merging.
+//! [`Config::new`] resolves named profiles, tiers and CLI overrides, then
+//! checks the values before exposing them through read-only accessors.
 
 use std::num::NonZeroUsize;
 
@@ -219,217 +215,41 @@ impl Default for StrategyOpts {
     }
 }
 
-/// Sampling density and chunking cadence. All values finite by construction;
-/// fps and chunk length strictly positive, `min_gap` non-negative.
+/// Keep border arithmetic within bounds even at the JPEG dimension limit.
+/// The renderer also clamps the thickness to the actual cell size.
+const MAX_HERO_BORDER_PX: u32 = 256;
+
+fn positive(field: &str, value: f32) -> crate::error::Result<f32> {
+    if !value.is_finite() || value <= 0.0 {
+        return invalid(field, format!("{value} (must be finite and > 0)"));
+    }
+    Ok(value)
+}
+
+/// Validated runtime settings. Each chunk worker gets a copy and the
+/// current source aspect, without a separate set of render settings.
 #[derive(Debug, Clone, Copy)]
-struct Sampling {
+pub struct Config {
+    canvas: CanvasSpec,
+    quality: Quality,
+    detail: Detail,
     base_fps: f32,
-    /// Sampling fps for the `extract` subcommand. Defaults to the detail
-    /// tier's fps × [`EXTRACT_FPS_FACTOR`], but an explicit `--base-fps` or
-    /// profile value wins as-is, so the flag means the same density in both
-    /// subcommands.
     extract_fps: f32,
     chunk_seconds: f32,
     min_gap: f32,
-    /// Shorter edge of the grayscale image scoring convolutions run on; >= 1.
     score_edge: u32,
-}
-
-impl Sampling {
-    fn new(
-        base_fps: f32,
-        extract_fps: f32,
-        chunk_seconds: f32,
-        min_gap: f32,
-        score_edge: u32,
-    ) -> crate::error::Result<Self> {
-        if !base_fps.is_finite() || base_fps <= 0.0 {
-            return invalid("base_fps", format!("{base_fps} (must be finite and > 0)"));
-        }
-        if !extract_fps.is_finite() || extract_fps <= 0.0 {
-            return invalid(
-                "extract_fps",
-                format!("{extract_fps} (must be finite and > 0)"),
-            );
-        }
-        if !chunk_seconds.is_finite() || chunk_seconds <= 0.0 {
-            return invalid(
-                "chunk_seconds",
-                format!("{chunk_seconds} (must be finite and > 0)"),
-            );
-        }
-        if !min_gap.is_finite() || min_gap < 0.0 {
-            return invalid("min_gap", format!("{min_gap} (must be finite and >= 0)"));
-        }
-        // Shares the canvas edge's ceiling (`types::checked_edge`): an
-        // unbounded score_edge drives decode pre-scaling just like an
-        // unbounded canvas would.
-        let score_edge = crate::types::checked_edge("score_edge", score_edge)?;
-        Ok(Self {
-            base_fps,
-            extract_fps,
-            chunk_seconds,
-            min_gap,
-            score_edge,
-        })
-    }
-}
-
-/// Perceptual-dedup parameters. The pHash is 64 bits, so a Hamming threshold
-/// past 64 would silently mean "drop everything after the first frame".
-#[derive(Debug, Clone, Copy)]
-struct DedupCfg {
     hash_threshold: u32,
-    window: NonZeroUsize,
-}
-
-impl DedupCfg {
-    fn new(hash_threshold: u32, window: NonZeroUsize) -> crate::error::Result<Self> {
-        if hash_threshold > 64 {
-            return invalid(
-                "hash_threshold",
-                format!("{hash_threshold} (must be <= 64)"),
-            );
-        }
-        Ok(Self {
-            hash_threshold,
-            window,
-        })
-    }
-}
-
-/// JPEG/compose parameters. Quality 0 is rejected by the encoder at the end
-/// of the run; catching it here fails before any frame work.
-#[derive(Debug, Clone, Copy)]
-struct RenderCfg {
+    dedup_window: NonZeroUsize,
+    weights: Weights,
     jpeg_quality: u8,
     hero_border_px: u32,
-}
-
-impl RenderCfg {
-    /// Sanity cap on the hero border thickness. Deliberately not derived
-    /// from cell geometry: the justified layout sizes cells from the canvas
-    /// edge and row counts (a cell may land below any fixed floor), and
-    /// `draw_border` already clamps the drawn thickness per cell. The cap's
-    /// one job is to keep the `rect + inset` pixel arithmetic in compose
-    /// overflow-free by construction — canvas coordinates are bounded by
-    /// the JPEG dimension limit, so any small constant suffices; 256 merely
-    /// leaves generous headroom over every plausible border.
-    const MAX_HERO_BORDER_PX: u32 = 256;
-
-    fn new(jpeg_quality: u8, hero_border_px: u32) -> crate::error::Result<Self> {
-        if !(1..=100).contains(&jpeg_quality) {
-            return invalid(
-                "jpeg_quality",
-                format!("{jpeg_quality} (must be in 1..=100)"),
-            );
-        }
-        if hero_border_px > Self::MAX_HERO_BORDER_PX {
-            return invalid(
-                "hero_border_px",
-                format!("{hero_border_px} (must be <= {})", Self::MAX_HERO_BORDER_PX),
-            );
-        }
-        Ok(Self {
-            jpeg_quality,
-            hero_border_px,
-        })
-    }
-}
-
-/// Hero-selection parameters. The threshold is a [`SceneDiff`] — the same
-/// currency as the per-frame values it gates — so "finite, in `0..=255`" is
-/// its constructor's contract, not a re-verification here; a threshold
-/// outside that range would silently disable heroes (`--max-heroes 0` is the
-/// explicit way to do that).
-#[derive(Debug, Clone, Copy)]
-struct HeroCfg {
-    scene_diff_min: SceneDiff,
-    max_per_grid: usize,
-}
-
-impl HeroCfg {
-    fn new(scene_diff_min: f32, max_per_grid: usize) -> crate::error::Result<Self> {
-        let Some(scene_diff_min) = SceneDiff::new(scene_diff_min) else {
-            return invalid(
-                "hero_scene_diff",
-                format!("{scene_diff_min} (must be finite and in 0..=255)"),
-            );
-        };
-        Ok(Self {
-            scene_diff_min,
-            max_per_grid,
-        })
-    }
-}
-
-/// Resolved strategy parameters; thresholds finite and positive by
-/// construction.
-#[derive(Debug, Clone, Copy)]
-struct StrategyCfg {
-    strategy: SampleStrategy,
-    /// True when `--strategy` was given explicitly. Governs the
-    /// insufficient-keyframe response: explicit requests error, defaulted
-    /// ones fall back to fixed-fps.
-    explicit: bool,
+    hero_scene_diff: SceneDiff,
+    max_heroes: usize,
+    strategy: Option<SampleStrategy>,
     gap_threshold: f32,
     min_keyframes: usize,
     max_duration: f32,
     force_long_video: bool,
-}
-
-impl StrategyCfg {
-    /// `cell_seconds` is how much time one grid cell stands for.
-    fn new(opts: StrategyOpts, cell_seconds: f32) -> crate::error::Result<Self> {
-        let gap_threshold = opts
-            .gap_threshold
-            .unwrap_or_else(|| StrategyOpts::DEFAULT_GAP_THRESHOLD.max(cell_seconds));
-        if !gap_threshold.is_finite() || gap_threshold <= 0.0 {
-            return invalid(
-                "gap_threshold",
-                format!("{gap_threshold} (must be finite and > 0)"),
-            );
-        }
-        if !opts.max_duration.is_finite() || opts.max_duration <= 0.0 {
-            return invalid(
-                "max_duration",
-                format!("{} (must be finite and > 0)", opts.max_duration),
-            );
-        }
-        // `min_keyframes` needs no floor: 0 merely disables the
-        // keyframe-poor degrade/reject checks, and the downstream math is
-        // total — `mean_gap`/`max_gap` return 0 below two keyframes, and a
-        // run whose keyframe selection comes up empty fails with
-        // `NoFramesExtracted` (`pipeline::reject_empty_run`) instead of
-        // rendering an empty grid.
-        Ok(Self {
-            strategy: opts.strategy.unwrap_or(StrategyOpts::DEFAULT_STRATEGY),
-            explicit: opts.strategy.is_some(),
-            gap_threshold,
-            min_keyframes: opts.min_keyframes,
-            max_duration: opts.max_duration,
-            force_long_video: opts.force,
-        })
-    }
-}
-
-/// All runtime parameters needed by the pipeline, grouped by domain.
-///
-/// Every group is built by a validating constructor, so a held `Config` is
-/// valid by construction; fields are private so nothing — production code or
-/// tests — can route around those constructors. Tests wanting non-default
-/// values go through [`Overrides`], the same door the CLI uses.
-#[derive(Debug, Clone)]
-pub struct Config {
-    canvas: CanvasSpec,
-    sampling: Sampling,
-    dedup: DedupCfg,
-    weights: Weights,
-    render: RenderCfg,
-    hero: HeroCfg,
-    strategy: StrategyCfg,
-    quality: Quality,
-    detail: Detail,
 }
 
 /// A named tuning profile: a partial parameter set one priority level
@@ -567,40 +387,83 @@ impl Config {
         let tier_fps = detail_fps(detail);
 
         let canvas = CanvasSpec::new(max_edge, quality_cell_edge(quality))?;
-        let sampling = Sampling::new(
-            resolve!(base_fps, tier_fps),
+        let base_fps = positive("base_fps", resolve!(base_fps, tier_fps))?;
+        let extract_fps = positive(
+            "extract_fps",
             resolve!(base_fps, tier_fps * EXTRACT_FPS_FACTOR),
-            resolve!(chunk_seconds, DEFAULT_CHUNK_SECONDS),
-            resolve!(min_gap, DEFAULT_MIN_GAP),
-            resolve!(score_edge, DEFAULT_SCORE_EDGE),
         )?;
+        let chunk_seconds = positive(
+            "chunk_seconds",
+            resolve!(chunk_seconds, DEFAULT_CHUNK_SECONDS),
+        )?;
+        let min_gap = resolve!(min_gap, DEFAULT_MIN_GAP);
+        if !min_gap.is_finite() || min_gap < 0.0 {
+            return invalid("min_gap", format!("{min_gap} (must be finite and >= 0)"));
+        }
+        let score_edge =
+            crate::types::checked_edge("score_edge", resolve!(score_edge, DEFAULT_SCORE_EDGE))?;
         let smallest_cells = CanvasSpec::new(max_edge, quality_cell_edge(Quality::Low))?;
-        let cell_seconds =
-            sampling.chunk_seconds / grid_capacity(&smallest_cells, Aspect::SQUARE) as f32;
+        let cell_seconds = chunk_seconds / grid_capacity(&smallest_cells, Aspect::SQUARE) as f32;
+
+        let hash_threshold = resolve!(hash_threshold, DEFAULT_HASH_THRESHOLD);
+        if hash_threshold > 64 {
+            return invalid(
+                "hash_threshold",
+                format!("{hash_threshold} (must be <= 64)"),
+            );
+        }
+        let weights = Weights::new(
+            resolve!(w_scene, DEFAULT_W_SCENE),
+            resolve!(w_clarity, DEFAULT_W_CLARITY),
+            resolve!(w_edge, DEFAULT_W_EDGE),
+        )?;
+
+        let jpeg_quality = resolve!(jpeg_quality, DEFAULT_JPEG_QUALITY);
+        if !(1..=100).contains(&jpeg_quality) {
+            return invalid(
+                "jpeg_quality",
+                format!("{jpeg_quality} (must be in 1..=100)"),
+            );
+        }
+        let hero_border_px = resolve!(hero_border_px, DEFAULT_HERO_BORDER_PX);
+        if hero_border_px > MAX_HERO_BORDER_PX {
+            return invalid(
+                "hero_border_px",
+                format!("{hero_border_px} (must be <= {MAX_HERO_BORDER_PX})"),
+            );
+        }
+        let threshold = resolve!(hero_scene_diff, crate::score::DEFAULT_HERO_SCENE_DIFF);
+        let Some(hero_scene_diff) = SceneDiff::new(threshold) else {
+            return invalid(
+                "hero_scene_diff",
+                format!("{threshold} (must be finite and in 0..=255)"),
+            );
+        };
+        let gap_threshold = strategy_opts
+            .gap_threshold
+            .unwrap_or_else(|| StrategyOpts::DEFAULT_GAP_THRESHOLD.max(cell_seconds));
 
         Ok(Self {
             canvas,
-            sampling,
-            dedup: DedupCfg::new(
-                resolve!(hash_threshold, DEFAULT_HASH_THRESHOLD),
-                resolve!(dedup_window, DEFAULT_DEDUP_WINDOW),
-            )?,
-            weights: Weights::new(
-                resolve!(w_scene, DEFAULT_W_SCENE),
-                resolve!(w_clarity, DEFAULT_W_CLARITY),
-                resolve!(w_edge, DEFAULT_W_EDGE),
-            )?,
-            render: RenderCfg::new(
-                resolve!(jpeg_quality, DEFAULT_JPEG_QUALITY),
-                resolve!(hero_border_px, DEFAULT_HERO_BORDER_PX),
-            )?,
-            hero: HeroCfg::new(
-                resolve!(hero_scene_diff, crate::score::DEFAULT_HERO_SCENE_DIFF),
-                resolve!(max_heroes, DEFAULT_MAX_HEROES),
-            )?,
-            strategy: StrategyCfg::new(strategy_opts, cell_seconds)?,
             quality,
             detail,
+            base_fps,
+            extract_fps,
+            chunk_seconds,
+            min_gap,
+            score_edge,
+            hash_threshold,
+            dedup_window: resolve!(dedup_window, DEFAULT_DEDUP_WINDOW),
+            weights,
+            jpeg_quality,
+            hero_border_px,
+            hero_scene_diff,
+            max_heroes: resolve!(max_heroes, DEFAULT_MAX_HEROES),
+            strategy: strategy_opts.strategy,
+            gap_threshold: positive("gap_threshold", gap_threshold)?,
+            min_keyframes: strategy_opts.min_keyframes,
+            max_duration: positive("max_duration", strategy_opts.max_duration)?,
+            force_long_video: strategy_opts.force,
         })
     }
 
@@ -623,38 +486,38 @@ impl Config {
 
     /// Base sampling fps for `process`.
     pub fn base_fps(&self) -> f32 {
-        self.sampling.base_fps
+        self.base_fps
     }
 
     /// Sampling fps for `extract`: the detail tier's fps densified 3×, or an
     /// explicit `--base-fps` verbatim.
     pub fn extract_fps(&self) -> f32 {
-        self.sampling.extract_fps
+        self.extract_fps
     }
 
     /// Chunk length in seconds — the grid-sealing throttle.
     pub fn chunk_seconds(&self) -> f32 {
-        self.sampling.chunk_seconds
+        self.chunk_seconds
     }
 
     /// Floor under the minimum temporal gap between selected frames, seconds.
     pub fn min_gap(&self) -> f32 {
-        self.sampling.min_gap
+        self.min_gap
     }
 
     /// Shorter edge (px) of the grayscale image scoring convolutions run on.
     pub fn score_edge(&self) -> u32 {
-        self.sampling.score_edge
+        self.score_edge
     }
 
     /// pHash Hamming distance threshold for dedup; at most 64.
     pub fn hash_threshold(&self) -> u32 {
-        self.dedup.hash_threshold
+        self.hash_threshold
     }
 
     /// Dedup sliding window size, in kept frames.
     pub fn dedup_window(&self) -> NonZeroUsize {
-        self.dedup.window
+        self.dedup_window
     }
 
     /// Scoring dimension weights.
@@ -664,34 +527,34 @@ impl Config {
 
     /// JPEG output quality, in `1..=100`.
     pub fn jpeg_quality(&self) -> u8 {
-        self.render.jpeg_quality
+        self.jpeg_quality
     }
 
     /// Hero frame border thickness in pixels.
     pub fn hero_border_px(&self) -> u32 {
-        self.render.hero_border_px
+        self.hero_border_px
     }
 
     /// Minimum raw `scene_diff` for a frame to qualify as a hero.
     pub fn hero_scene_diff(&self) -> SceneDiff {
-        self.hero.scene_diff_min
+        self.hero_scene_diff
     }
 
     /// Cap on hero frames per grid; `0` disables hero emphasis entirely.
     pub fn max_heroes(&self) -> usize {
-        self.hero.max_per_grid
+        self.max_heroes
     }
 
     /// The resolved sampling strategy.
     pub fn strategy(&self) -> SampleStrategy {
-        self.strategy.strategy
+        self.strategy.unwrap_or(StrategyOpts::DEFAULT_STRATEGY)
     }
 
     /// Whether the strategy was requested explicitly (`--strategy`) rather than
     /// defaulted. An explicit keyframe/adaptive request errors on too few
     /// keyframes; a defaulted one degrades to fixed-fps instead.
     pub fn strategy_explicit(&self) -> bool {
-        self.strategy.explicit
+        self.strategy.is_some()
     }
 
     /// Longest time (seconds) between keyframes that adaptive leaves without
@@ -702,22 +565,22 @@ impl Config {
     /// video or a higher quality has fewer cells, which leaves its grids frames
     /// to choose from after dedup.
     pub fn gap_threshold(&self) -> f32 {
-        self.strategy.gap_threshold
+        self.gap_threshold
     }
 
     /// Minimum keyframes required for keyframe/adaptive strategies.
     pub fn min_keyframes(&self) -> usize {
-        self.strategy.min_keyframes
+        self.min_keyframes
     }
 
     /// Max duration (seconds) allowed for fixed-fps sampling without `--force`.
     pub fn max_duration(&self) -> f32 {
-        self.strategy.max_duration
+        self.max_duration
     }
 
     /// Whether `--force` allows fixed-fps past the max-duration limit.
     pub fn force_long_video(&self) -> bool {
-        self.strategy.force_long_video
+        self.force_long_video
     }
 
     /// The resolved settings echoed into the output document.

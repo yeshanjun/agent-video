@@ -20,17 +20,7 @@ use agent_video_core::error::{Error, ErrorCode};
 use agent_video_core::media::{self, Stop};
 use agent_video_core::source::Source;
 
-macro_rules! require_fixture {
-    ($e:expr) => {
-        match $e {
-            Some(fx) => fx,
-            None => {
-                eprintln!("skipping: no ffmpeg CLI on PATH");
-                return;
-            }
-        }
-    };
-}
+use support::require_fixture;
 
 fn open(source: &str) -> Result<(), Error> {
     media::open_input(&Source::classify(source), &Stop::new(), &[]).map(|_| ())

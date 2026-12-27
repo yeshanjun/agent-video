@@ -26,8 +26,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::cache::naming::writer_id;
 use crate::config::CookiesCfg;
 
 /// How cookies reach yt-dlp for the current operation, resolved from
@@ -110,18 +110,6 @@ pub struct JarLease {
     /// The last [`clear`] recorded at checkout; later clears bind the
     /// commit.
     epoch: u64,
-}
-
-/// Writer-unique `pid-seq` token for lease staging dirs, mirroring the
-/// grammar of `cache::naming::writer_id` (kept private there): a pid
-/// alone — or pid plus a timestamp, which Windows quantizes coarsely —
-/// would let two concurrent leases of one process share a directory,
-/// and the first lease's Drop would then delete it under the other's
-/// live child.
-fn writer_id() -> String {
-    static WRITER_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = WRITER_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{}-{seq}", std::process::id())
 }
 
 impl JarLease {
@@ -423,7 +411,7 @@ pub struct CookieError(pub String);
 
 impl CookieError {
     /// Exit code for CLI paths. Core owns decades 10–40 and
-    /// [`crate::install::InstallError`] claims 50; jar operations claim 51
+    /// `install-asr` claims 50; jar operations claim 51
     /// — a malformed import or a locked-out jar is an expected runtime
     /// condition, not the uncoded-bug exit 1.
     pub fn exit_code(&self) -> u8 {
@@ -948,39 +936,22 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (cfg, _dir) = temp_cfg("perms");
         let incoming = cfg.jar.with_file_name("export.txt");
+        let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        let check_copies = || {
+            let lease = JarLease::checkout(&cfg.jar).expect("checkout");
+            assert_eq!(mode(&lease.staged()), 0o600);
+            assert_eq!(mode(&lease.snapshot()), 0o600);
+        };
         fs::write(&incoming, format!("{}\n", line(".a.com", "n", "v"))).expect("write");
         import(&cfg, &incoming).expect("import");
-        let jar_mode = fs::metadata(&cfg.jar).expect("meta").permissions().mode();
-        assert_eq!(jar_mode & 0o777, 0o600, "jar is owner-only");
+        assert_eq!(mode(&cfg.jar), 0o600);
+        check_copies();
 
-        let lease = JarLease::checkout(&cfg.jar).expect("checkout");
-        let staged_mode = fs::metadata(lease.staged())
-            .expect("meta")
-            .permissions()
-            .mode();
-        assert_eq!(staged_mode & 0o777, 0o600, "staged copy is owner-only");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn jar_copies_and_writes_are_born_owner_only() {
-        // A canonical jar left world-readable (0644, the umask default a
-        // user's `cp` produces) must never propagate that mode: every
-        // copy and rewrite lands at 0600 from creation, not after a chmod.
-        use std::os::unix::fs::PermissionsExt;
-        let (cfg, _dir) = temp_cfg("born-private");
-        fs::write(&cfg.jar, format!("{}\n", line(".a.com", "n", "v"))).expect("write");
+        // Neither checkout nor a rewrite may propagate a public jar's mode.
         fs::set_permissions(&cfg.jar, fs::Permissions::from_mode(0o644)).expect("chmod");
-
-        let mode = |p: PathBuf| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
-        let lease = JarLease::checkout(&cfg.jar).expect("checkout");
-        assert_eq!(mode(lease.staged()), 0o600, "staged copy is owner-only");
-        assert_eq!(mode(lease.snapshot()), 0o600, "snapshot copy is owner-only");
-
-        // The write_jar path (via import) must also be born 0600.
-        let incoming = cfg.jar.with_file_name("in.txt");
+        check_copies();
         fs::write(&incoming, format!("{}\n", line(".b.com", "m", "w"))).expect("write");
-        import(&cfg, &incoming).expect("import");
-        assert_eq!(mode(cfg.jar.clone()), 0o600, "written jar is owner-only");
+        import(&cfg, &incoming).expect("merge");
+        assert_eq!(mode(&cfg.jar), 0o600);
     }
 }

@@ -106,11 +106,6 @@ impl Stop {
     pub fn is_tripped(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
     }
-
-    /// The flag the interrupt callback polls through a raw pointer.
-    fn flag(&self) -> &Arc<AtomicBool> {
-        &self.flag
-    }
 }
 
 impl Default for Stop {
@@ -149,51 +144,37 @@ pub fn open_input(
     options: &[(&str, &str)],
 ) -> Result<InterruptibleInput> {
     init();
-    let path = path_cstring(source)?;
-    open_with_interrupt_and_options(&path, stop.clone(), options).map_err(|e| open_error(source, e))
-}
-
-/// The source path as the C string libav's open call takes.
-///
-/// Rejecting a non-UTF-8 or interior-NUL path here — rather than asserting
-/// invariants maintained layers away (URL vetting upstream, file opens that
-/// reject NUL) — keeps a new call path from turning a weird filename into a
-/// process abort: this library's servers build with `panic = "abort"`.
-fn path_cstring(source: &Source) -> Result<std::ffi::CString> {
+    // ffmpeg-next unwraps both conversions. Reject bad paths before the
+    // call so even panic=abort builds return a coded error.
     let path = source.ffmpeg_path();
-    path.as_os_str()
-        .to_str()
-        .ok_or("is not valid UTF-8")
-        .and_then(|text| std::ffi::CString::new(text).map_err(|_| "contains an interior NUL byte"))
-        .map_err(|why| {
-            Error::new(
-                ErrorCode::InputUnreadable,
-                format!("cannot open {source}: the path {why}"),
-            )
-            .with_context(ErrorContext::default().with_input(source.as_path()))
-        })
+    let invalid = |why: &str| {
+        Error::new(
+            ErrorCode::InputUnreadable,
+            format!("cannot open {source}: the path {why}"),
+        )
+        .with_input(source.as_path())
+    };
+    let path = path.to_str().ok_or_else(|| invalid("is not valid UTF-8"))?;
+    if path.contains('\0') {
+        return Err(invalid("contains an interior NUL byte"));
+    }
+
+    let mut dict = ffmpeg::Dictionary::new();
+    for (key, value) in options {
+        dict.set(key, value);
+    }
+    // Set last, so no caller option can widen it.
+    dict.set("format_whitelist", MEDIA_CONTAINERS);
+    let stop = stop.clone();
+    ffmpeg::format::input_with_interrupt_and_dictionary(path, move || stop.is_tripped(), dict)
+        .map(|input| InterruptibleInput { input })
+        .map_err(|e| open_error(source, e))
 }
 
-/// An opened container whose blocking I/O observes a [`Stop`] token.
-///
-/// The interrupt callback installed by [`open_input`] polls the
-/// `AtomicBool` inside the token through a raw pointer, so the flag must
-/// outlive every callback invocation. Field order is the proof: `input`
-/// drops first (after `avformat_close_input` libav never calls back), then
-/// the token clone. Unlike `ffmpeg::util::interrupt`'s boxed closure, which
-/// leaks per open, nothing here outlives the open.
-///
-/// It derefs to `&Input` but never exposes `&mut Input`: `mem::replace`
-/// through one would let safe code extract the callback-armed context and
-/// leave the callback polling a freed flag. The mutating operations are
-/// delegated instead ([`Self::seek`], [`Self::read_packet`]).
+/// The callback belongs to the underlying context, which may outlive this
+/// wrapper when a caller retains a stream's codec parameters.
 pub struct InterruptibleInput {
-    /// Declared (and therefore dropped) first: the context must close
-    /// before the flag it polls is released.
     input: ffmpeg::format::context::Input,
-    /// Keeps the callback's pointee alive (and any deadline armed) for the
-    /// context's lifetime.
-    _stop: Stop,
 }
 
 impl InterruptibleInput {
@@ -225,21 +206,6 @@ impl std::ops::Deref for InterruptibleInput {
     }
 }
 
-/// libav's interrupt poll: nonzero aborts the blocking call.
-///
-/// # Safety
-///
-/// `opaque` must point at an `AtomicBool` that outlives every possible
-/// invocation — [`InterruptibleInput`] upholds this by holding the owning
-/// `Arc` until after its context closes.
-unsafe extern "C" fn interrupt_poll(opaque: *mut std::ffi::c_void) -> std::ffi::c_int {
-    // SAFETY: `opaque` is `Arc::as_ptr` of the flag held by the
-    // `InterruptibleInput` that owns this context; the wrapper's drop
-    // order guarantees the pointee is alive whenever libav calls here.
-    let stop = unsafe { &*opaque.cast::<AtomicBool>() };
-    std::ffi::c_int::from(stop.load(Ordering::Relaxed))
-}
-
 /// The formats [`open_input`] opens: containers and bare streams that hold
 /// their media in the one byte stream being read.
 ///
@@ -258,75 +224,6 @@ pub const MEDIA_CONTAINERS: &str = "\
     mov,matroska,mpegts,mpeg,avi,flv,asf,ogg,nut,mxf,gxf,rm,dv,wtv,ivf,gif,apng,\
     h264,hevc,vvc,av1,obu,m4v,mpegvideo,mjpeg,yuv4mpegpipe,\
     wav,w64,aiff,caf,au,mp3,aac,flac,ac3,eac3,dts,amr,wv,tta,ape";
-
-/// Open an input with both an interrupt callback and an options dictionary,
-/// restricted to [`MEDIA_CONTAINERS`].
-///
-/// `ffmpeg-next` exposes `input_with_interrupt` and `input_with_dictionary`
-/// but not their union, so this drops to FFI to set the interrupt callback
-/// and pass the options dictionary on one `AVFormatContext`. Returning
-/// libav's raw error keeps the coded mapping in one place ([`open_error`]).
-fn open_with_interrupt_and_options(
-    path: &std::ffi::CStr,
-    stop: Stop,
-    options: &[(&str, &str)],
-) -> std::result::Result<InterruptibleInput, ffmpeg::Error> {
-    use ffmpeg::format::context::Input;
-
-    let mut dict = ffmpeg::Dictionary::new();
-    for (key, value) in options {
-        dict.set(key, value);
-    }
-    // Set last, so no caller option can widen it.
-    dict.set("format_whitelist", MEDIA_CONTAINERS);
-
-    // SAFETY: `ps` is allocated by libav and handed straight to
-    // `avformat_open_input`, which on success adopts it (freed later by the
-    // wrapping `Input`'s Drop) and on error frees it via
-    // `avformat_close_input`. The interrupt callback's opaque pointer
-    // aliases the `AtomicBool` inside `stop`, whose owning `Stop` clone
-    // travels in the returned `InterruptibleInput` and is released only
-    // after the context closes — see that type's drop-order contract; on
-    // every error path the context is already gone before `stop` drops
-    // here. `opts` is
-    // disowned into the call and re-owned after so the reclaimed dictionary
-    // frees any options libav did not consume.
-    unsafe {
-        let mut ps = ffmpeg::ffi::avformat_alloc_context();
-        if ps.is_null() {
-            // Allocation failed (OOM); return before any deref. `dict` is
-            // never disowned on this path, so it drops and frees normally.
-            return Err(ffmpeg::Error::Other {
-                errno: ffmpeg::error::ENOMEM,
-            });
-        }
-        (*ps).interrupt_callback = ffmpeg::ffi::AVIOInterruptCB {
-            callback: Some(interrupt_poll),
-            opaque: Arc::as_ptr(stop.flag()).cast_mut().cast(),
-        };
-        let mut opts = dict.disown();
-        let res = ffmpeg::ffi::avformat_open_input(
-            &mut ps,
-            path.as_ptr(),
-            std::ptr::null_mut(),
-            &mut opts,
-        );
-        ffmpeg::Dictionary::own(opts);
-        if res < 0 {
-            return Err(ffmpeg::Error::from(res));
-        }
-        match ffmpeg::ffi::avformat_find_stream_info(ps, std::ptr::null_mut()) {
-            r if r >= 0 => Ok(InterruptibleInput {
-                input: Input::wrap(ps),
-                _stop: stop,
-            }),
-            e => {
-                ffmpeg::ffi::avformat_close_input(&mut ps);
-                Err(ffmpeg::Error::from(e))
-            }
-        }
-    }
-}
 
 /// Map a container-open failure into the pipeline's coded error space.
 fn open_error(source: &Source, e: ffmpeg::Error) -> Error {
@@ -683,19 +580,10 @@ pub fn summarize_input(ictx: &mut InterruptibleInput, source: &Source) -> Result
         .with_input(source.as_path()));
     }
 
-    let subtitle_tracks = ictx
-        .streams()
-        .filter_map(|s| {
-            let ctx = CodecContext::from_parameters(s.parameters()).ok()?;
-            (ctx.medium() == ffmpeg::media::Type::Subtitle).then(|| SubtitleTrackSummary {
-                language: s
-                    .metadata()
-                    .get("language")
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(String::from),
-                codec: ctx.id().name().to_string(),
-            })
+    let subtitle_tracks = embedded_subtitle::streams(ictx)
+        .map(|s| SubtitleTrackSummary {
+            language: embedded_subtitle::language(&s),
+            codec: s.parameters().id().name().to_string(),
         })
         .collect();
 
@@ -819,7 +707,9 @@ mod tests {
     #[test]
     fn rejects_path_with_interior_nul() {
         let source = Source::Local(std::path::PathBuf::from("/tmp/vid\0eo.mp4"));
-        let err = path_cstring(&source).expect_err("an interior NUL cannot reach libav");
+        let err = open_input(&source, &Stop::new(), &[])
+            .err()
+            .expect("an interior NUL cannot reach libav");
         assert_eq!(err.code, ErrorCode::InputUnreadable);
     }
 

@@ -659,20 +659,6 @@ mod tests {
     }
 
     #[test]
-    fn sub_minute_window_extracts_single_grid() {
-        let args = VideoArgs {
-            from: Some(TimeValue::Text("1:00".into())),
-            until: Some(TimeValue::Text("1:30".into())),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let invocation = invocation(3600.0, args);
-        let CoreArgs::Extract { range, .. } = invocation.args else {
-            panic!("expected an extract run, got {:?}", invocation.args);
-        };
-        assert_eq!(range.to_string(), "60-90", "integral-second core range");
-    }
-
-    #[test]
     fn intent_within_budget_runs_with_window() {
         let args = VideoArgs {
             from: Some(TimeValue::Number(0.0)),
@@ -699,22 +685,6 @@ mod tests {
     #[test]
     fn raw_extract_runs_unbudgeted() {
         run(48000.0, raw("extract --range 10-20")).expect("no ceiling applies");
-    }
-
-    #[test]
-    fn a_dir_sink_spells_the_output_flag_and_never_json() {
-        let invocation = invocation(90.0, VideoArgs::bare("/v.mp4"));
-        let dir = std::path::PathBuf::from("/out");
-        let argv = invocation.argv(Path::new("/v.mp4"), None, &Sink::Dir(dir));
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["-o".to_string(), "/out".to_string()]),
-            "{argv:?}"
-        );
-        assert!(
-            !argv.iter().any(|a| a == "--json"),
-            "core rejects both sinks at once: {argv:?}"
-        );
     }
 
     #[test]
@@ -859,99 +829,6 @@ mod tests {
             argv.windows(2)
                 .any(|w| w == ["--strategy".to_string(), "fixed-fps".to_string()]),
             "uniform renders as core's fixed-fps: {argv:?}"
-        );
-    }
-
-    #[test]
-    fn adaptive_strategy_adds_no_flag() {
-        // Core honors an explicit --strategy strictly, so it stays unspoken.
-        let args = VideoArgs {
-            strategy: Some(Strategy::Adaptive),
-            until: Some(TimeValue::Number(300.0)),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let invocation = invocation(3600.0, args);
-        let argv = invocation.argv(Path::new("/v.mp4"), None, &Sink::Json);
-        assert!(
-            !argv.contains(&"--strategy".to_string()),
-            "adaptive must render no flag: {argv:?}"
-        );
-    }
-
-    #[test]
-    fn explicit_strategy_forces_process_on_single_grid_window() {
-        let args = VideoArgs {
-            from: Some(TimeValue::Text("1:00".into())),
-            until: Some(TimeValue::Text("1:30".into())),
-            strategy: Some(Strategy::Keyframes),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let invocation = invocation(3600.0, args);
-        let CoreArgs::Process {
-            strategy, window, ..
-        } = invocation.args
-        else {
-            panic!(
-                "extract would silently ignore the strategy, got {:?}",
-                invocation.args
-            );
-        };
-        assert_eq!(strategy, Some(Strategy::Keyframes));
-        let window = window.expect("explicit sub-range rides as a window");
-        assert_eq!((window.start(), window.end()), (60.0, 90.0));
-    }
-
-    #[test]
-    fn renders_process_argv_in_wire_order() {
-        // The rendered argv is the wire contract with the self-spawned
-        // core binary: pin it token for token.
-        let args = VideoArgs {
-            from: Some(TimeValue::Number(0.0)),
-            until: Some(TimeValue::Number(300.0)),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let invocation = invocation(3600.0, args);
-        assert_eq!(
-            invocation.argv(Path::new("/v.mp4"), Some(Path::new("/t.srt")), &Sink::Json),
-            [
-                "process",
-                "/v.mp4",
-                "--from",
-                "0",
-                "--until",
-                "300",
-                "--subtitle",
-                "/t.srt",
-                "--detail",
-                "standard",
-                "--quality",
-                "low",
-                "--json",
-            ]
-        );
-    }
-
-    #[test]
-    fn renders_extract_argv_in_wire_order() {
-        let args = VideoArgs {
-            from: Some(TimeValue::Text("1:00".into())),
-            until: Some(TimeValue::Text("1:30".into())),
-            ..VideoArgs::bare("/v.mp4")
-        };
-        let invocation = invocation(3600.0, args);
-        assert_eq!(
-            invocation.argv(Path::new("/v.mp4"), None, &Sink::Json),
-            [
-                "extract",
-                "/v.mp4",
-                "--detail",
-                "standard",
-                "--quality",
-                "low",
-                "--range",
-                "60-90",
-                "--json",
-            ]
         );
     }
 

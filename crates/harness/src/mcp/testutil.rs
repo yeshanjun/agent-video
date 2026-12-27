@@ -46,64 +46,6 @@ impl CoreRunner for FakeCore {
     }
 }
 
-/// Shared handles let tests inspect fakes after `ServerDeps` boxes them.
-impl<T: CoreRunner> CoreRunner for Arc<T> {
-    fn run(&self, args: &[String]) -> std::io::Result<CoreRun> {
-        (**self).run(args)
-    }
-}
-
-impl<T: UrlFetcher> UrlFetcher for Arc<T> {
-    fn probe_url(&self, url: &str, cfg: &Config, relay: &PolicyRelay) -> Result<Probed, Fault> {
-        (**self).probe_url(url, cfg, relay)
-    }
-
-    fn open_live(&self, recipe: &live::LiveRecipe, cfg: &Config) -> Result<live::Edge, Fault> {
-        (**self).open_live(recipe, cfg)
-    }
-
-    fn capture(
-        &self,
-        part: live::Part,
-        staging: &Path,
-        dest: &Path,
-        cfg: &Config,
-        cancel: &CancelSignal,
-        progress: ProgressFn<'_>,
-    ) -> Result<live::Captured, Fault> {
-        (**self).capture(part, staging, dest, cfg, cancel, progress)
-    }
-
-    fn download(
-        &self,
-        plan: &DownloadPlan,
-        io: DownloadIo<'_>,
-        cfg: &Config,
-        relay: &PolicyRelay,
-        cancel: &CancelSignal,
-        progress: ProgressFn<'_>,
-    ) -> Result<Attempt, Fault> {
-        (**self).download(plan, io, cfg, relay, cancel, progress)
-    }
-}
-
-impl<T: Whisper> Whisper for Arc<T> {
-    fn available(&self, cfg: &Config) -> bool {
-        (**self).available(cfg)
-    }
-
-    fn transcribe(
-        &self,
-        cfg: &Config,
-        file: &Path,
-        out_srt: &Path,
-        prompt: &str,
-        on_step: &mut dyn FnMut(&str),
-    ) -> Result<crate::transcribe::Transcribed, Fault> {
-        (**self).transcribe(cfg, file, out_srt, prompt, on_step)
-    }
-}
-
 pub(crate) struct FakeWhisper {
     available: bool,
     pub(crate) calls: Mutex<u32>,
@@ -113,9 +55,8 @@ pub(crate) struct FakeWhisper {
     /// Decoded-audio seconds the fake reports; `INFINITY` = "covers
     /// everything", so only truncation tests set a finite value.
     pub(crate) decoded_end_seconds: Mutex<f64>,
-    /// When present, `transcribe` announces itself on the sender and then
-    /// blocks on the receiver until released, so tests can hold one whisper
-    /// run open while a concurrent request arrives.
+    /// Hold only the first transcription open. A duplicate must show up as
+    /// another call, not block the test waiting for a second release.
     pub(crate) gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
@@ -137,7 +78,8 @@ impl Whisper for FakeWhisper {
             .lock()
             .expect("prompts")
             .push(prompt.to_string());
-        if let Some((entered, release)) = &*self.gate.lock().expect("whisper gate") {
+        let gate = self.gate.lock().expect("whisper gate").take();
+        if let Some((entered, release)) = gate {
             let _ = entered.send(());
             let _ = release.recv();
         }
@@ -158,18 +100,13 @@ impl Whisper for FakeWhisper {
 
 /// Downloads block on `gate` when present, making slow downloads
 /// deterministic in tests. Records each job's cancel signal so tests can
-/// observe that abandonment reaches the fetch, and counts finished
-/// fetches so tests can sequence against a download thread they cannot
-/// join.
+/// observe that abandonment reaches the fetch.
 pub(crate) struct FakeFetcher {
     pub(crate) probed: Probed,
     pub(crate) media: Vec<u8>,
     pub(crate) gate: Option<Mutex<Receiver<()>>>,
     pub(crate) warning: Option<String>,
     pub(crate) downloads: Mutex<u32>,
-    /// Fetches that ran to completion (the file is on disk when this
-    /// ticks); the surrounding settle may still be in flight.
-    pub(crate) finished: Mutex<u32>,
     pub(crate) last_cancel: Mutex<Option<CancelSignal>>,
     /// Leading attempts that report a short rip, as a flaky CDN backend
     /// does; each fetch consumes one.
@@ -190,7 +127,6 @@ impl Default for FakeFetcher {
             gate: None,
             warning: None,
             downloads: Mutex::new(0),
-            finished: Mutex::new(0),
             last_cancel: Mutex::new(None),
             short_attempts: Mutex::new(0),
         }
@@ -270,7 +206,6 @@ impl UrlFetcher for FakeFetcher {
             short
         };
         if short {
-            *self.finished.lock().expect("finished") += 1;
             return Ok(Attempt::Short {
                 evidence: Shortfall::Transfer {
                     got: 8,
@@ -288,7 +223,6 @@ impl UrlFetcher for FakeFetcher {
         .expect("publish");
         let size = self.media.len() as u64;
         progress(size, Some(size));
-        *self.finished.lock().expect("finished") += 1;
         Ok(Attempt::Complete(Downloaded {
             path: dest,
             warning: self.warning.clone(),
@@ -391,9 +325,9 @@ pub(crate) fn env_with_fetcher(
         // bound; real waits in tests are released in milliseconds.
         transcribe_wait: std::time::Duration::from_secs(60),
         prober: Box::new(FakeProber(probe_summary)),
-        fetcher: Box::new(Arc::clone(&fetcher)),
-        whisper: Box::new(Arc::clone(&whisper)),
-        core: Box::new(Arc::clone(&core)),
+        fetcher: fetcher.clone(),
+        whisper: whisper.clone(),
+        core: core.clone(),
         relay: crate::mcp::deps::RelaySlot::new(),
         config,
     });

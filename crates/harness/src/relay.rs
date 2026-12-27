@@ -459,24 +459,16 @@ impl TunnelClock {
 /// response) survives as long as the other side moves. The relay never
 /// inspects what flows; this is a raw byte pump.
 fn splice(a: TcpStream, b: TcpStream, idle_limit: Duration) {
-    let clock = Arc::new(TunnelClock::new(idle_limit));
-    // `try_clone` is dup(2) and fails under fd exhaustion — likeliest
-    // exactly when many tunnels are open. That is this tunnel's failure
-    // alone: returning drops both streams and closes it, every other
-    // tunnel (and the process) keeps running. Same for a failed pump
-    // spawn under thread exhaustion.
-    let (Ok(a_read), Ok(b_write)) = (a.try_clone(), b.try_clone()) else {
-        return;
-    };
-    let other = {
-        let clock = Arc::clone(&clock);
-        std::thread::Builder::new().spawn(move || pump(a_read, b_write, &clock))
-    };
-    let Ok(other) = other else {
-        return;
-    };
-    pump(b, a, &clock);
-    let _ = other.join();
+    let clock = TunnelClock::new(idle_limit);
+    std::thread::scope(|scope| {
+        // A failed spawn or a panicking pump costs only this tunnel.
+        let Ok(other) = std::thread::Builder::new().spawn_scoped(scope, || pump(&a, &b, &clock))
+        else {
+            return;
+        };
+        pump(&b, &a, &clock);
+        let _ = other.join();
+    });
 }
 
 /// Pump one direction until EOF, a hard error, or tunnel expiry. A
@@ -491,14 +483,14 @@ fn splice(a: TcpStream, b: TcpStream, idle_limit: Duration) {
 /// `break` and only half-closes `dst` — the sibling then notices expiry
 /// at its own next tick, at most [`TUNNEL_TICK`] later. No socket leaks
 /// either way.
-fn pump(src: TcpStream, dst: TcpStream, clock: &TunnelClock) {
+fn pump(mut src: &TcpStream, dst: &TcpStream, clock: &TunnelClock) {
     let mut buf = [0u8; 16 * 1024];
     loop {
-        match (&src).read(&mut buf) {
+        match src.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 clock.bump();
-                if patient_write(&dst, &buf[..n], clock).is_err() {
+                if patient_write(dst, &buf[..n], clock).is_err() {
                     break;
                 }
             }
