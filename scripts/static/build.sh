@@ -25,7 +25,9 @@
 #   DAV1D_VERSION      dav1d git tag                     (default: 1.5.3)
 #   FFMPEG_VERSION     FFmpeg git tag                    (default: n9.0.2)
 #   FFMPEG_TARGET_CPU  -march baseline for distributable builds (e.g.
-#                      x86-64-v3); unset leaves the compiler default.
+#                      x86-64-v3); unset leaves the compiler default. On
+#                      x86_64 it is the CPU of the Rust code too, which
+#                      .cargo/config.toml sets when this is unset.
 set -euo pipefail
 
 DAV1D_VERSION="${DAV1D_VERSION:-1.5.3}"
@@ -105,12 +107,15 @@ fi
 # The CPU baseline is restated only on x86_64, where the gcc -march value
 # (x86-64-v3) doubles as a valid rustc target-cpu; aarch64 -march values like
 # armv8-a are not rustc CPU names, and rustc's default `generic` already is the
-# armv8-a baseline.
+# armv8-a baseline. It goes through RUSTFLAGS, which replaces the flags of
+# .cargo/config.toml: cargo appends those to the per-target variable, and the
+# last target-cpu wins.
 rustflags="-C link-self-contained=no"
 if [[ -n "${FFMPEG_TARGET_CPU:-}" && "$TARGET" == x86_64* ]]; then
-  rustflags="$rustflags -C target-cpu=$FFMPEG_TARGET_CPU"
+  export RUSTFLAGS="$rustflags -C target-cpu=$FFMPEG_TARGET_CPU"
+else
+  export "CARGO_TARGET_${triple_upper}_RUSTFLAGS=$rustflags"
 fi
-export "CARGO_TARGET_${triple_upper}_RUSTFLAGS=$rustflags"
 
 # --- 3. Build ----------------------------------------------------------------
 # The explicit --target is what lets the wrapper tell build scripts apart from

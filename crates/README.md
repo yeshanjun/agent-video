@@ -63,9 +63,9 @@ tier; `cargo build --no-default-features` reproduces the API-only shape
 anywhere.
 
 `.cargo/config.toml` targets `x86-64-v3` (AVX2, ~all x86-64 CPUs since 2015).
-When distributing to older hardware, override with
-`RUSTFLAGS="-C target-cpu=x86-64"` and set `FFMPEG_TARGET_CPU=x86-64` so the
-statically compiled FFmpeg matches the same baseline.
+For older hardware, run `FFMPEG_TARGET_CPU=x86-64 ./scripts/build-static.sh`,
+which sets the CPU for FFmpeg and for the Rust code, or build the dynamic binary
+with `RUSTFLAGS="-C target-cpu=x86-64"`.
 
 ## Usage
 
