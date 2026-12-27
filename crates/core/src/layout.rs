@@ -37,22 +37,14 @@ pub struct Layout {
     pub template: LayoutKind,
 }
 
-/// How much more a hero's size counts than a normal frame's: a hero is worth
-/// ~4 normal cells of area (2× per edge).
-const HERO_WEIGHT: usize = 4;
-/// Beyond this many times the edge of the smallest cell, a larger cell counts
-/// for nothing: it would crowd out the rest.
-const MAX_ENLARGEMENT: f32 = 2.0;
+/// A hero aims for twice the edge of a normal cell. Beyond that it would
+/// crowd out the rest, so its extra size earns nothing.
+const HERO_SCALE: usize = 2;
+const HERO_WEIGHT: usize = HERO_SCALE * HERO_SCALE;
 /// Enlarged heroes give way to equal cells when these make them this much
 /// larger per edge. It matters for a handful of frames, where the alternative
 /// is one long row.
 const EQUAL_CELLS_GAIN: f32 = 1.25;
-/// Cost of a dark frame in a hero row, in units of the canvas width: about
-/// what a row of four is taller than a row of five.
-const DARK_PROMOTION_COST: f64 = 0.05;
-/// Cost of the lowest-scored lit frame in a hero row. Small enough to decide
-/// only between partitions of about the same height.
-const LOW_SCORE_PROMOTION_COST: f64 = 0.001;
 
 /// How many cells fit on the canvas at the minimum readable cell size.
 ///
@@ -87,6 +79,7 @@ pub fn uniform(n: usize, aspect: Aspect, spec: &CanvasSpec) -> Layout {
     // Whole rows rarely make an exact square, and a row of portrait cells is a
     // coarse step in height: one row more or less can hold larger cells.
     let near_square = n.div_ceil(target_row_len(n, aspect));
+    let is_hero = vec![false; n];
     let best = (near_square.saturating_sub(1).max(1)..=(near_square + 1).min(n))
         .map(|row_count| {
             // Row lengths differ by at most one.
@@ -94,59 +87,36 @@ pub fn uniform(n: usize, aspect: Aspect, spec: &CanvasSpec) -> Layout {
             let rows = (0..row_count)
                 .map(|i| base + usize::from(i < extra))
                 .collect();
-            Candidate::new(rows, &vec![false; n], aspect, spec, f32::INFINITY)
+            Candidate::new(rows, &is_hero, aspect, spec, f32::INFINITY)
         })
         .reduce(|best, next| if next.beats(&best) { next } else { best })
         .expect("the range holds near_square");
     place(&best.rows, 0, aspect, spec)
 }
 
-/// Lay out the frames whose scores are given (one per frame, in time order)
-/// and enlarge those that `heroes` lists by index.
-///
-/// Among the partitions into consecutive rows, one that keeps every cell's
-/// shorter edge at `floor` pixels or above wins; then the one with the best
-/// cell sizes, heroes counting [`HERO_WEIGHT`] times. A row without a hero
-/// never has larger cells than a row with one. With `enlarge` its cells are
-/// smaller, even below `floor`, unless equal cells make the heroes
-/// [`EQUAL_CELLS_GAIN`] times larger.
-///
-/// Scores (`0..=100`, negative for a dark backdrop) only decide which of its
-/// neighbours a hero takes into its row.
+/// Prefer shorter rows for heroes. When that costs frames, also return a
+/// readable split allowing ties, if there is one, for the eviction limit.
 pub fn with_heroes(
     scores: &[f32],
     heroes: &[usize],
     aspect: Aspect,
     spec: &CanvasSpec,
     floor: f32,
-    enlarge: bool,
-) -> Layout {
+) -> (Layout, Option<Layout>) {
     let n = scores.len();
     let mut is_hero = vec![false; n];
     for &h in heroes {
-        if let Some(slot) = is_hero.get_mut(h) {
-            *slot = true;
-        }
+        is_hero[h] = true;
     }
     let hero_count = is_hero.iter().filter(|&&h| h).count();
-    if hero_count == 0 {
-        return uniform(n, aspect, spec);
-    }
-
     let target = target_row_len(n + (HERO_WEIGHT - 1) * hero_count, aspect);
     let mut larger: Option<Candidate> = None;
     // Equal cells allowed, not required.
     let mut equal: Option<Candidate> = None;
     for normal_max in target.saturating_sub(1).max(1)..=target + 2 {
-        // Half as many cells already make a hero ~2× larger per edge.
-        for hero_max in target.div_ceil(2)..=normal_max {
-            for (best, normal_min) in [(&mut larger, hero_max + 1), (&mut equal, hero_max)] {
-                let limits = RowLimits {
-                    hero_max,
-                    normal_min,
-                    normal_max,
-                };
-                let Some(rows) = partition(scores, &is_hero, limits) else {
+        for hero_max in target.div_ceil(HERO_SCALE)..=normal_max {
+            for (best, min) in [(&mut larger, hero_max + 1), (&mut equal, hero_max)] {
+                let Some(rows) = partition(scores, &is_hero, hero_max, min..=normal_max) else {
                     continue;
                 };
                 let candidate = Candidate::new(rows, &is_hero, aspect, spec, floor);
@@ -160,11 +130,14 @@ pub fn with_heroes(
     // too short for a row of its own, and `hero_max..=normal_max` adds up to
     // any longer gap.
     let equal = equal.expect("some row limits allow a split");
-    let best = match larger {
-        Some(larger) if enlarge && equal.hero_edge <= EQUAL_CELLS_GAIN * larger.hero_edge => larger,
-        _ => equal,
-    };
-    place(&best.rows, hero_count, aspect, spec)
+    let layout = |c: Candidate| place(&c.rows, hero_count, aspect, spec);
+    if let Some(larger) = larger
+        && equal.hero_edge <= EQUAL_CELLS_GAIN * larger.hero_edge
+    {
+        let fallback = (larger.readable < floor && equal.readable >= floor).then(|| layout(equal));
+        return (layout(larger), fallback);
+    }
+    (layout(equal), None)
 }
 
 /// Cells per row for a roughly square canvas that holds `cells` equal cells.
@@ -172,49 +145,47 @@ fn target_row_len(cells: usize, aspect: Aspect) -> usize {
     ((cells as f32 / aspect.get()).sqrt().round() as usize).max(1)
 }
 
-/// Allowed row lengths, in cells.
-#[derive(Clone, Copy)]
-struct RowLimits {
-    /// Longest row that holds a hero.
+/// Minimize height at a fixed width, charging a dark frame in a hero row
+/// the difference between rows of four and five. Scores break ties.
+fn partition(
+    scores: &[f32],
+    is_hero: &[bool],
     hero_max: usize,
-    /// Shortest row without a hero.
-    normal_min: usize,
-    /// Longest row without a hero; at least `hero_max`.
-    normal_max: usize,
-}
-
-/// Split the frames into consecutive rows within `limits`, for the lowest
-/// canvas at a given width. Returns the row lengths, or `None` when no split
-/// fits the limits.
-fn partition(scores: &[f32], is_hero: &[bool], limits: RowLimits) -> Option<Vec<usize>> {
+    normal: std::ops::RangeInclusive<usize>,
+) -> Option<Vec<usize>> {
     let n = scores.len();
-    // best[end]: lowest cost of rows that cover frames `..end`, and the length
-    // of the last one.
-    let mut best: Vec<Option<(f64, usize)>> = vec![None; n + 1];
-    best[0] = Some((0.0, 0));
+    // Fixed-point height makes ties independent of the order of the rows.
+    const WIDTH: u64 = 1_000_000_000;
+    const DARK: u64 = WIDTH / 4 - WIDTH / 5;
+    // best[end]: (height including dark frames, score deficit), last row length.
+    let mut best = vec![None; n + 1];
+    best[0] = Some(((0, 0.0), 0));
     for end in 1..=n {
         let mut has_hero = false;
-        let mut promotion = 0.0;
-        for len in 1..=end.min(limits.normal_max) {
+        let (mut dark, mut deficit) = (0, 0.0);
+        for len in 1..=end.min(*normal.end()) {
             let start = end - len;
-            has_hero |= is_hero[start];
-            promotion += match scores[start] {
-                _ if is_hero[start] => 0.0,
-                s if s < 0.0 => DARK_PROMOTION_COST,
-                s => LOW_SCORE_PROMOTION_COST * f64::from(1.0 - s / 100.0),
-            };
-            if has_hero && len > limits.hero_max {
+            match scores[start] {
+                _ if is_hero[start] => has_hero = true,
+                s if s < 0.0 => dark += 1,
+                s => deficit += 100.0 - s,
+            }
+            if has_hero && len > hero_max {
                 break;
             }
-            if !has_hero && len < limits.normal_min {
+            if !has_hero && len < *normal.start() {
                 continue;
             }
-            let Some((before, _)) = best[start] else {
+            let Some(((height, score), _)) = best[start] else {
                 continue;
             };
-            let cost = before + 1.0 / len as f64 + if has_hero { promotion } else { 0.0 };
-            // The margin absorbs rounding, so equal splits resolve the same way.
-            if best[end].is_none_or(|(c, _)| cost < c - 1e-9) {
+            let height = height + WIDTH / len as u64;
+            let cost = if has_hero {
+                (height + dark * DARK, score + deficit)
+            } else {
+                (height, score)
+            };
+            if best[end].is_none_or(|(c, _)| cost < c) {
                 best[end] = Some((cost, len));
             }
         }
@@ -233,12 +204,11 @@ fn partition(scores: &[f32], is_hero: &[bool], limits: RowLimits) -> Option<Vec<
 /// A partition with the measures that rank it.
 struct Candidate {
     rows: Vec<usize>,
-    /// Shorter edge of the smallest cell, capped at the floor to reach.
+    /// Shorter edge of the smallest cell, capped at the readable floor.
     readable: f32,
-    /// Weighted sum of the logarithms of the cell widths, each capped at
-    /// [`MAX_ENLARGEMENT`] times the smallest.
+    /// Weighted sum of log widths, so doubling a cell offsets halving one.
     size: f32,
-    /// Width of the smallest hero cell; infinite without heroes.
+    /// Width of the smallest hero cell.
     hero_edge: f32,
 }
 
@@ -252,7 +222,7 @@ impl Candidate {
     ) -> Self {
         let width = canvas_width(&rows, aspect, spec);
         let longest = rows.iter().copied().max().unwrap_or(1);
-        let largest_counted = MAX_ENLARGEMENT * width / longest as f32;
+        let largest_counted = HERO_SCALE as f32 * width / longest as f32;
         let (mut size, mut hero_edge) = (0.0, f32::INFINITY);
         let mut start = 0;
         for &len in &rows {
@@ -345,12 +315,12 @@ mod tests {
         Aspect::new(v).expect("finite positive test aspect")
     }
 
-    /// `n` frames of equal score with the given heroes, on the readable floor
-    /// that the pipeline sets.
     fn layout(n: usize, heroes: &[usize], aspect: Aspect) -> Layout {
         let spec = spec();
-        let floor = uniform(n, aspect, &spec).min_cell_edge.min(512.0);
-        with_heroes(&vec![50.0; n], heroes, aspect, &spec, floor, true)
+        if heroes.is_empty() {
+            return uniform(n, aspect, &spec);
+        }
+        with_heroes(&vec![50.0; n], heroes, aspect, &spec, 512.0).0
     }
 
     /// Rects are in bounds, non-overlapping, all placed, and tile the canvas
@@ -389,45 +359,6 @@ mod tests {
     }
 
     #[test]
-    fn lays_out_uniform_landscape() {
-        let l = uniform(12, asp(16.0 / 9.0), &spec());
-        assert_eq!(l.template, LayoutKind::Uniform);
-        assert_eq!(l.rects.len(), 12);
-        assert_tiles(&l);
-    }
-
-    #[test]
-    fn lays_out_uniform_portrait() {
-        let l = uniform(12, asp(9.0 / 16.0), &spec());
-        assert_tiles(&l);
-        // Portrait cells are taller than wide.
-        let r = l.rects[0].expect("cell placed");
-        assert!(
-            r.h() > r.w(),
-            "portrait cell should be taller than wide: {r:?}"
-        );
-    }
-
-    #[test]
-    fn landscape_cell_is_wider_than_tall() {
-        let l = uniform(12, asp(16.0 / 9.0), &spec());
-        let r = l.rects[0].expect("cell placed");
-        assert!(
-            r.w() > r.h(),
-            "landscape cell should be wider than tall: {r:?}"
-        );
-    }
-
-    #[test]
-    fn awkward_frame_count_still_tiles() {
-        // 7 is prime: cannot tile a rectangle exactly.
-        for n in [3, 5, 7, 11, 13] {
-            let l = uniform(n, asp(16.0 / 9.0), &spec());
-            assert_tiles(&l);
-        }
-    }
-
-    #[test]
     fn cells_run_in_time_order_and_heroes_are_the_largest() {
         let aspects = [16.0 / 9.0, 4.0 / 3.0, 1.0, 3.0 / 4.0, 9.0 / 16.0, 2.4];
         for aspect in aspects.map(asp) {
@@ -444,6 +375,7 @@ mod tests {
                     let case = format!("{n} frames, heroes {heroes:?}, aspect {aspect:?}");
                     let l = layout(n, &heroes, aspect);
                     assert_tiles(&l);
+                    assert_eq!(l.rects.len(), n, "{case}");
                     assert_eq!(l.canvas_w.max(l.canvas_h), 8000, "{case}");
 
                     let cells: Vec<Rect> = l.rects.iter().map(|r| r.expect("placed")).collect();
@@ -480,34 +412,15 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_repeated_hero_index() {
-        // A repeated index must occupy one hero slot, not two. HERO_LEFT
-        // (single hero) is the correct template.
-        let l = layout(10, &[0, 0], asp(16.0 / 9.0));
-        assert_eq!(l.template, LayoutKind::HeroLeft);
-        assert_tiles(&l);
-    }
-
-    #[test]
-    fn dual_hero_names_template() {
-        let l = layout(10, &[0, 1], asp(16.0 / 9.0));
-        assert_eq!(l.template, LayoutKind::DualHero);
-        assert_tiles(&l);
-    }
-
-    #[test]
-    fn three_heroes_make_top_strip() {
-        let l = layout(12, &[0, 1, 2], asp(16.0 / 9.0));
-        assert_eq!(l.template, LayoutKind::TopStrip);
-        assert_tiles(&l);
-    }
-
-    #[test]
-    fn hero_only_chunk_tiles_without_normals() {
-        // Eviction can leave nothing but heroes; rows shrink to fit them.
-        let l = layout(2, &[0, 1], asp(16.0 / 9.0));
-        assert_eq!(l.template, LayoutKind::DualHero);
-        assert_tiles(&l);
+    fn template_counts_distinct_heroes() {
+        for (heroes, kind) in [
+            (&[][..], LayoutKind::Uniform),
+            (&[0, 0], LayoutKind::HeroLeft),
+            (&[0, 1], LayoutKind::DualHero),
+            (&[0, 1, 2], LayoutKind::TopStrip),
+        ] {
+            assert_eq!(layout(3, heroes, Aspect::SQUARE).template, kind);
+        }
     }
 
     #[test]
