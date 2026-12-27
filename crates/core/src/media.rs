@@ -517,7 +517,7 @@ const REORDERING: f64 = 5.0;
 /// Length of the video in seconds, on the clock of its frame times: from the
 /// first picture to the end of the container's last track.
 ///
-/// A file that starts late and whose header is ambiguous ([`ONE_NUMBER`])
+/// A file that starts late and whose header is ambiguous (`ONE_NUMBER`)
 /// gets its last packets read, which moves `ictx`: call this after everything
 /// else is read.
 pub fn duration_seconds(ictx: &mut InterruptibleInput, source: &Source) -> Result<f32> {
