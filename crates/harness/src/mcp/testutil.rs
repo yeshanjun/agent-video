@@ -55,9 +55,8 @@ pub(crate) struct FakeWhisper {
     /// Decoded-audio seconds the fake reports; `INFINITY` = "covers
     /// everything", so only truncation tests set a finite value.
     pub(crate) decoded_end_seconds: Mutex<f64>,
-    /// When present, `transcribe` announces itself on the sender and then
-    /// blocks on the receiver until released, so tests can hold one whisper
-    /// run open while a concurrent request arrives.
+    /// Hold only the first transcription open. A duplicate must show up as
+    /// another call, not block the test waiting for a second release.
     pub(crate) gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
@@ -79,7 +78,8 @@ impl Whisper for FakeWhisper {
             .lock()
             .expect("prompts")
             .push(prompt.to_string());
-        if let Some((entered, release)) = &*self.gate.lock().expect("whisper gate") {
+        let gate = self.gate.lock().expect("whisper gate").take();
+        if let Some((entered, release)) = gate {
             let _ = entered.send(());
             let _ = release.recv();
         }

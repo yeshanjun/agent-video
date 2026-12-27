@@ -180,6 +180,61 @@ impl Drop for Server {
 }
 
 #[test]
+fn a_grid_offers_a_transcription_that_watch_can_use() {
+    let Some(talk) = fixtures::h264_talk(4.0) else {
+        return;
+    };
+    let host = Host::new("watch", "");
+    host.answer_with(SPEECH);
+    let mut server = host.server();
+    let (text, grids) = server
+        .view(&talk.media, json!({"from": 1, "until": 3}))
+        .expect("a window");
+    assert_eq!(grids.len(), 1);
+    assert!(text.contains("segment 00:01-00:03"), "{text}");
+    let (_, hint) = text
+        .split_once("call again with ")
+        .expect("transcription hint");
+    let call: Value = serde_json::Deserializer::from_str(hint)
+        .into_iter()
+        .next()
+        .expect("a call")
+        .expect("JSON");
+    assert_eq!(call["source"], json!(talk.media));
+    let reply = server
+        .video(&talk.media, call)
+        .expect("the suggested call works");
+    let body: Value = serde_json::from_str(&reply).expect("transcript");
+    assert_eq!(body["transcript"], "00:01 hello");
+
+    let watch = |args: &[&str]| {
+        let out = host.home.join("out");
+        host.cli(
+            &[&["watch", "-o", out.to_str().expect("utf-8")], args].concat(),
+            &talk.media,
+        )
+    };
+    let all = watch(&["--strategy", "adaptive"]);
+    assert!(all.status.success(), "{all:?}");
+    let whole: Value = serde_json::from_slice(&all.stdout).expect("metadata");
+    assert_eq!(whole["duration"], 4.0);
+    assert_eq!(whole["grids"][0]["subtitles"], "00:01 hello");
+    let clip = watch(&["--from", "-2", "--look", "read_text"]);
+    assert!(clip.status.success(), "{clip:?}");
+    let window: Value = serde_json::from_slice(&clip.stdout).expect("metadata");
+    assert_eq!(window["range"], json!([2.0, 4.0]));
+    assert_eq!(window["settings"]["quality"], "high");
+    assert_eq!(host.uploads(), 1);
+
+    let invalid = watch(&["--from", "-2", "--strategy", "keyframes"]);
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("strategy"),
+        "{invalid:?}"
+    );
+}
+
+#[test]
 fn a_video_without_speech_stays_viewable_and_is_transcribed_once() {
     let Some(talk) = fixtures::h264_talk(4.0) else {
         return;
