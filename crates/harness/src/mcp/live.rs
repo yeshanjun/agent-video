@@ -34,11 +34,6 @@ const TITLE_BYTES: usize = 200;
 /// Shorter holes, in seconds, are not worth a word.
 const SMALLEST_HOLE: f64 = 1.0;
 
-/// What every view of a path says when its snapshot is gone.
-const REPLACED: &str = "a part of a live stream was captured to this path, but another file has \
-     taken its place since, so its title and times do not hold. Nothing was captured again: that \
-     takes a call with the URL of the stream";
-
 /// What this process knows of a finished capture.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -176,20 +171,27 @@ pub(super) fn key(path: &str) -> DownloadKey {
     }
 }
 
-/// The finished capture that `path` names, if this process made it and its file
-/// is still there, and what every view of the path says.
-pub(super) fn known(path: &str, deps: &ServerDeps) -> (Option<Snapshot>, Vec<String>) {
+/// The finished capture that `path` names, if this process made it. Refuses a
+/// path whose file is gone or another one by now: the call is about the
+/// capture, and must not show or upload something else.
+pub(super) fn known(path: &str, deps: &ServerDeps) -> Result<Option<Snapshot>, Fault> {
     let snapshots = deps.snapshots.lock().expect("snapshots poisoned");
     let Some(snapshot) = snapshots.get(&SourceId::from_spelling(path)).cloned() else {
-        return (None, Vec::new());
+        return Ok(None);
     };
     drop(snapshots);
-    if fingerprint_file(&snapshot.path).is_ok_and(|now| now.id == snapshot.id) {
-        let notices = snapshot.notices();
-        return (Some(snapshot), notices);
-    }
-    let replaced = Path::new(path).exists().then(|| REPLACED.to_string());
-    (None, replaced.into_iter().collect())
+    let why = match fingerprint_file(&snapshot.path) {
+        Ok(now) if now.id == snapshot.id => return Ok(Some(snapshot)),
+        Ok(_) => "another file has taken its place since. To look at that file, copy it to \
+                  another path and call with that"
+            .to_string(),
+        Err(e) => format!("it was evicted from the cache, moved or deleted, or it is locked: {e}"),
+    };
+    Err(Fault::bad_input(format!(
+        "a part of a live stream was captured to {}, but {why}. To capture a new part, call with \
+         the URL of the stream",
+        snapshot.path.display()
+    )))
 }
 
 /// Start the capture that `args` asks of a live URL. Everything that can be

@@ -51,13 +51,23 @@ frames, subtitles, and any notices — followed by one image block per grid.
 Two notices are about time:
 
 - **More grids than fit** in `budget.max_response_bytes`: the last ones are
-  dropped, and the notice names the `from` of the next page. It lies a second
-  or so before the end of the grids given, because a subtitle can lie between
-  two grids. So two pages can repeat a frame or a subtitle.
+  dropped, and the notice names the `from` of the next page. That is one second
+  before the first dropped picture, because times are given to the nearest
+  second. It is always later than the `from` of this page, so the pages come to
+  an end, and two pages can repeat a frame or a subtitle. What the next page
+  cannot show is in this answer:
+  - A subtitle of a dropped grid that begins before the next page is in the
+    text, under `[dropped grids]`.
+  - A dropped picture that begins where this page begins, such as a still
+    beside the grid of the same time, can be on no later page. The notice says so
+    and names the `from` and `until` that show it. When only such pictures were
+    dropped, there is no next page.
 - **A quiet end:** the last frame shown is more than a third of the window, and
   more than 5 s, before the end of it. Frames that look like earlier ones are
   left out under every `look` and `strategy`, so a small change, such as new
   text, can be missing there. The notice names the call that shows the last 2 s.
+  It is there for a `raw` run too, `extract` included, whose `--range` is held
+  against the length of the video like `from` and `until`.
 
 A view of a URL says that it comes from the analysis copy, and how large that
 copy is. Grids and audio carry that as a notice; `transcript` carries it in
@@ -82,10 +92,18 @@ A transcription has three results, and only the first two are cached:
   a line gives an empty `transcript`.
 - **No speech:** `transcript` is empty and `guidance` says "No speech found". It
   is no subtitle source, and no answer recommends another transcription. An
-  empty transcript file of an older version counts as this.
+  empty transcript file, also one of an older version, is this and nothing else
+  is.
 - **Failure:** the call is `failed`. This includes a reply of the API with text
-  but without timed segments, which is `environment`: the endpoint does not
-  support `verbose_json`.
+  but without one segment whose times leave a subtitle after clipping to the
+  sound and rounding. That is `environment`: the endpoint does not support
+  `verbose_json`.
+
+A cached transcript that is there but cannot be read is `environment` and names
+the file; the sound is not sent again. A grid or plan answer goes on without it
+and says so. A file with content but without a subtitle is damaged, and the next
+call transcribes again. Nothing is sent when the media was replaced during the
+call: that is `bad_input`.
 
 ### The audio clip
 
@@ -174,10 +192,11 @@ on the URL captures anew. A call with the path always reads the same snapshot.
   each view, or in `started_at` and `ended_at` of `saved`. A capture takes whole
   segments, so it can be some seconds longer than the window. In the snapshot
   `from` and `until` count from its start. Every call on the path tells the
-  times again while the server runs. Once another file has taken the path, its
-  answers say that instead, without the times, and nothing is captured again. A
-  view that fails after the capture, such as `want: "audio"` on a stream without
-  sound, names the path and the times too.
+  times again while the server runs. Once the file is gone or another one has
+  taken the path, every call on it is `bad_input` with the reason, whatever it
+  wants, before anything is shown, sent or captured. A view that fails after the
+  capture, such as `want: "audio"` on a stream without sound, names the path and
+  the times too.
 - **Holes.** 00:00 of the file is its UTC start, and a time in the file added to
   it is the UTC time. The file starts with its first picture; sound before it is
   left out. A part that is missing stays a hole, so nothing behind it

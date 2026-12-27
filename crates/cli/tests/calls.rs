@@ -210,11 +210,16 @@ fn a_transcription_that_failed_is_not_cached() {
     };
     let host = Host::new("no-segments", "");
     let mut server = host.server();
-    for reply in [
+    let replies = [
         r#"{"text":"real speech"}"#,
         r#"{"text":"real speech","segments":[]}"#,
         "{}",
-    ] {
+        // Times that leave nothing after rounding, or lie past the sound.
+        r#"{"text":"hello","segments":[{"text":"hello","start":1,"end":1}]}"#,
+        r#"{"segments":[{"text":"hello","start":1.001,"end":1.004}]}"#,
+        r#"{"text":"hello","segments":[{"text":"hello","start":100,"end":101}]}"#,
+    ];
+    for reply in replies {
         host.answer_with(reply);
         let error = server.video(&talk.media, json!({"want": "transcript"}));
         let error = error.expect_err("text without times is no transcript");
@@ -223,7 +228,8 @@ fn a_transcription_that_failed_is_not_cached() {
     host.answer_with(SPEECH);
     let answer = server.video(&talk.media, json!({"want": "transcript"}));
     assert!(answer.expect("a transcript").contains("00:01 hello"));
-    assert_eq!(host.uploads(), 4, "no failure left a transcript behind");
+    let uploads = replies.len() + 1;
+    assert_eq!(host.uploads(), uploads, "no failure left a transcript");
     let grids = server
         .video(
             &talk.media,
@@ -231,6 +237,64 @@ fn a_transcription_that_failed_is_not_cached() {
         )
         .expect("grids");
     assert!(grids.contains("00:01 hello"), "{grids}");
+}
+
+#[test]
+fn a_cached_transcript_is_sent_again_only_when_it_is_damaged() {
+    let Some(talk) = fixtures::h264_talk(4.0) else {
+        return;
+    };
+    let host = Host::new("cached", "");
+    host.answer_with(SPEECH);
+    let mut server = host.server();
+    let ask = json!({"want": "transcript"});
+    server.video(&talk.media, ask.clone()).expect("speech");
+    let dir = host.home.join("cache/agent-video/transcripts");
+    let entries = std::fs::read_dir(dir).expect("transcripts");
+    let cached: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    let [cached] = &cached[..] else {
+        panic!("one transcript: {cached:?}");
+    };
+    let name = cached.file_name().and_then(|n| n.to_str()).expect("name");
+
+    // A directory in its place cannot be read, whoever runs the test.
+    std::fs::remove_file(cached).expect("clear");
+    std::fs::create_dir(cached).expect("unreadable entry");
+    let error = server.video(&talk.media, ask.clone());
+    let error = error.expect_err("it cannot be read");
+    assert!(
+        error.contains(name) && error.contains("environment"),
+        "{error}"
+    );
+    let run = host.cli(&["transcript"], &talk.media);
+    assert!(!run.status.success(), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains(name));
+    for args in [
+        json!({"raw": "extract --range 0-4 --max-edge 512"}),
+        json!({"want": "plan"}),
+    ] {
+        let view = server.video(&talk.media, args).expect("a view goes on");
+        assert!(view.contains(name), "{view}");
+        assert!(
+            !view.contains("generate a whisper"),
+            "no such offer: {view}"
+        );
+    }
+    assert_eq!(host.uploads(), 1, "what cannot be read is not sent again");
+    std::fs::remove_dir(cached).expect("clear");
+
+    std::fs::write(cached, "1\n00:00:01,0").expect("damage it");
+    let answer = server.video(&talk.media, ask.clone());
+    assert!(answer.expect("speech").contains("00:01 hello"));
+    assert_eq!(host.uploads(), 2);
+
+    // What an older version wrote for silence.
+    std::fs::write(cached, "").expect("silence");
+    let answer = server.video(&talk.media, ask);
+    assert!(answer.expect("an answer").contains("No speech found"));
+    let run = host.cli(&["transcript"], &talk.media);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(host.uploads(), 2);
 }
 
 #[test]
@@ -247,6 +311,13 @@ fn the_cli_checks_the_window_before_it_uploads() {
     ] {
         let run = host.cli(&[&["transcript"], window].concat(), &talk.media);
         assert_eq!(run.status.code(), Some(1), "{run:?}");
+    }
+    let mut server = host.server();
+    for window in [json!({"from": 100}), json!({"from": 3, "until": 1})] {
+        let mut args = window.clone();
+        args["want"] = json!("transcript");
+        let error = server.video(&talk.media, args);
+        assert!(error.expect_err("a bad window").contains("bad_input"));
     }
     assert_eq!(
         host.uploads(),
@@ -288,6 +359,7 @@ fn the_pages_of_a_long_answer_hold_every_subtitle() {
     let args = json!({"raw":"process --chunk-seconds 8 --max-edge 768 --base-fps 1"});
     let first = server.video(&media, args).expect("two grids, one fits");
     assert!(!first.contains("last frame shown"), "{first}");
+    assert!(!first.contains("no later page"), "{first}");
     let from = first
         .split_once("Call again with from: ")
         .and_then(|(_, rest)| rest.split_whitespace().next())
@@ -319,6 +391,23 @@ fn an_answer_that_ends_early_says_how_to_check_the_end() {
     let text = grids(&still.media, json!({"raw":"process --max-edge 512"}));
     assert!(text.contains("call again with only from: -2."), "{text}");
     let part = grids(&still.media, json!({"until": 17}));
+    assert!(part.contains("only from: 00:15, until: 00:17."), "{part}");
+
+    // `extract` names its own window; one past the end stops at the end.
+    let whole = grids(
+        &still.media,
+        json!({"raw":"extract --range 0-18 --max-edge 512"}),
+    );
+    assert!(whole.contains("only from: -2."), "{whole}");
+    let past = grids(
+        &still.media,
+        json!({"raw":"extract --range 0-99 --max-edge 512"}),
+    );
+    assert!(past.contains("this window goes on to 00:18"), "{past}");
+    let part = grids(
+        &still.media,
+        json!({"raw":"extract --range 0-17 --max-edge 512"}),
+    );
     assert!(part.contains("only from: 00:15, until: 00:17."), "{part}");
 
     // The held picture is one entry for its whole stretch.

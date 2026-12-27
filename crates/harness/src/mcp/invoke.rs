@@ -19,7 +19,7 @@ use crate::plan::{Run, Sink, plan_response};
 use crate::schema::{ProbeSummary, VideoBody};
 use crate::sound;
 use crate::time::Window;
-use crate::transcribe::{self, Transcript, find_transcript, render_transcript};
+use crate::transcribe::{self, Transcript, find_or_transcribe, find_transcript, render_transcript};
 use agent_video_core::types::format_ts;
 
 // ── core invocation ──
@@ -47,9 +47,11 @@ pub(super) fn run_invocation(
         let transcript_id = transcript_id_for(content, deps);
         let key = (content.clone(), transcript_id.clone());
         match deps.transcriptions.admit_within(key, deps.transcribe_wait) {
-            Some(_hold) => {
-                find_transcript(&deps.cache, content, &transcript_id).and_then(Transcript::subtitle)
-            }
+            // One that cannot be read is in the notices of the view.
+            Some(_hold) => find_transcript(&deps.cache, content, &transcript_id)
+                .ok()
+                .flatten()
+                .and_then(Transcript::subtitle),
             None => {
                 transcript_in_flight = true;
                 None
@@ -111,8 +113,7 @@ pub(super) fn transcribe_flow(
     // content.
     let prompt = effective_prompt_for(content, deps);
     let transcript_id = transcribe::transcript_id(&deps.config, &prompt);
-    let mut decoded_end_seconds: Option<f64> = None;
-    let found = {
+    let (found, done) = {
         // Single-flight per transcript (content × recipe): the cache check
         // and the whisper run share one keyed critical section, so a
         // concurrent transcribe for the same content blocks here and then
@@ -133,26 +134,14 @@ pub(super) fn transcribe_flow(
                  cache when it finishes — repeat this call to adopt it (or to wait again)",
             ));
         };
-        let cached = || find_transcript(&deps.cache, content, &transcript_id);
-        if let Some(found) = cached() {
-            found
-        } else {
-            let out = deps.cache.transcript_path(content, &transcript_id);
+        find_or_transcribe(&deps.cache, media, content, &transcript_id, |out| {
             let mut step = 0.0f64;
-            let outcome =
-                deps.whisper
-                    .transcribe(&deps.config, media, &out, &prompt, &mut |message| {
-                        step += 1.0;
-                        notify(step, None, message.to_string());
-                    })?;
-            decoded_end_seconds = Some(outcome.decoded_end_seconds);
-            cached().ok_or_else(|| {
-                Fault::transient(
-                    "the transcript was evicted by a concurrent cache sweep just as it was \
-                     being read back — repeat this call to regenerate it",
-                )
-            })?
-        }
+            deps.whisper
+                .transcribe(&deps.config, media, out, &prompt, &mut |message| {
+                    step += 1.0;
+                    notify(step, None, message.to_string());
+                })
+        })?
     };
     let (transcript, outcome) = match &found {
         Transcript::Speech { srt, .. } => (
@@ -166,7 +155,8 @@ pub(super) fn transcribe_flow(
         ),
     };
     // Coverage is measured before VAD; sparse speech is not truncated audio.
-    let truncation_note = decoded_end_seconds
+    let truncation_note = done
+        .map(|done| done.decoded_end_seconds)
         .filter(|&a| crate::probe::materially_truncated(a, probe.duration))
         .map(|a| {
             format!(

@@ -15,7 +15,7 @@ use super::deps::{Notifier, ServerDeps};
 use super::download::{Obtained, obtain, wait_out};
 use super::invoke::{audio_flow, run_invocation, transcribe_flow};
 use super::live::{self, Snapshot};
-use super::probe_cache::{lacks_transcript, probe_media};
+use super::probe_cache::{cached_transcript, probe_media};
 use super::wire::{
     capture_message, coerce_args, failed, foreign_scheme, guidance_notes, is_url, json_result,
     pending_capture, pending_result,
@@ -111,7 +111,8 @@ fn local(
     {
         return Ok(pending_capture(&pace, args));
     }
-    let (snapshot, notes) = live::known(source, deps);
+    let snapshot = live::known(source, deps)?;
+    let notes = snapshot.as_ref().map_or_else(Vec::new, Snapshot::notices);
     // A failed view does not lose the capture: the past cannot be captured again.
     let keep = |mut fault: Fault| {
         for note in &notes {
@@ -283,6 +284,11 @@ fn view(
 ) -> Result<CallToolResult, Fault> {
     let (probe, content) = probe_media(media, deps)?;
     let mut notices = origin(&probe);
+    let transcript = cached_transcript(&content, deps);
+    if let (Err(fault), Intent::Plan | Intent::Grid(_) | Intent::Raw(_)) = (&transcript, intent) {
+        notices.push(fault.message.clone());
+    }
+    let lacks_transcript = probe.subtitles.is_empty() && matches!(transcript, Ok(None));
     let run = match intent {
         Intent::File { .. } => {
             return Err(Fault::bad_input(format!(
@@ -292,7 +298,7 @@ fn view(
         Intent::Plan => {
             let mut plan = plan_response(source, &probe, &deps.config);
             plan.guidance.insert_str(0, &guidance_notes(&notices));
-            if lacks_transcript(&probe, &content, deps) {
+            if lacks_transcript {
                 offer_transcription(source, &mut plan, deps);
             }
             return Ok(json_result(&VideoBody::Plan(plan)));
@@ -310,7 +316,7 @@ fn view(
         Intent::Grid(grid) => decide(grid, &probe, &deps.config)?,
         Intent::Raw(raw) => decide_raw(raw.clone(), &probe, &deps.config)?,
     };
-    if deps.whisper.available(&deps.config) && lacks_transcript(&probe, &content, deps) {
+    if deps.whisper.available(&deps.config) && lacks_transcript {
         notices.push(format!(
             "no subtitles found for this source — call again with {} to generate a whisper \
              transcript; it then rides along with every grid",
@@ -931,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_snapshot_loses_its_times_from_the_first_call_on() {
+    fn a_replaced_snapshot_is_refused_for_every_view_before_any_work() {
         for args in [
             json!({"source": URL}),
             json!({"source": URL, "want": "file"}),
@@ -943,18 +949,22 @@ mod tests {
             let path = next["source"].as_str().expect("path");
             std::fs::write(path, b"another file").expect("somebody replaced it");
 
+            // The first call still has the job of the capture to wait for.
             for _ in 0..2 {
-                let result = settle(&env, &next);
-                assert_eq!(result.is_error == Some(true), next["want"] == "file");
-                let text = text_of(&result);
-                assert!(text.contains("another file has taken its place"), "{text}");
-                assert!(!text.contains("2026-12-26T"), "{text}");
+                assert_refused(&settle(&env, &next), "another file has taken its place");
             }
-            let whole = call(&env, json!({"source": path}));
-            assert_grids(&whole);
-            assert!(!text_of(&whole).contains("2026-12-26T"));
+            let refuse_all = |part: &str| {
+                for want in crate::schema::Want::ALL {
+                    let refused = call(&env, json!({"source": path, "want": want}));
+                    assert_refused(&refused, part);
+                }
+                assert_refused(&call(&env, json!({"source": path, "raw": "process"})), part);
+            };
+            refuse_all("another file has taken its place");
             std::fs::remove_file(path).expect("and removed it");
-            assert_eq!(body_of(&call(&env, next))["kind"], "bad_input");
+            refuse_all("moved or deleted");
+            assert_eq!(*env.whisper.calls.lock().expect("calls"), 0);
+            assert!(env.core.calls.lock().expect("calls").is_empty());
             assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 1);
         }
     }

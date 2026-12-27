@@ -198,14 +198,12 @@ fn split(tokens: &[String], timestamps: Option<&[f32]>, offset: f64, span_end: f
 /// reader has to skip, and a cue with no text has nothing to say.
 fn one_cue(text: String, start: f64, end: f64) -> Option<Cue> {
     let text = text.trim().to_string();
-    if text.is_empty() || end <= start {
-        return None;
-    }
-    Some(Cue {
+    let cue = Cue {
         start_cs: (start * 100.0).round() as i64,
-        end_cs: (end.max(start) * 100.0).round() as i64,
+        end_cs: (end * 100.0).round() as i64,
         text,
-    })
+    };
+    cue.survives_srt().then_some(cue)
 }
 
 /// SenseVoice emits SentencePiece pieces: `▁` marks a word boundary in

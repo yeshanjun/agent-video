@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Disk cache under `paths.cache`.
 //!
-//! `downloads/` holds analysis rips (LRU by size), `probe/` holds probe
-//! documents and `transcripts/` whisper output (both evicted by age);
-//! mtime is the LRU clock, disk is the index — no manifest to corrupt.
+//! `downloads/` holds analysis rips (LRU by size, whole keys at a time),
+//! `probe/` holds probe documents and `transcripts/` whisper output (both
+//! evicted by age); mtime is the LRU clock, disk is the index — no manifest to
+//! corrupt.
 //! Staging names — what the sweep must spare or collect — are classified
 //! by [`naming`]'s predicates, the same module the writers construct them
 //! from.
@@ -11,6 +12,8 @@
 pub mod naming;
 pub mod source;
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
 use std::io::ErrorKind;
@@ -42,6 +45,20 @@ pub const SUBTITLE_EXTS: [&str; 3] = ["srt", "ass", "vtt"];
 /// passing for media.
 pub fn note_name(key: &RipKey) -> String {
     format!("{key}.note.txt")
+}
+
+/// The download key of a file name in `downloads/`. Keys hold no dot, so the
+/// files of a key are the ones with the same name up to the first.
+fn key_of(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
+}
+
+/// Whether a file name in `downloads/` is the media of its key: one extension,
+/// which is none of [`SUBTITLE_EXTS`]. Notes and partial files have more dots.
+fn is_media(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(_, ext)| {
+        !ext.is_empty() && !ext.contains('.') && !SUBTITLE_EXTS.contains(&ext)
+    })
 }
 
 /// Disk cache rooted at `paths.cache`; all methods create dirs lazily.
@@ -160,8 +177,10 @@ impl Cache {
             .join(format!("{fingerprint}.{transcript_id}.srt"))
     }
 
-    /// Locate a finished transcript for this content × recipe; hits refresh
-    /// the transcript's age clock. Its title sidecar — the input its id
+    /// Read the file of a finished transcript for this content × recipe,
+    /// `None` when there is none; hits refresh the transcript's age clock. A
+    /// file that is there but cannot be read is an error, not a miss: a miss
+    /// costs an upload. Its title sidecar — the input its id
     /// derives from — needs no bump here: the sweep itself never expires
     /// a sidecar while a transcript for its content lives ([`Cache::evict`]),
     /// so no read path can reopen the sidecar-gone-transcript-alive window.
@@ -169,13 +188,15 @@ impl Cache {
         &self,
         fingerprint: &ContentId,
         transcript_id: &TranscriptId,
-    ) -> Option<PathBuf> {
+    ) -> std::io::Result<Option<Vec<u8>>> {
         let p = self.transcript_path(fingerprint, transcript_id);
-        if p.is_file() {
-            touch(&p);
-            Some(p)
-        } else {
-            None
+        match fs::read(&p) {
+            Ok(bytes) => {
+                touch(&p);
+                Ok(Some(bytes))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -188,38 +209,26 @@ impl Cache {
     }
 
     /// Locate the finished media download for a URL key; hits refresh the
-    /// LRU clock.
+    /// LRU clock of the key, subtitles and note included ([`Cache::evict`]).
     ///
-    /// A key's media file is `{key}.{ext}` with one dot-free extension
-    /// outside [`SUBTITLE_EXTS`]. Partial files and notes carry extra dots and
-    /// are excluded by shape. When containers differ (`k.mp4` beside `k.webm`),
-    /// the newest mtime wins and the touch keeps it winning.
-    ///
-    /// A hit also refreshes the key's subtitle sidecars, which grids read
-    /// alongside the media, and its note; otherwise budget pressure
-    /// would evict them from under a hot rip.
+    /// When containers differ (`k.mp4` beside `k.webm`), the newest mtime wins
+    /// and the touch keeps it winning.
     pub fn find_download(&self, key: &RipKey) -> Option<PathBuf> {
         let entries = fs::read_dir(&self.downloads_dir).ok()?;
-        let prefix = format!("{key}.");
+        let key = key.to_string();
         let (_, p) = entries
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name();
-                let ext = name.to_str()?.strip_prefix(&prefix)?;
-                let is_media =
-                    !ext.is_empty() && !ext.contains('.') && !SUBTITLE_EXTS.contains(&ext);
+                let name = name.to_str()?;
                 let meta = entry.metadata().ok()?;
-                (is_media && meta.is_file()).then(|| {
+                (key_of(name) == key && is_media(name) && meta.is_file()).then(|| {
                     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                     (mtime, entry.path())
                 })
             })
             .max()?;
         touch(&p);
-        for ext in SUBTITLE_EXTS {
-            touch(&self.downloads_dir.join(format!("{prefix}{ext}")));
-        }
-        touch(&self.downloads_dir.join(note_name(key)));
         Some(p)
     }
 
@@ -241,12 +250,17 @@ impl Cache {
 
     // ── eviction ──
 
-    /// Evict downloads down to `max_bytes` (oldest first, sparing in-flight
+    /// Evict downloads down to `max_bytes` (oldest key first, sparing in-flight
     /// `.part` files and anything younger than [`EVICT_GRACE`]), drop probe
     /// documents / transcripts past [`PROBE_MAX_AGE`] — except a title
     /// sidecar whose content still has a living transcript, since the
     /// transcript's cache id derives from it — and clear staging files and
     /// directories abandoned by crashed writers; returns removed paths.
+    ///
+    /// The files of one download key (media, subtitles, note) go together: the
+    /// newest of their clocks is the clock of all. The media goes first and its
+    /// siblings only after it, the reverse of a publication, so a copy that is
+    /// there never lacks what its answers have to say.
     ///
     /// Every LRU/age removal goes through the mtime recheck
     /// (`remove_if_unbumped`): a concurrent process's cache hit between
@@ -268,22 +282,44 @@ impl Cache {
                 naming::is_part_file(&n) || naming::is_staging_dir(&n)
             })
         };
-        let mut downloads = list_with_stats(&self.downloads_dir);
-        downloads.retain(|f| !is_in_flight(f));
-        let mut total: u64 = downloads.iter().map(|f| f.size).sum();
-        downloads.sort_by_key(|f| f.mtime);
-        for f in &downloads {
+        let file_name = |f: &Stat| f.path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let mut total: u64 = 0;
+        let mut downloads: HashMap<String, Vec<Stat>> = HashMap::new();
+        for f in list_with_stats(&self.downloads_dir) {
+            if !is_in_flight(&f)
+                && let Some(name) = file_name(&f)
+            {
+                total += f.size;
+                let key = key_of(&name).to_string();
+                downloads.entry(key).or_default().push(f);
+            }
+        }
+        let mut downloads: Vec<(SystemTime, Vec<Stat>)> = downloads
+            .into_values()
+            .filter_map(|files| Some((files.iter().map(|f| f.mtime).max()?, files)))
+            .collect();
+        downloads.sort_by_key(|(clock, _)| *clock);
+        for (clock, mut files) in downloads {
             if total <= self.max_bytes.get() {
                 break;
             }
-            let fresh = now
-                .duration_since(f.mtime)
-                .is_ok_and(|age| age < EVICT_GRACE);
-            if fresh || !remove_if_unbumped(f) {
+            if now.duration_since(clock).is_ok_and(|age| age < EVICT_GRACE) {
                 continue;
             }
-            total -= f.size;
-            removed.push(f.path.clone());
+            // Media first, and of these the one that a hit touches.
+            files.sort_by_key(|f| {
+                let media = file_name(f).is_some_and(|name| is_media(&name));
+                (!media, Reverse(f.mtime))
+            });
+            for f in files {
+                // In use since the listing, or it cannot be deleted: then the
+                // rest stays with it.
+                if !remove_if_unbumped(&f) {
+                    break;
+                }
+                total -= f.size;
+                removed.push(f.path);
+            }
         }
 
         // Age sweep, transcripts first: a transcript that dies here frees
@@ -296,7 +332,6 @@ impl Cache {
             now.duration_since(f.mtime)
                 .is_ok_and(|age| age > PROBE_MAX_AGE)
         };
-        let file_name = |f: &Stat| f.path.file_name().map(|n| n.to_string_lossy().into_owned());
         let mut living_transcripts = Vec::new();
         for f in list_with_stats(&self.transcripts_dir) {
             let Some(name) = file_name(&f) else { continue };
@@ -549,34 +584,49 @@ mod tests {
     }
 
     #[test]
-    fn find_download_moves_sidecar_clocks_with_the_media() {
-        // A grid served from this hit reads the sidecars too: their LRU
-        // clock must move with the media's, or budget pressure evicts the
-        // subtitles out from under a hot rip.
-        let (cache, _dir) = cache(1024);
-        let dir = cache.ensure_downloads_dir().expect("mkdir").to_path_buf();
-        let media = dir.join("k1.mp4");
-        let srt = dir.join("k1.srt");
-        let vtt = dir.join("k1.vtt");
-        let note = dir.join("k1.note.txt");
-        let foreign = dir.join("k2.srt");
-        let past = SystemTime::now() - Duration::from_secs(3600);
-        for p in [&media, &srt, &vtt, &note, &foreign] {
-            std::fs::write(p, b"x").expect("write");
-            File::options()
-                .append(true)
-                .open(p)
-                .and_then(|f| f.set_modified(past))
-                .expect("age the file");
-        }
+    fn a_download_and_its_sidecars_are_evicted_together() {
+        // Every answer from the media needs the sidecars too: the subtitles
+        // for the grids, and the note for what it must say.
+        type Hit = fn(&Cache, &Path);
+        let hits: [Option<Hit>; 3] = [
+            None,
+            Some(|cache, _| {
+                cache.find_download(&RipKey::fixture("k1")).expect("hit");
+            }),
+            Some(|cache, media| assert!(cache.touch_download(media))),
+        ];
+        for hit in hits {
+            let (cache, _dir) = cache(4);
+            let dir = cache.ensure_downloads_dir().expect("mkdir").to_path_buf();
+            let aged = |name: &str, minutes: u64| {
+                let path = dir.join(name);
+                std::fs::write(&path, b"x").expect("write");
+                File::options()
+                    .append(true)
+                    .open(&path)
+                    .and_then(|f| {
+                        f.set_modified(SystemTime::now() - Duration::from_secs(minutes * 60))
+                    })
+                    .expect("age the file");
+                path
+            };
+            let used = [("k1.mp4", 90), ("k1.srt", 91), ("k1.note.txt", 92)];
+            let used = used.map(|(name, minutes)| aged(name, minutes));
+            // Newer than the files above, but nobody uses it.
+            let other = [("k2.mp4", 60), ("k2.srt", 61)];
+            let other = other.map(|(name, minutes)| aged(name, minutes));
+            if let Some(hit) = hit {
+                hit(&cache, &used[0]);
+            }
 
-        cache.find_download(&RipKey::fixture("k1")).expect("hit");
-
-        let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).expect("mtime");
-        for p in [&media, &srt, &vtt, &note] {
-            assert!(mtime(p) > past, "{} clock moved with the hit", p.display());
+            let removed = cache.evict(SystemTime::now());
+            let gone = if hit.is_some() { &other[..] } else { &used[..] };
+            assert_eq!(removed.first(), gone.first(), "the media goes first");
+            assert_eq!(removed.len(), gone.len(), "one key is enough");
+            for path in used.iter().chain(&other) {
+                assert_eq!(path.exists(), !gone.contains(path), "{}", path.display());
+            }
         }
-        assert_eq!(mtime(&foreign), past, "another key's sidecar is left alone");
     }
 
     #[test]
@@ -608,11 +658,15 @@ mod tests {
         std::fs::write(&p, b"cues").expect("write");
 
         assert_eq!(
-            cache.find_transcript(&ContentId::new("fp"), &TranscriptId::fixture("medium")),
-            Some(p)
+            cache
+                .find_transcript(&ContentId::new("fp"), &TranscriptId::fixture("medium"))
+                .expect("readable"),
+            Some(b"cues".to_vec())
         );
         assert_eq!(
-            cache.find_transcript(&ContentId::new("fp"), &TranscriptId::fixture("large-v3")),
+            cache
+                .find_transcript(&ContentId::new("fp"), &TranscriptId::fixture("large-v3"))
+                .expect("a miss"),
             None,
             "one model's transcript must not answer for another"
         );

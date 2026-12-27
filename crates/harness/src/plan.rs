@@ -17,6 +17,7 @@ use super::schema::{
 use super::time::{ArgError, Window, resolve_window};
 use agent_video_core::pipeline::chunk_count;
 use agent_video_core::types::{LayoutKind, format_ts};
+use agent_video_core::wire::Grid;
 
 /// Output sink for a core run.
 #[derive(Debug, Clone, PartialEq)]
@@ -212,9 +213,8 @@ impl std::fmt::Display for ExtractRange {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Run {
     pub invocation: CoreInvocation,
-    /// The window the grids cover; `None` for a raw `extract`, whose range
-    /// stays in its own flags.
-    pub window: Option<Window>,
+    /// The window the grids cover.
+    pub window: Window,
     pub notices: Vec<String>,
 }
 
@@ -235,7 +235,7 @@ pub fn decide(grid: &GridSpec<'_>, probe: &ProbeSummary, cfg: &Config) -> Result
                 },
                 subtitle: None,
             },
-            window: Some(window),
+            window,
             notices,
         });
     }
@@ -253,7 +253,7 @@ pub fn decide(grid: &GridSpec<'_>, probe: &ProbeSummary, cfg: &Config) -> Result
     }
     Ok(Run {
         invocation: process_invocation(look, grid.strategy, widened, window),
-        window: Some(window),
+        window,
         notices,
     })
 }
@@ -279,8 +279,8 @@ fn fitting_chunk_seconds(window: Window, max: u32) -> u32 {
 /// Hold a raw run against the chunk ceiling. Its own flags decide its shape,
 /// so one past the ceiling is refused instead of widened.
 pub fn decide_raw(raw: RawInvocation, probe: &ProbeSummary, cfg: &Config) -> Result<Run, ArgError> {
-    let window = if raw.subcommand == RawSubcommand::Process {
-        let (window, _) = resolve_window(raw.from.as_ref(), raw.until.as_ref(), probe.duration)?;
+    let (window, _) = resolve_window(raw.from.as_ref(), raw.until.as_ref(), probe.duration)?;
+    if raw.subcommand == RawSubcommand::Process {
         let chunks = chunks_in(window, raw.chunk_seconds);
         let max = cfg.budget.max.get();
         if chunks > max {
@@ -291,10 +291,7 @@ pub fn decide_raw(raw: RawInvocation, probe: &ProbeSummary, cfg: &Config) -> Res
                 fitting_chunk_seconds(window, max)
             )));
         }
-        Some(window)
-    } else {
-        None
-    };
+    }
     Ok(Run {
         invocation: CoreInvocation {
             args: CoreArgs::Raw {
@@ -308,18 +305,21 @@ pub fn decide_raw(raw: RawInvocation, probe: &ProbeSummary, cfg: &Config) -> Res
     })
 }
 
+/// The time of the last picture of a grid. A static entry covers its whole
+/// stretch with the first frame of it.
+pub fn last_picture(grid: &Grid) -> f32 {
+    match grid.layout {
+        LayoutKind::Static => grid.time_range.start(),
+        _ => grid.time_range.end(),
+    }
+}
+
 /// Warn about a gap longer than both an adaptive sampling interval (5 s)
 /// and a time slot (about a third of the window on a small grid). Similarity
 /// is one possible cause; a strategy can also miss or skip black frames.
-pub fn quiet_end(window: Option<Window>, meta: &CoreDocument) -> Option<String> {
+pub fn quiet_end(window: Window, meta: &CoreDocument) -> Option<String> {
     const END_SECONDS: f64 = 2.0;
-    let window = window?;
-    // A static entry covers its whole stretch with the first frame of it.
-    let shown = meta.grids.iter().map(|grid| match grid.layout {
-        LayoutKind::Static => grid.time_range.start(),
-        _ => grid.time_range.end(),
-    });
-    let last = f64::from(shown.reduce(f32::max)?);
+    let last = f64::from(meta.grids.iter().map(last_picture).reduce(f32::max)?);
     let end = window.end();
     if end - last <= (window.span() / 3.0).max(5.0) {
         return None;

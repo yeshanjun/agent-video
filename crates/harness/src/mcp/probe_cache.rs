@@ -126,24 +126,18 @@ pub(super) fn probe_media(
             .into_iter()
             .map(|name| format!("sidecar {name}")),
     );
-    if let Some(Transcript::Speech { .. }) = cached_transcript(&fp.id, deps) {
+    if let Ok(Some(Transcript::Speech { .. })) = cached_transcript(&fp.id, deps) {
         probe.subtitles.push("transcript (whisper)".to_string());
     }
     Ok((probe, fp.id))
 }
 
 /// The finished transcription of this content under today's recipe.
-fn cached_transcript(content: &ContentId, deps: &ServerDeps) -> Option<Transcript> {
-    transcribe::find_transcript(&deps.cache, content, &transcript_id_for(content, deps))
-}
-
-/// Whether a transcription could still give this source its first subtitles.
-pub(super) fn lacks_transcript(
-    probe: &ProbeSummary,
+pub(super) fn cached_transcript(
     content: &ContentId,
     deps: &ServerDeps,
-) -> bool {
-    probe.subtitles.is_empty() && cached_transcript(content, deps).is_none()
+) -> Result<Option<Transcript>, Fault> {
+    transcribe::find_transcript(&deps.cache, content, &transcript_id_for(content, deps))
 }
 
 #[cfg(test)]
@@ -205,7 +199,7 @@ mod tests {
         let bare_id = transcript_id_for(&fp, &env.deps);
         assert_ne!(bare_id, conditioned_id, "the derived identity changed");
         assert!(
-            env.deps.cache.find_transcript(&fp, &bare_id).is_none(),
+            matches!(env.deps.cache.find_transcript(&fp, &bare_id), Ok(None)),
             "the lookup misses cleanly (re-transcribe) — the conditioned \
              transcript must never answer under the bare id"
         );

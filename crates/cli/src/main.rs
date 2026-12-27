@@ -677,7 +677,10 @@ fn run_watch(
         .ok()
         .and_then(|fp| {
             let id = harness::transcribe::transcript_id_for(&cache, &cfg, &fp.id);
-            harness::transcribe::find_transcript(&cache, &fp.id, &id)?.subtitle()
+            harness::transcribe::find_transcript(&cache, &fp.id, &id)
+                .inspect_err(|fault| eprintln!("note: {}", fault.message))
+                .ok()??
+                .subtitle()
         });
 
     let meta = run_core(
@@ -748,7 +751,7 @@ fn run_audio(
 /// `transcript`: the spoken text over a window, cached after the first run.
 fn run_transcript(source: &str, from: Option<String>, until: Option<String>) -> anyhow::Result<()> {
     use harness::schema::TimeValue;
-    use harness::transcribe::{Transcript, find_transcript};
+    use harness::transcribe::Transcript;
 
     let dirs = harness::config::BaseDirs::detect();
     let cfg = harness::config::load_config(&dirs)?;
@@ -778,18 +781,13 @@ fn run_transcript(source: &str, from: Option<String>, until: Option<String>) -> 
     let prompt = harness::transcribe::effective_prompt_for(&cache, &cfg, &fingerprint);
     let id = harness::transcribe::transcript_id(&cfg, &prompt);
 
-    let found = match find_transcript(&cache, &fingerprint, &id) {
-        Some(found) => found,
-        None => {
-            let out = cache.transcript_path(&fingerprint, &id);
-            harness::transcribe::transcribe(&cfg, media, &out, &prompt, &mut |message| {
-                eprintln!("{message}");
-            })
-            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
-            find_transcript(&cache, &fingerprint, &id)
-                .ok_or_else(|| anyhow::anyhow!("transcript vanished after being written"))?
-        }
+    let run = |out: &std::path::Path| {
+        harness::transcribe::transcribe(&cfg, media, out, &prompt, &mut |message| {
+            eprintln!("{message}");
+        })
     };
+    let (found, _) = harness::transcribe::find_or_transcribe(&cache, media, &fingerprint, &id, run)
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
 
     match found {
         Transcript::Speech { srt, .. } => {
