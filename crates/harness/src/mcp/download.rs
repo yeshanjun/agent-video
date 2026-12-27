@@ -129,13 +129,10 @@ pub(super) fn obtain(
             Some(unfinished) => return Ok(Some(unfinished)),
             None => None,
         };
-        // A result can have waited long for its call, and with two waiters only
-        // one is handed it. So what the job left decides, for every call.
-        Ok(landed(source, &key, deps).map(|left| {
-            Obtained::Ready(Downloaded {
-                warning: told.or(left.warning),
-                ..left
-            })
+        // Even the first waiter can arrive after the file was replaced.
+        Ok(landed(source, &key, deps).map(|mut file| {
+            file.warning = told.or(file.warning);
+            Obtained::Ready(file)
         }))
     };
     if let Some(found) = join()? {

@@ -689,9 +689,7 @@ fn run_watch(
     )
     .map_err(|e| anyhow::anyhow!("{}", e.message))?;
 
-    let quiet = run
-        .window
-        .and_then(|window| harness::plan::quiet_end(window, &meta));
+    let quiet = harness::plan::quiet_end(run.window, &meta);
     for notice in run.notices.iter().chain(&quiet) {
         eprintln!("note: {notice}");
     }

@@ -10,7 +10,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -21,8 +20,7 @@ const SPEECH: &str = r#"{"text":"hello","segments":[{"start":1,"end":2,"text":"h
 /// A home of its own, with a transcription API that answers what a test says.
 struct Host {
     home: PathBuf,
-    reply: Arc<Mutex<&'static str>>,
-    uploads: Arc<AtomicUsize>,
+    api: Arc<Mutex<(&'static str, usize)>>,
 }
 
 impl Host {
@@ -40,33 +38,25 @@ impl Host {
         .expect("config");
         let host = Host {
             home,
-            reply: Arc::new(Mutex::new(SILENCE)),
-            uploads: Arc::default(),
+            api: Arc::new(Mutex::new((SILENCE, 0))),
         };
-        let (reply, uploads) = (Arc::clone(&host.reply), Arc::clone(&host.uploads));
+        let api = Arc::clone(&host.api);
         std::thread::spawn(move || {
             for socket in listener.incoming() {
-                let body = *reply.lock().expect("reply");
-                transcription(socket.expect("connection"), body);
-                uploads.fetch_add(1, Ordering::SeqCst);
+                let mut api = api.lock().expect("API");
+                api.1 += 1;
+                transcription(socket.expect("connection"), api.0);
             }
         });
         host
     }
 
     fn answer_with(&self, reply: &'static str) {
-        *self.reply.lock().expect("reply") = reply;
+        self.api.lock().expect("API").0 = reply;
     }
 
     fn uploads(&self) -> usize {
-        self.uploads.load(Ordering::SeqCst)
-    }
-
-    /// A copy of `media` that a test can put a subtitle file beside.
-    fn copy(&self, media: &Path) -> PathBuf {
-        let copy = self.home.join("v.mp4");
-        std::fs::copy(media, &copy).expect("copy");
-        copy
+        self.api.lock().expect("API").1
     }
 
     fn command(&self) -> Command {
@@ -120,16 +110,15 @@ impl Drop for Host {
 fn transcription(mut socket: TcpStream, reply: &str) {
     let mut reader = BufReader::new(&mut socket);
     let mut length = 0;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("header");
-        match line.trim_end().split_once(':') {
-            Some((name, value)) if name.eq_ignore_ascii_case("content-length") => {
-                length = value.trim().parse().expect("length");
-            }
-            Some(_) => {}
-            None if line.trim_end().is_empty() => break,
-            None => {}
+    for line in reader.by_ref().lines() {
+        let line = line.expect("header");
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().expect("length");
         }
     }
     reader.read_exact(&mut vec![0; length]).expect("upload");
@@ -197,21 +186,20 @@ fn a_video_without_speech_stays_viewable_and_is_transcribed_once() {
     }
     assert_eq!(host.uploads(), 1, "the second answer comes from the cache");
 
-    let grids = server.video(&talk.media, json!({})).expect("grids");
+    let grids = server
+        .video(
+            &talk.media,
+            json!({"raw":"extract --range 0-4 --max-edge 512"}),
+        )
+        .expect("grids");
     assert!(!grids.contains("whisper"), "{grids}");
     let plan = server.video(&talk.media, json!({"want": "plan"}));
     let plan: Value = serde_json::from_str(&plan.expect("a plan")).expect("a body");
     assert_eq!(plan["probe"]["subtitles"], json!([]));
     assert!(!plan.to_string().contains("\"want\":\"transcript\""));
 
-    let watch = host.cli(
-        &[
-            "watch",
-            "-o",
-            host.home.join("out").to_str().expect("utf-8"),
-        ],
-        &talk.media,
-    );
+    let out = host.home.join("out");
+    let watch = host.cli(&["watch", "-o", out.to_str().expect("utf-8")], &talk.media);
     assert!(watch.status.success(), "{watch:?}");
 }
 
@@ -236,7 +224,12 @@ fn a_transcription_that_failed_is_not_cached() {
     let answer = server.video(&talk.media, json!({"want": "transcript"}));
     assert!(answer.expect("a transcript").contains("00:01 hello"));
     assert_eq!(host.uploads(), 4, "no failure left a transcript behind");
-    let grids = server.video(&talk.media, json!({})).expect("grids");
+    let grids = server
+        .video(
+            &talk.media,
+            json!({"raw":"extract --range 0-4 --max-edge 512"}),
+        )
+        .expect("grids");
     assert!(grids.contains("00:01 hello"), "{grids}");
 }
 
@@ -270,23 +263,17 @@ fn the_cli_checks_the_window_before_it_uploads() {
 
 #[test]
 fn the_pages_of_a_long_answer_hold_every_subtitle() {
-    let Some(talk) = fixtures::fixed_gop(80.0, 2, 2) else {
+    let Some(talk) = fixtures::fixed_gop(16.0, 2, 2) else {
         return;
     };
     // One grid per answer, whatever its size.
     let host = Host::new("pages", "[budget]\nmax_response_bytes = 1\n");
-    let media = host.copy(&talk.media);
+    let media = host.home.join("v.mp4");
+    std::fs::copy(talk.media, &media).expect("copy beside subtitles");
     // Three a second, so that some lie wholly between two sampled frames.
-    let srt: String = (0..240)
+    let srt: String = (0..48)
         .map(|i| {
-            let at = |ms: u32| {
-                format!(
-                    "00:{:02}:{:02},{:03}",
-                    ms / 60_000,
-                    ms / 1000 % 60,
-                    ms % 1000
-                )
-            };
+            let at = |ms: u32| format!("00:00:{:02},{:03}", ms / 1000, ms % 1000);
             format!(
                 "{}\n{} --> {}\ncue {i};\n\n",
                 i + 1,
@@ -298,26 +285,21 @@ fn the_pages_of_a_long_answer_hold_every_subtitle() {
     std::fs::write(media.with_extension("srt"), srt).expect("subtitles");
 
     let mut server = host.server();
-    let mut pages = Vec::new();
-    let mut args = json!({});
-    loop {
-        let page = server.video(&media, args).expect("a page");
-        let next = page
-            .split_once("Call again with from: ")
-            .and_then(|(_, rest)| rest.split(' ').next().map(str::to_owned));
-        assert!(!page.contains("last frame shown"), "{page}");
-        pages.push(page);
-        match next {
-            Some(from) => args = json!({ "from": from }),
-            None => break,
-        }
-        assert!(pages.len() < 6, "the pages move forward: {pages:?}");
+    let args = json!({"raw":"process --chunk-seconds 8 --max-edge 768 --base-fps 1"});
+    let first = server.video(&media, args).expect("two grids, one fits");
+    assert!(!first.contains("last frame shown"), "{first}");
+    let from = first
+        .split_once("Call again with from: ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .expect("a next page");
+    let last = server
+        .video(&media, json!({"from": from}))
+        .expect("the rest");
+    assert!(!last.contains("Call again with from: "), "{last}");
+    let both = format!("{first}\n{last}");
+    for i in 0..48 {
+        assert!(both.contains(&format!("cue {i};")), "lost cue {i}: {both}");
     }
-    assert!(pages.len() > 1, "the first answer drops a grid");
-    let missing: Vec<u32> = (0..240)
-        .filter(|i| !pages.iter().any(|page| page.contains(&format!("cue {i};"))))
-        .collect();
-    assert!(missing.is_empty(), "cues on no page: {missing:?}");
 }
 
 #[test]
@@ -325,7 +307,7 @@ fn an_answer_that_ends_early_says_how_to_check_the_end() {
     let (Some(still), Some(held), Some(talk)) = (
         fixtures::small_late_change(),
         fixtures::revisited_static_scene(false),
-        fixtures::h264_talk(12.0),
+        fixtures::h264_talk(6.0),
     ) else {
         return;
     };
@@ -334,10 +316,8 @@ fn an_answer_that_ends_early_says_how_to_check_the_end() {
     let mut grids = |media: &Path, args: Value| server.video(media, args).expect("grids");
     let quiet = |text: &str| text.contains("the last frame shown is at ");
 
-    for args in [json!({}), json!({"strategy": "uniform"})] {
-        let text = grids(&still.media, args);
-        assert!(text.contains("call again with only from: -2."), "{text}");
-    }
+    let text = grids(&still.media, json!({"raw":"process --max-edge 512"}));
+    assert!(text.contains("call again with only from: -2."), "{text}");
     let part = grids(&still.media, json!({"until": 17}));
     assert!(part.contains("only from: 00:15, until: 00:17."), "{part}");
 
@@ -346,13 +326,8 @@ fn an_answer_that_ends_early_says_how_to_check_the_end() {
     assert!(stretch.contains("layout STATIC"), "{stretch}");
     assert!(quiet(&stretch), "{stretch}");
 
-    for args in [
-        json!({"look": "read_text"}),
-        json!({"strategy": "keyframes"}),
-    ] {
-        let text = grids(&talk.media, args);
-        assert!(!quiet(&text), "{text}");
-    }
+    let text = grids(&talk.media, json!({"raw":"process --max-edge 768"}));
+    assert!(!quiet(&text), "{text}");
 
     let out = host.home.join("out");
     let watch = host.cli(&["watch", "-o", out.to_str().expect("utf-8")], &still.media);

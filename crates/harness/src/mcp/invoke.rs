@@ -11,7 +11,7 @@ use rmcp::model::CallToolResult;
 
 use super::deps::{Notifier, ServerDeps};
 use super::probe_cache::{effective_prompt_for, transcript_id_for};
-use super::wire::{Wire, json_result};
+use super::wire::{Wire, guidance_notes, json_result};
 use crate::core_run::run_core;
 use crate::fault::Fault;
 use crate::identity::ContentId;
@@ -146,8 +146,6 @@ pub(super) fn transcribe_flow(
                         notify(step, None, message.to_string());
                     })?;
             decoded_end_seconds = Some(outcome.decoded_end_seconds);
-            // Just written, so only a concurrent sweep can have taken it: a
-            // benign race, and a retry regenerates it.
             cached().ok_or_else(|| {
                 Fault::transient(
                     "the transcript was evicted by a concurrent cache sweep just as it was \
@@ -178,7 +176,7 @@ pub(super) fn transcribe_flow(
             )
         })
         .unwrap_or_default();
-    let notes: String = notices.iter().map(|n| format!("Note: {n}. ")).collect();
+    let notes = guidance_notes(notices);
     let next = plan_response(source, probe, &deps.config);
     Ok(json_result(&VideoBody::Transcript {
         transcript,

@@ -272,7 +272,7 @@ impl Wire {
                  ceiling."
             ));
             meta.grids.truncate(kept);
-        } else if let Some(window) = window {
+        } else {
             // Not when grids are dropped: the end is then on a later page.
             notices.extend(quiet_end(window, &meta));
         }
@@ -331,14 +331,8 @@ impl Wire {
     }
 }
 
-/// The second at which the next page starts when only the first `kept` of
-/// `grids` fit a page that started at `start`.
-///
-/// Subtitles go to the nearest grid, so everything before the end of the kept
-/// ones was given, and what lies between them and the next grid was not. The
-/// document rounds its times to the nearest second; one second less is never
-/// after the real end. A page too short for that goes on at the first dropped
-/// grid, and always moves forward.
+/// Core rounds to the nearest second. Back up one so a cue in the gap
+/// between grids can still land on the next page, unless that stalls it.
 fn next_page(grids: &[agent_video_core::wire::Grid], kept: usize, start: f64) -> f64 {
     let ends = grids[..kept].iter().map(|grid| grid.time_range.end());
     let given = f64::from(ends.fold(0.0, f32::max)) - 1.0;
@@ -347,6 +341,11 @@ fn next_page(grids: &[agent_video_core::wire::Grid], kept: usize, start: f64) ->
         .into_iter()
         .find(|&at| at > start)
         .unwrap_or(start.floor() + 1.0)
+}
+
+/// Plans and transcripts carry notices in prose instead of separate lines.
+pub(super) fn guidance_notes(notices: &[String]) -> String {
+    notices.iter().map(|n| format!("Note: {n}. ")).collect()
 }
 
 /// Render a parsed core document: one text block, then the grid images.

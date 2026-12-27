@@ -71,11 +71,9 @@ where
 pub struct YtdlpJson {
     /// There only when the document is a playlist: the entries that were asked
     /// for, `null` for one that could not be read. An entry can be a playlist.
-    #[serde(default)]
     pub entries: Option<Vec<Option<YtdlpJson>>>,
     /// How many entries the playlist has, asked for or not; `None` = a site
     /// that lists them page by page does not say.
-    #[serde(default)]
     pub playlist_count: Option<u64>,
     #[serde(default)]
     pub title: Option<String>,
@@ -168,12 +166,13 @@ fn first_video(doc: &YtdlpJson) -> Result<(&YtdlpJson, Option<String>), Fault> {
     let mut video = doc;
     let mut counts = Vec::new();
     while let Some(entries) = &video.entries {
-        counts.push(video.playlist_count);
+        if video.playlist_count != Some(1) {
+            counts.push(video.playlist_count);
+        }
         video = entries.iter().flatten().next().ok_or_else(|| {
             Fault::bad_input("yt-dlp finds no video on this page. Nothing was downloaded.")
         })?;
     }
-    counts.retain(|&count| count != Some(1));
     let others = "to see another one, call with a direct link to it";
     let note = match counts[..] {
         [] => None,
@@ -406,9 +405,10 @@ mod tests {
             let info = info(&serde_json::from_str(&json).expect("valid json"));
             assert_eq!(info.title.as_deref(), Some("One"), "{json}");
             assert_eq!(heights(&info), [None], "{json}");
-            let note = info.note.as_deref();
-            assert_eq!(note.is_some(), part.is_some(), "{json}: {note:?}");
-            assert!(part.is_none_or(|part| note.is_some_and(|n| n.contains(part))));
+            match part {
+                Some(part) => assert!(info.note.expect("notice").contains(part), "{json}"),
+                None => assert_eq!(info.note, None, "{json}"),
+            }
         }
         for entry in ["", "null"] {
             let doc = serde_json::from_str(&list("0", entry)).expect("valid json");

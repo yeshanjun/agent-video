@@ -246,17 +246,11 @@ fn parse_verbose_json(body: &str, span: Range<SamplePos>) -> Result<Vec<Cue>, Fa
     let resp: Response = serde_json::from_str(body)
         .map_err(|e| Fault::internal(format!("parsing API response: {e}")))?;
 
-    let listed = resp.segments.is_some();
-    let segments = resp.segments.unwrap_or_default();
-    // Silence is a reply that says so: blank text, or an empty segment list
-    // without text beside it. Text that no segment places in time is speech
-    // this build cannot use.
+    // Missing text counts as silence only with an explicit segment list.
     let spoken = |text: &str| !text.trim().is_empty();
-    let heard = match &resp.text {
-        Some(text) => spoken(text),
-        None => !listed,
-    };
-    if heard && !segments.iter().any(|segment| spoken(&segment.text)) {
+    let needs_times = resp.text.as_deref().map_or(resp.segments.is_none(), spoken);
+    let segments = resp.segments.unwrap_or_default();
+    if needs_times && !segments.iter().any(|segment| spoken(&segment.text)) {
         return Err(Fault::environment(
             "the transcription API answered without timed segments, so its text cannot be \
              placed in the video; whisper.api_url must name an endpoint that supports \

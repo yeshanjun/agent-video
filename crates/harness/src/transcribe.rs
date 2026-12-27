@@ -319,7 +319,8 @@ pub struct Transcribed {
 }
 
 /// Transcribe `file` into an SRT at `out_srt` (written atomically via
-/// `.part`-then-rename); without speech it is empty ([`find_transcript`]). `prompt` is the effective conditioning text
+/// `.part`-then-rename); without speech it is empty ([`find_transcript`]).
+/// `prompt` is the effective conditioning text
 /// ([`effective_prompt`]); the caller must key `out_srt` by
 /// [`transcript_id`] over the same text. `on_step` receives coarse phase
 /// messages suitable for MCP progress notifications.

@@ -17,8 +17,8 @@ use super::invoke::{audio_flow, run_invocation, transcribe_flow};
 use super::live::{self, Snapshot};
 use super::probe_cache::{lacks_transcript, probe_media};
 use super::wire::{
-    capture_message, coerce_args, failed, foreign_scheme, is_url, json_result, pending_capture,
-    pending_result,
+    capture_message, coerce_args, failed, foreign_scheme, guidance_notes, is_url, json_result,
+    pending_capture, pending_result,
 };
 use crate::fault::Fault;
 use crate::fetch::live::{DEFAULT_SECONDS, LiveInfo};
@@ -86,7 +86,8 @@ fn answer(
                     (live_plan(&args.source, &info, kept), info.note)
                 }
             };
-            lead_with(&mut plan, note.as_slice());
+            plan.guidance
+                .insert_str(0, &guidance_notes(note.as_slice()));
             Ok(json_result(&VideoBody::Plan(plan)))
         }
         Intent::File { quality, window } => {
@@ -290,7 +291,7 @@ fn view(
         }
         Intent::Plan => {
             let mut plan = plan_response(source, &probe, &deps.config);
-            lead_with(&mut plan, &notices);
+            plan.guidance.insert_str(0, &guidance_notes(&notices));
             if lacks_transcript(&probe, &content, deps) {
                 offer_transcription(source, &mut plan, deps);
             }
@@ -317,13 +318,6 @@ fn view(
         ));
     }
     run_invocation(media, &content, &run, notices, deps)
-}
-
-/// Put `notes` ahead of what a plan says.
-fn lead_with(plan: &mut Plan, notes: &[String]) {
-    for note in notes.iter().rev() {
-        plan.guidance.insert_str(0, &format!("Note: {note}. "));
-    }
 }
 
 /// The transcription hint of a plan whose source has no subtitles. The
@@ -977,7 +971,7 @@ mod tests {
             for mut socket in listener.incoming().flatten() {
                 let mut request = [0; 4096];
                 let n = socket.read(&mut request).unwrap_or(0);
-                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let request = String::from_utf8_lossy(&request[..n]);
                 let path = request.split(' ').nth(1).unwrap_or_default();
                 log.lock().expect("log").push(path.to_string());
                 let body = files.iter().find(|(name, _)| *name == path);
@@ -985,12 +979,11 @@ mod tests {
                     Some((_, body)) => ("200 OK", body.replace("ROOT", &root)),
                     None => ("404 Not Found", String::new()),
                 };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = socket.write_all(head.as_bytes());
-                let _ = socket.write_all(body.as_bytes());
             }
         });
         (base, asked)
