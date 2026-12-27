@@ -260,7 +260,7 @@ fn a_window_holds_what_a_full_read_shows_there() {
         &["-bf", "3", "-x264-params", "open-gop=1:b-adapt=0"],
     ];
     for name in ["clock.ts", "clock.mp4", "clock.mkv"] {
-        for offset in [0, 10] {
+        for offset in [0.0, 10.0] {
             for x264 in encodes {
                 let fx =
                     require_fixture!(support::fixtures::offset_clock(name, offset, false, x264));
@@ -306,7 +306,7 @@ fn counts_the_duration_from_the_first_picture() {
         probe::probe_duration(&source_of(media), &Stop::new()).expect("the fixture has a duration")
     };
     for name in ["clock.mp4", "clock.ts", "clock.mkv", "clock.nut"] {
-        for offset in [0, 10] {
+        for offset in [0.0, 0.9, 10.0] {
             for sound in [false, true] {
                 let fx =
                     require_fixture!(support::fixtures::offset_clock(name, offset, sound, &[]));
@@ -320,8 +320,16 @@ fn counts_the_duration_from_the_first_picture() {
         }
     }
 
+    let fx = require_fixture!(support::fixtures::reordered_end());
+    assert_eq!(probed(&fx.media), fx.duration);
+
     // mkvmerge writes a length where FFmpeg writes the end time.
-    let fx = require_fixture!(support::fixtures::offset_clock("clock.mkv", 10, false, &[]));
+    let fx = require_fixture!(support::fixtures::offset_clock(
+        "clock.mkv",
+        10.0,
+        false,
+        &[]
+    ));
     let mut bytes = std::fs::read(&fx.media).expect("read the mkv");
     let field = [&[0x44, 0x89, 0x88][..], &16_000_f64.to_be_bytes()].concat();
     let at = bytes
@@ -591,14 +599,6 @@ fn refuses_a_directory_with_files_it_did_not_make() {
     }
 }
 
-#[test]
-fn a_rerun_replaces_exactly_what_the_last_run_made() {
-    let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
-    let sidecar = SubtitleSource::File(fx.sidecar.as_ref().expect("sidecar"));
-    let dir = support::fresh_output_dir("rerun");
-    std::fs::create_dir_all(&*dir).expect("create dir");
-    std::fs::write(dir.join("notes.txt"), b"mine").expect("write the user's file");
-
 /// Staging or its record is a link to another output directory, whose record
 /// lists a name that belongs to the user here.
 #[cfg(unix)]
@@ -687,6 +687,14 @@ fn publishes_only_the_files_the_run_wrote() {
     assert_eq!(std::fs::read(&stray).expect("not removed"), b"stray");
     assert!(listing(&dir).contains(&"grid_001.jpg".to_string()));
 }
+
+#[test]
+fn a_rerun_replaces_exactly_what_the_last_run_made() {
+    let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
+    let sidecar = SubtitleSource::File(fx.sidecar.as_ref().expect("sidecar"));
+    let dir = support::fresh_output_dir("rerun");
+    std::fs::create_dir_all(&*dir).expect("create dir");
+    std::fs::write(dir.join("notes.txt"), b"mine").expect("write the user's file");
 
     process_into(&dir, &fx.media, sidecar, &Discard).expect("first run");
     let first = listing(&dir);

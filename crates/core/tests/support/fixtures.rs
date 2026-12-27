@@ -94,7 +94,7 @@ pub fn fixed_gop(duration: f32, fps: u32, gop: u32) -> Option<Fixture> {
 /// seconds, on a container clock that starts `offset` seconds late. `sound`
 /// adds a tone that plays for eight seconds. The extension of `name` picks the
 /// container; `x264` has more encoder options, such as `&["-bf", "3"]`.
-pub fn offset_clock(name: &str, offset: u32, sound: bool, x264: &[&str]) -> Option<Fixture> {
+pub fn offset_clock(name: &str, offset: f64, sound: bool, x264: &[&str]) -> Option<Fixture> {
     require_ffmpeg()?;
     let mut args = strings(&["-f", "lavfi", "-i"]);
     args.push("testsrc2=duration=6:size=128x72:rate=10".into());
@@ -113,6 +113,39 @@ pub fn offset_clock(name: &str, offset: u32, sound: bool, x264: &[&str]) -> Opti
         media: dir.join(name),
         sidecar: None,
         duration: if sound { 8.0 } else { 6.0 },
+    })
+}
+
+/// Twelve seconds of MPEG-2 at 1 fps in a TS, one GOP with B-frames: the
+/// packet that ends last is not among the last ones in the file.
+pub fn reordered_end() -> Option<Fixture> {
+    require_ffmpeg()?;
+    let args = strings(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=128x72:duration=12:rate=1",
+        "-c:v",
+        "mpeg2video",
+        "-threads",
+        "1",
+        "-g",
+        "12",
+        "-bf",
+        "2",
+        "-sc_threshold",
+        "0",
+        "-muxdelay",
+        "0",
+        "reordered.ts",
+    ]);
+    let dir = cached("reordered-end", &args, &["reordered.ts"], |scratch| {
+        run_ffmpeg(scratch, &args)
+    });
+    Some(Fixture {
+        media: dir.join("reordered.ts"),
+        sidecar: None,
+        duration: 12.0,
     })
 }
 

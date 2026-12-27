@@ -497,20 +497,29 @@ pub fn declared_seconds(ictx: &ffmpeg::format::context::Input, source: &Source) 
     .with_context(ErrorContext::default().with_input(source.as_path())))
 }
 
-/// A container that starts later than this (seconds) gets its end checked;
-/// see [`duration_seconds`]. Below it, the two readings of a declared
-/// duration differ by less than one sampling step.
-const LATE_START: f64 = 1.0;
+/// Demuxers that know one number for the whole file, which is its length or
+/// the time at which it ends, depending on the program that wrote the file:
+/// FFmpeg writes an end time into Matroska where mkvmerge writes a length.
+/// All others know where each stream starts and how long it is, from an index
+/// or from the ends of the file. The streams cannot tell the two apart:
+/// libavformat copies the one number into them.
+const ONE_NUMBER: [&str; 5] = ["matroska,webm", "nut", "asf", "flv", "wtv"];
+
+/// Up to this start (seconds) the one number is taken as a length without a
+/// look at the packets, so the result can be too long by as much. Files with
+/// B-frames or primed sound start a few hundredths late, which is not worth
+/// another read.
+const NEAR_ZERO: f64 = 0.1;
+
+/// Seconds by which the packet that ends last can precede others in the file.
+const REORDERING: f64 = 5.0;
 
 /// Length of the video in seconds, on the clock of its frame times: from the
 /// first picture to the end of the container's last track.
 ///
-/// Containers disagree on what they declare when their clock does not start
-/// at 0. MP4 and TS state a length; FFmpeg's Matroska, NUT and ASF state the
-/// time at which the file ends, while mkvmerge writes a length into the same
-/// Matroska field. The format therefore cannot tell, and the last packets do.
-///
-/// Reading them moves `ictx`: call this after everything else is read.
+/// A file that starts late and whose header is ambiguous ([`ONE_NUMBER`])
+/// gets its last packets read, which moves `ictx`: call this after everything
+/// else is read.
 pub fn duration_seconds(ictx: &mut InterruptibleInput, source: &Source) -> Result<f32> {
     use ffmpeg::ffi::{AV_NOPTS_VALUE, AV_TIME_BASE};
 
@@ -528,11 +537,13 @@ pub fn duration_seconds(ictx: &mut InterruptibleInput, source: &Source) -> Resul
     };
     let span = f64::from(declared);
     let mut end = start + span;
-    if start >= LATE_START
-        && let Some(last) = last_packet_end(ictx, end)
-        && (last - span).abs() < (last - end).abs()
-    {
-        end = span;
+    if start > NEAR_ZERO && ONE_NUMBER.contains(&ictx.format().name()) {
+        // Both readings of the end, then the whole file: from a time past its
+        // last keyframe, a file can yield nothing.
+        let mut froms = [end - REORDERING, span - REORDERING, start].into_iter();
+        end = froms
+            .find_map(|from| last_packet_end(ictx, from.max(start)))
+            .unwrap_or(end);
     }
     let length = end - Timeline::from_input(ictx).origin;
     // A corrupt video origin can lie past the end; the header is then the
@@ -540,8 +551,9 @@ pub fn duration_seconds(ictx: &mut InterruptibleInput, source: &Source) -> Resul
     Ok(if length > 0.0 { length } else { span } as f32)
 }
 
-/// Last audio or video packet end on the container clock, in seconds.
-fn last_packet_end(ictx: &mut InterruptibleInput, latest: f64) -> Option<f64> {
+/// Last audio or video packet end on the container clock, in seconds, reading
+/// from `from` to the end of the file. `None` when that yields no packet.
+fn last_packet_end(ictx: &mut InterruptibleInput, from: f64) -> Option<f64> {
     use ffmpeg::media::Type;
 
     let time_bases: Vec<Option<f64>> = ictx
@@ -551,15 +563,15 @@ fn last_packet_end(ictx: &mut InterruptibleInput, latest: f64) -> Option<f64> {
                 .then(|| f64::from(s.time_base()))
         })
         .collect();
-    let latest = (latest * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
-    ictx.seek(latest, ..latest).ok()?;
+    let from = (from * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
+    ictx.seek(from, ..from).ok()?;
     let mut packet = ffmpeg::Packet::empty();
     let mut budget = ErrorBudget::new("reading the last packets");
-    let mut end: Option<f64> = None;
+    let mut last: Option<f64> = None;
     loop {
         match ictx.read_packet(&mut packet) {
             Ok(()) => budget.ok(),
-            Err(ffmpeg::Error::Eof) => return end,
+            Err(ffmpeg::Error::Eof) => return last,
             Err(ffmpeg::Error::Exit) => return None,
             Err(e) => {
                 budget.fail(e).ok()?;
@@ -569,7 +581,7 @@ fn last_packet_end(ictx: &mut InterruptibleInput, latest: f64) -> Option<f64> {
         let time_base = time_bases.get(packet.stream()).copied().flatten();
         if let (Some(time_base), Some(ts)) = (time_base, packet.pts().or(packet.dts())) {
             let at = (ts + packet.duration()) as f64 * time_base;
-            end = Some(end.map_or(at, |end| end.max(at)));
+            last = Some(last.map_or(at, |last| last.max(at)));
         }
     }
 }
