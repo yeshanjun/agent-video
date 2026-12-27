@@ -124,10 +124,19 @@ pub(super) fn obtain(
         dest,
     };
     let join = || -> Result<Option<Obtained>, Fault> {
-        let waited = wait_out(&key, progress_message, deps, notify)?;
-        // With two waiters, only one is handed the result; the other one looks
-        // for what the job left.
-        Ok(waited.or_else(|| landed(source, &key, deps).map(Obtained::Ready)))
+        let told = match wait_out(&key, progress_message, deps, notify)? {
+            Some(Obtained::Ready(done)) => done.warning,
+            Some(unfinished) => return Ok(Some(unfinished)),
+            None => None,
+        };
+        // A result can have waited long for its call, and with two waiters only
+        // one is handed it. So what the job left decides, for every call.
+        Ok(landed(source, &key, deps).map(|left| {
+            Obtained::Ready(Downloaded {
+                warning: told.or(left.warning),
+                ..left
+            })
+        }))
     };
     if let Some(found) = join()? {
         return Ok(found);
@@ -150,7 +159,10 @@ pub(super) fn obtain(
         });
     }
     join()?.ok_or_else(|| {
-        Fault::transient("this download failed, and another call took the reason — call again")
+        Fault::transient(
+            "this download failed and another call took the reason, or its file is already gone — \
+             call again",
+        )
     })
 }
 
@@ -161,18 +173,15 @@ fn landed(source: &str, key: &DownloadKey, deps: &ServerDeps) -> Option<Download
             let rip = rip_key(source, &deps.config);
             Some(Downloaded {
                 path: deps.cache.find_download(&rip)?,
-                warning: deps.cache.subtitle_fault(&rip),
+                warning: deps.cache.download_note(&rip),
             })
         }
         Dest::File { .. } => {
             let saved = deps.saved.lock().expect("saved files poisoned");
-            let (path, id) = saved.get(key).cloned()?;
+            let (file, id) = saved.get(key).cloned()?;
             drop(saved);
-            let same = fingerprint_file(&path).is_ok_and(|now| now.id == id);
-            same.then_some(Downloaded {
-                path,
-                warning: None,
-            })
+            let same = fingerprint_file(&file.path).is_ok_and(|now| now.id == id);
+            same.then_some(file)
         }
     }
 }
@@ -271,7 +280,11 @@ fn perform_download(
     let content = record_title(&done.path, plan.title.as_deref(), deps);
     if let (Dest::File { .. }, Some(id)) = (&key.dest, content) {
         let mut saved = deps.saved.lock().expect("saved files poisoned");
-        saved.insert(key.clone(), (done.path.clone(), id));
+        let file = Downloaded {
+            path: done.path.clone(),
+            warning: plan.note.clone(),
+        };
+        saved.insert(key.clone(), (file, id));
     }
     Ok(done)
 }
@@ -287,8 +300,9 @@ pub(super) fn record_title(
     title: Option<&str>,
     deps: &ServerDeps,
 ) -> Option<ContentId> {
-    let content = fingerprint_file(file).ok().filter(|fp| fp.stable)?;
+    let content = fingerprint_file(file).ok()?;
     if let Some(title) = title
+        && content.stable
         && let Err(e) = deps.cache.put_title(&content.id, title)
     {
         tracing::warn!(

@@ -77,14 +77,16 @@ fn answer(
             let probed = deps
                 .fetcher
                 .probe_url(&args.source, &deps.config, deps.relay()?)?;
-            let plan = match probed {
-                Probed::Recording(info) => url_plan(&args.source, &info, &deps.config),
+            let (mut plan, note) = match probed {
+                Probed::Recording(info) => (url_plan(&args.source, &info, &deps.config), info.note),
                 Probed::Live(info) => {
                     let recipe = &info.analysis.recipe;
                     let kept = deps.fetcher.open_live(recipe, &deps.config)?.kept;
-                    live_plan(&args.source, &info.sized(DEFAULT_SECONDS), kept)
+                    let info = info.sized(DEFAULT_SECONDS);
+                    (live_plan(&args.source, &info, kept), info.note)
                 }
             };
+            lead_with(&mut plan, note.as_slice());
             Ok(json_result(&VideoBody::Plan(plan)))
         }
         Intent::File { quality, window } => {
@@ -108,10 +110,10 @@ fn local(
     {
         return Ok(pending_capture(&pace, args));
     }
-    let snapshot = live::known(source, deps);
+    let (snapshot, notes) = live::known(source, deps);
     // A failed view does not lose the capture: the past cannot be captured again.
     let keep = |mut fault: Fault| {
-        for note in snapshot.iter().flat_map(Snapshot::notices) {
+        for note in &notes {
             fault.message += &format!(". Note: {note}");
         }
         fault
@@ -128,7 +130,7 @@ fn local(
         return saved(media, &snapshot.faults, Some(snapshot), deps).map_err(keep);
     }
     let cached = deps.cache.touch_download(media);
-    let origin = |_: &ProbeSummary| snapshot.as_ref().map_or_else(Vec::new, Snapshot::notices);
+    let origin = |_: &ProbeSummary| notes.clone();
     match view(source, intent, media, origin, deps, notify) {
         Err(_) if cached && !media.exists() => Err(Fault::bad_input(format!(
             "{source} is gone: this snapshot was evicted from the cache, or its capture did not \
@@ -288,9 +290,7 @@ fn view(
         }
         Intent::Plan => {
             let mut plan = plan_response(source, &probe, &deps.config);
-            for note in notices.iter().rev() {
-                plan.guidance.insert_str(0, &format!("Note: {note}. "));
-            }
+            lead_with(&mut plan, &notices);
             if lacks_transcript(&probe, &content, deps) {
                 offer_transcription(source, &mut plan, deps);
             }
@@ -317,6 +317,13 @@ fn view(
         ));
     }
     run_invocation(media, &content, &run, notices, deps)
+}
+
+/// Put `notes` ahead of what a plan says.
+fn lead_with(plan: &mut Plan, notes: &[String]) {
+    for note in notes.iter().rev() {
+        plan.guidance.insert_str(0, &format!("Note: {note}. "));
+    }
 }
 
 /// The transcription hint of a plan whose source has no subtitles. The
@@ -900,6 +907,167 @@ mod tests {
         assert_eq!(std::fs::read(path).expect("untouched"), replacement);
     }
 
+    /// Wait until the job that a call left behind has recorded what it made.
+    fn wait_for(done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the job never finished");
+    }
+
+    #[test]
+    fn a_file_replaced_before_the_pending_call_is_repeated_is_not_handed_over() {
+        let (env, release) = gated_env();
+        let args = json!({"source": URL, "want": "file"});
+        assert_eq!(body_of(&call(&env, args.clone()))["status"], "pending");
+        release.send(()).expect("release download");
+        wait_for(|| !env.deps.saved.lock().expect("saved").is_empty());
+        let path = env.deps.config.paths.keep.join("v.mp4");
+        std::fs::write(&path, b"another file").expect("the user replaced it");
+
+        release.send(()).expect("release the second download");
+        let first = body_of(&settle(&env, &args));
+        assert_eq!(first["path"], json!(path.with_file_name("v (1).mp4")));
+        assert_eq!(body_of(&call(&env, args)), first);
+        assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 2);
+        assert_eq!(std::fs::read(path).expect("untouched"), b"another file");
+    }
+
+    #[test]
+    fn a_replaced_snapshot_loses_its_times_from_the_first_call_on() {
+        for args in [
+            json!({"source": URL}),
+            json!({"source": URL, "want": "file"}),
+        ] {
+            let (env, release) = gated_env_of(live_fetcher());
+            let next = body_of(&call(&env, args))["call"].clone();
+            release.send(()).expect("release capture");
+            wait_for(|| !env.deps.snapshots.lock().expect("snapshots").is_empty());
+            let path = next["source"].as_str().expect("path");
+            std::fs::write(path, b"another file").expect("somebody replaced it");
+
+            for _ in 0..2 {
+                let result = settle(&env, &next);
+                assert_eq!(result.is_error == Some(true), next["want"] == "file");
+                let text = text_of(&result);
+                assert!(text.contains("another file has taken its place"), "{text}");
+                assert!(!text.contains("2026-12-26T"), "{text}");
+            }
+            let whole = call(&env, json!({"source": path}));
+            assert_grids(&whole);
+            assert!(!text_of(&whole).contains("2026-12-26T"));
+            std::fs::remove_file(path).expect("and removed it");
+            assert_eq!(body_of(&call(&env, next))["kind"], "bad_input");
+            assert_eq!(*env.fetcher.downloads.lock().expect("downloads"), 1);
+        }
+    }
+
+    /// Serve pages and media from localhost. Returns the address, and what was
+    /// asked for.
+    fn serve(files: Vec<(&'static str, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let (asked, root) = (Arc::new(Mutex::new(Vec::new())), base.clone());
+        let log = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                log.lock().expect("log").push(path.to_string());
+                let body = files.iter().find(|(name, _)| *name == path);
+                let (status, body) = match body {
+                    Some((_, body)) => ("200 OK", body.replace("ROOT", &root)),
+                    None => ("404 Not Found", String::new()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(body.as_bytes());
+            }
+        });
+        (base, asked)
+    }
+
+    #[test]
+    fn every_answer_about_a_page_with_several_videos_says_that_this_is_the_first() {
+        let yt_dlp = std::process::Command::new("yt-dlp")
+            .arg("--version")
+            .output();
+        if yt_dlp.is_err() {
+            eprintln!("skipped: no yt-dlp on PATH");
+            return;
+        }
+        let video = |name: &str| {
+            format!(
+                r#"<video src="{name}.mp4"><track kind="subtitles" srclang="en" src="{name}.vtt"></video>"#
+            )
+        };
+        let page = |videos: String| format!("<html><title>Page</title>{videos}</html>");
+        let media = String::from_utf8(crate::fetch::tests::VIDEO.to_vec()).expect("text");
+        let cue = "WEBVTT\n\n00:00.000 --> 00:01.000\nfirst cue\n";
+        let (base, asked) = serve(vec![
+            ("/two", page(video("1") + &video("2"))),
+            ("/one", page(video("1"))),
+            (
+                "/wrapped",
+                r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title><item>
+                   <title>A</title><link>ROOT/one</link></item></channel></rss>"#
+                    .to_string(),
+            ),
+            ("/1.mp4", media.clone()),
+            ("/2.mp4", media),
+            ("/1.vtt", cue.to_string()),
+        ]);
+        let mut env = env(probe(90.0, vec![]), true);
+        config(&mut env).network.allow_private_hosts = true;
+        let restart = |env: &mut TestEnv| {
+            let mut deps = ServerDeps::production(env.deps.config.clone());
+            deps.core = Box::new(Arc::clone(&env.core));
+            deps.whisper = Box::new(Arc::clone(&env.whisper));
+            env.deps = Arc::new(deps);
+        };
+        restart(&mut env);
+
+        let said = "the page has 2 videos, and this is the first one (\"Page (1)\")";
+        let two = format!("{base}/two");
+        let tells = |env: &TestEnv, want: &str| {
+            let text = text_of(&call(env, json!({"source": two, "want": want})));
+            let text = text.replace("\\\"", "\"");
+            assert!(text.contains(said), "{want}: {text}");
+        };
+        for want in ["plan", "grids", "transcript", "file", "file"] {
+            tells(&env, want);
+        }
+        restart(&mut env);
+        tells(&env, "grids");
+        let dir = env.deps.config.paths.cache.join("downloads");
+        let sidecar = std::fs::read_dir(&dir)
+            .expect("downloads")
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|ext| ext == "srt"))
+            .expect("the subtitles of the first video");
+        let sidecar = std::fs::read_to_string(sidecar.path()).expect("srt");
+        assert!(sidecar.contains("first cue"), "{sidecar}");
+        let asked = std::mem::take(&mut *asked.lock().expect("log"));
+        assert!(!asked.contains(&"/2.mp4".to_string()), "{asked:?}");
+        // One analysis copy for both processes, and one file.
+        let gets = asked.iter().filter(|path| *path == "/1.mp4").count();
+        assert_eq!(gets, 2, "{asked:?}");
+
+        let wrapped = json!({"source": format!("{base}/wrapped"), "want": "file"});
+        let body = body_of(&call(&env, wrapped));
+        assert_eq!(body["status"], "saved", "{body}");
+        assert!(body.get("warning").is_none(), "{body}");
+    }
+
     #[test]
     fn a_quality_and_a_keep_dir_make_a_file_of_their_own() {
         let env = env(probe(90.0, vec![]), false);
@@ -984,13 +1152,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_subtitle_fault_reaches_every_view() {
+    fn a_cached_note_reaches_every_view() {
         let env = env(probe(90.0, vec![]), false);
         let key = crate::fetch::rip_key(URL, &env.deps.config);
         let dir = env.deps.cache.ensure_downloads_dir().expect("cache");
         std::fs::write(dir.join(format!("{key}.mp4")), &env.fetcher.media).expect("media");
         let fault = "subtitles unavailable: invalid cue";
-        std::fs::write(dir.join(crate::cache::subtitle_note_name(&key)), fault).expect("note");
+        std::fs::write(dir.join(crate::cache::note_name(&key)), fault).expect("note");
 
         for _ in 0..2 {
             let result = call(&env, json!({"source": URL}));

@@ -248,6 +248,7 @@ pub fn direct_info(url: &str, probe: &ProbeSummary) -> SourceInfo {
             size_label(probe.size_bytes)
         ),
         title: None,
+        note: None,
         analysis: file.clone(),
         files: vec![file],
     }

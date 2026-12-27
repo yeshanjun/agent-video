@@ -18,7 +18,7 @@ use super::{
     Attempt, DownloadIo, Downloaded, ProgressFn, Shortfall, SizeLimit, StagingDir, check_opens,
     move_to_free_name, sync,
 };
-use crate::cache::subtitle_note_name;
+use crate::cache::note_name;
 use crate::config::Config;
 use crate::cookies::CookieHandle;
 use crate::fault::Fault;
@@ -221,6 +221,12 @@ const AUTH_HINT: &str = "this source requires a login — export cookies from a 
      session and run `agent-video cookie import <file>`, or set cookies.from_browser in \
      config.toml";
 
+/// One page, one video: its first. `--no-playlist` alone only takes the video
+/// out of an address that also names a playlist. The probe and the download
+/// pass the same, so both mean the same video, and a long list is not read to
+/// its end.
+const ONE_VIDEO: [&str; 3] = ["--no-playlist", "--playlist-items", "1"];
+
 /// How long a `yt-dlp -J` probe may run before it is killed: it is pure
 /// network metadata work, so a minute of silence means a hung site, not a
 /// slow one.
@@ -235,8 +241,9 @@ fn probe_args(
     relay: &PolicyRelay,
     cookies: &CookieHandle,
 ) -> Vec<String> {
-    let mut args: Vec<String> = ["-J", "--no-playlist", "--proxy", &relay.url()]
+    let mut args: Vec<String> = ["-J", "--proxy", &relay.url()]
         .into_iter()
+        .chain(ONE_VIDEO)
         .map(String::from)
         .collect();
     args.extend(analysis.args());
@@ -619,10 +626,13 @@ fn settle_exit(
 /// Download via yt-dlp, blocking until the file is at its final path; yt-dlp
 /// owns `.part` handling and atomic renames within the staging directory.
 ///
-/// Only the analysis copy takes subtitles along, once the media opens.
+/// Only the analysis copy takes subtitles along, once the media opens. `note`
+/// goes along with the result.
+#[allow(clippy::too_many_arguments)]
 pub fn download(
     url: &VettedUrl,
     recipe: &YtdlpRecipe,
+    note: Option<String>,
     io: DownloadIo<'_>,
     limit: Option<&SizeLimit>,
     cfg: &Config,
@@ -675,7 +685,7 @@ pub fn download(
         }
         DownloadIo::File { .. } => None,
     };
-    let done = landing.publish(&filepath, subtitle_fault, warning)?;
+    let done = landing.publish(&filepath, stack_warnings(note, subtitle_fault), warning)?;
     Ok(Attempt::Complete(done))
 }
 
@@ -727,11 +737,12 @@ impl<'a> Landing<'a> {
     }
 
     /// Publish only the named files. Replace stale subtitles and notes before
-    /// the media becomes visible to cache readers.
+    /// the media becomes visible to cache readers. A cached copy keeps `note`
+    /// beside it; `warning` is told once.
     fn publish(
         self,
         media: &Path,
-        subtitle_fault: Option<String>,
+        note: Option<String>,
         warning: Option<String>,
     ) -> Result<Downloaded, Fault> {
         let name = media.file_name().unwrap_or("video".as_ref());
@@ -742,11 +753,11 @@ impl<'a> Landing<'a> {
                 let path = dir.join(name);
                 let staging = &self.staging.path;
                 let publish = || {
-                    let note = subtitle_note_name(key);
-                    if let Some(fault) = &subtitle_fault {
-                        std::fs::write(staging.join(&note), fault)?;
+                    let note_name = note_name(key);
+                    if let Some(note) = &note {
+                        std::fs::write(staging.join(&note_name), note)?;
                     }
-                    for name in [format!("{key}.srt"), note] {
+                    for name in [format!("{key}.srt"), note_name] {
                         replace(&staging.join(&name), &dir.join(name))?;
                     }
                     std::fs::rename(media, &path)
@@ -759,7 +770,7 @@ impl<'a> Landing<'a> {
         };
         Ok(Downloaded {
             path,
-            warning: stack_warnings(subtitle_fault, warning),
+            warning: stack_warnings(note, warning),
         })
     }
 }
@@ -796,7 +807,6 @@ fn download_args(
     // a fresh invocation re-extracts, so the retry loop lives in
     // `mcp::download`.
     let mut args: Vec<String> = [
-        "--no-playlist",
         "--no-simulate",
         "--no-quiet",
         "--progress",
@@ -817,6 +827,7 @@ fn download_args(
         &relay.url(),
     ]
     .into_iter()
+    .chain(ONE_VIDEO)
     .map(String::from)
     .collect();
     args.extend(recipe.args());
@@ -832,6 +843,9 @@ fn download_args(
                 "--sub-langs",
                 "-all",
                 "--write-info-json",
+                // That of a playlist would take the name of the video's own,
+                // which lists the subtitles.
+                "--no-write-playlist-metafiles",
                 "-o",
             ]
             .map(String::from),
@@ -1293,6 +1307,7 @@ mod tests {
             assert!(argv.windows(2).any(|w| w == ["-f", "bv*+ba/b"]));
             let sort = ["--format-sort-force", "-S", "height:480"];
             assert!(argv.windows(3).any(|w| w == sort));
+            assert!(argv.windows(3).any(|w| w == ONE_VIDEO));
             assert_eq!(argv.last().expect("url is last"), url.as_str());
         }
 
@@ -1353,7 +1368,7 @@ mod tests {
             warning.contains(fault) && warning.contains("exit 1"),
             "{warning}"
         );
-        let note = dir.join("k.subtitles.txt");
+        let note = dir.join("k.note.txt");
         assert_eq!(std::fs::read_to_string(&note).expect("note"), fault);
 
         let sidecar = dir.join("k.srt");

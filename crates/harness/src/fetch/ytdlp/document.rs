@@ -69,6 +69,14 @@ where
 
 #[derive(Debug, Default, Deserialize)]
 pub struct YtdlpJson {
+    /// There only when the document is a playlist: the entries that were asked
+    /// for, `null` for one that could not be read. An entry can be a playlist.
+    #[serde(default)]
+    pub entries: Option<Vec<Option<YtdlpJson>>>,
+    /// How many entries the playlist has, asked for or not; `None` = a site
+    /// that lists them page by page does not say.
+    #[serde(default)]
+    pub playlist_count: Option<u64>,
     #[serde(default)]
     pub title: Option<String>,
     /// The title without the clock time that yt-dlp puts behind a live one.
@@ -154,9 +162,43 @@ fn title(doc: &YtdlpJson) -> String {
     title.unwrap_or("untitled").to_string()
 }
 
+/// The first video of a document, and what to say about it when its page has
+/// more than one. Playlists of one entry are only wrappers.
+fn first_video(doc: &YtdlpJson) -> Result<(&YtdlpJson, Option<String>), Fault> {
+    let mut video = doc;
+    let mut counts = Vec::new();
+    while let Some(entries) = &video.entries {
+        counts.push(video.playlist_count);
+        video = entries.iter().flatten().next().ok_or_else(|| {
+            Fault::bad_input("yt-dlp finds no video on this page. Nothing was downloaded.")
+        })?;
+    }
+    counts.retain(|&count| count != Some(1));
+    let others = "to see another one, call with a direct link to it";
+    let note = match counts[..] {
+        [] => None,
+        [Some(count)] => Some(format!(
+            "the page has {count} videos, and this is the first one (\"{}\"); {others}",
+            title(video)
+        )),
+        // Not told, or a playlist in a playlist, where no count is that of the
+        // page.
+        _ => Some(format!(
+            "the page can have more videos than this one (\"{}\"), which is the first; how many \
+             is not known; {others}",
+            title(video)
+        )),
+    };
+    Ok((video, note))
+}
+
 /// What a live stream offers. Only HLS has a list of the past, and segments
 /// that can be fetched one by one.
-fn live_info(doc: &YtdlpJson, analysis_max_height: u32) -> Result<LiveInfo, Fault> {
+fn live_info(
+    doc: &YtdlpJson,
+    note: Option<String>,
+    analysis_max_height: u32,
+) -> Result<LiveInfo, Fault> {
     let formats = doc.formats.as_deref().unwrap_or_default();
     let is_hls = |f: &&YtdlpFormat| f.protocol.as_deref().is_some_and(|p| p.starts_with("m3u8"));
     let hls = || formats.iter().filter(is_hls).filter(|f| f.url.is_some());
@@ -217,6 +259,7 @@ fn live_info(doc: &YtdlpJson, analysis_max_height: u32) -> Result<LiveInfo, Faul
     };
     Ok(LiveInfo {
         title: doc.fulltitle.clone().unwrap_or_else(|| title(doc)),
+        note,
         analysis,
         files,
     })
@@ -230,10 +273,12 @@ fn feed(f: &YtdlpFormat) -> Feed {
     }
 }
 
-/// Reduce a `-J` document to what the source holds; pure. Refuses a stream
-/// that is only announced, and one that cannot be captured. The size of a file
-/// mirrors its format selector: best video at its height + best audio.
+/// Reduce a `-J` document to what the source holds; pure. Of a page with
+/// several videos that is the first one, as the download fetches it. Refuses a
+/// stream that is only announced, and one that cannot be captured. The size of
+/// a file mirrors its format selector: best video at its height + best audio.
 pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Result<Probed, Fault> {
+    let (doc, note) = first_video(doc)?;
     let live_status = doc.live_status.as_deref();
     if live_status == Some("is_upcoming") {
         let start = doc.release_timestamp;
@@ -246,7 +291,7 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Result<Probed, Fa
         )));
     }
     if doc.is_live == Some(true) || live_status == Some("is_live") {
-        return live_info(doc, analysis_max_height).map(Probed::Live);
+        return live_info(doc, note, analysis_max_height).map(Probed::Live);
     }
     let formats = doc.formats.as_deref().unwrap_or_default();
     let video: Vec<&YtdlpFormat> = formats.iter().filter(|f| f.video()).collect();
@@ -288,6 +333,7 @@ pub fn site_info(doc: &YtdlpJson, analysis_max_height: u32) -> Result<Probed, Fa
     Ok(Probed::Recording(SourceInfo {
         headline: format!("\"{title}\" — {duration}, {subtitles}"),
         title: Some(title),
+        note,
         analysis: Rendition {
             height: doc.height,
             bytes: size(doc.filesize, doc.filesize_approx),
@@ -337,6 +383,41 @@ mod tests {
         // What the generic extractor reports for a page's bare media link.
         let doc = serde_json::from_str(r#"{"formats":[{"vcodec":null,"ext":"mp4"}]}"#);
         assert_eq!(heights(&info(&doc.expect("valid json"))), [None]);
+    }
+
+    /// Cut down from `yt-dlp -J --playlist-items 1` 2026.10.26.
+    #[test]
+    fn a_playlist_is_its_first_video_and_says_when_there_are_more() {
+        let video = r#"{"title":"One","formats":[{"vcodec":null,"ext":"mp4"}],"playlist_count":2}"#;
+        let list = |count: &str, entry: &str| {
+            format!(
+                r#"{{"_type":"playlist","title":"Page","playlist_count":{count},"entries":[{entry}]}}"#
+            )
+        };
+        let two = list("2", video);
+        for (json, part) in [
+            (video.to_string(), None),
+            (list("1", video), None),
+            (two.clone(), Some("has 2 videos")),
+            (list("1", &two), Some("has 2 videos")),
+            (list("null", video), Some("can have more videos")),
+            (list("3", &two), Some("can have more videos")),
+        ] {
+            let info = info(&serde_json::from_str(&json).expect("valid json"));
+            assert_eq!(info.title.as_deref(), Some("One"), "{json}");
+            assert_eq!(heights(&info), [None], "{json}");
+            let note = info.note.as_deref();
+            assert_eq!(note.is_some(), part.is_some(), "{json}: {note:?}");
+            assert!(part.is_none_or(|part| note.is_some_and(|n| n.contains(part))));
+        }
+        for entry in ["", "null"] {
+            let doc = serde_json::from_str(&list("0", entry)).expect("valid json");
+            let fault = site_info(&doc, 480).expect_err("no video");
+            assert!(fault.message.contains("no video on this page"), "{fault}");
+        }
+        let stream = r#"{"title":"Cam","is_live":true,"formats":[{"url":"u","protocol":"m3u8"}]}"#;
+        let note = live(&list("4", stream)).expect("live").note;
+        assert!(note.is_some_and(|note| note.contains("4 videos")));
     }
 
     #[test]

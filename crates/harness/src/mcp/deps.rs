@@ -6,7 +6,7 @@
 //! in fakes without touching the call flow.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -16,7 +16,9 @@ use crate::config::Config;
 use crate::core_run::{CoreRunner, SelfSpawn};
 use crate::fault::Fault;
 use crate::fetch::live::{Captured, Edge, LiveRecipe, Part};
-use crate::fetch::{self, Attempt, CancelSignal, DownloadIo, DownloadPlan, Probed, ProgressFn};
+use crate::fetch::{
+    self, Attempt, CancelSignal, DownloadIo, DownloadPlan, Downloaded, Probed, ProgressFn,
+};
 use crate::gate::KeyedGate;
 use crate::identity::ContentId;
 use crate::mcp::live::Snapshot;
@@ -153,9 +155,10 @@ pub struct ServerDeps {
     pub cache: Cache,
     pub downloads: Tracker,
     /// Files saved for the user by the jobs of this process, so that a
-    /// repeated call answers with the same file. The content identity tells
-    /// it from another file that took its name later.
-    pub saved: Mutex<HashMap<DownloadKey, (PathBuf, ContentId)>>,
+    /// repeated call answers with the same file, and with what every answer
+    /// must say of it. The content identity tells it from another file that took
+    /// its name later. A job writes its entry before it settles.
+    pub saved: Mutex<HashMap<DownloadKey, (Downloaded, ContentId)>>,
     /// Finished captures of live streams by the path of the snapshot, so that
     /// every call on the path tells its UTC times. A job writes its entry
     /// before it settles.

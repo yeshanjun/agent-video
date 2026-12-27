@@ -383,6 +383,7 @@ pub fn plan_download(
         url: url.to_string(),
         recipe: rendition.recipe,
         title: info.title,
+        note: info.note,
         limit,
     })
 }
@@ -789,6 +790,7 @@ mod tests {
         SourceInfo {
             headline: "\"Talk\" \u{2014} 10:00".to_string(),
             title: None,
+            note: None,
             analysis: rendition(480, Some(GIB / 8)),
             files: vec![
                 rendition(1080, Some(2 * GIB)),
