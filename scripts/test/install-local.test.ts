@@ -244,6 +244,26 @@ test('points every new entry at the installed binary, and again on a second run'
 	}
 })
 
+test('a server that claude has for one directory only is added for every directory', async () => {
+	home.script(
+		'claude',
+		`case "$2 $PWD" in
+			"add "*) echo "$@" >> "$HOME/calls/claude" ;;
+			"get ${process.cwd()}") echo "  Command: ${home.path(BIN)}" ;;
+			*) echo "No MCP server named video." >&2; exit 1 ;;
+		esac`,
+	)
+	await install('--integrate')
+	expect(home.read('calls/claude')).toBe(`mcp add --scope user video -- ${home.path(BIN)} mcp\n`)
+})
+
+test('a binary that lost its right to run gets it back', async () => {
+	await install()
+	chmodSync(home.path(BIN), 0o644)
+	await install()
+	expect(lstatSync(home.path(BIN)).mode & 0o777).toBe(0o755)
+})
+
 test('an update replaces what the record names, and not what changed since', async () => {
 	await install('--integrate')
 	const edited = '.codex/skills/agent-video/SKILL.md'
@@ -333,11 +353,11 @@ test('codex without a clear answer, or without its command, gets the entry print
 })
 
 test('a refused yt-dlp install does not go on to a manager that would overwrite it', async () => {
-	home.script('uv', 'echo uv >> "$HOME/calls/yt-dlp"; exit 2')
+	home.script('uv', '[ "$2" != dir ] || { echo "$HOME/tools"; exit; }; echo uv >> "$HOME/calls/yt-dlp"; exit 2')
 	for (const tool of ['pipx', 'brew', 'pip3', 'pip']) home.script(tool, `echo ${tool} >> "$HOME/calls/yt-dlp"`)
 	expect((await home.run('--yt-dlp')).output).toContain('could not install yt-dlp')
 	expect(home.read('calls/yt-dlp')).toBe('uv\n')
-	home.link('.local/bin/yt-dlp', 'user/nothing')
+	home.link('tools/yt-dlp', 'user/nothing')
 	await home.run('--yt-dlp')
 	expect(home.read('calls/yt-dlp')).toBe('uv\n')
 })

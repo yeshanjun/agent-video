@@ -150,20 +150,23 @@ own() {
   done
 }
 
+# same <from> <to>: whether <to> needs no write, its right to run included.
+same() { cmp -s "$1" "$2" && { [ ! -x "$1" ] || [ -x "$2" ]; }; }
+
 # place <label> <from> <to>: install a file, or a directory with all its files.
 # One file that is not ours, and nothing is written.
 place() {
   local label="$1" from="$2" to="$3" files="" rest p tmp sum
   [ ! -d "$from" ] || files="$(cd "$from" && find . -type f | sed 's/^\.//')"
   while IFS= read -r rest; do
-    if ! cmp -s "$from$rest" "$to$rest" && ! own "$to" "$rest"; then
+    if ! same "$from$rest" "$to$rest" && ! own "$to" "$rest"; then
       kept "$label" "$to$rest, $NOT_OURS" "$to"
       return 1
     fi
   done <<<"$files"
   while IFS= read -r rest; do
     p="$to$rest"
-    cmp -s "$from$rest" "$p" && continue
+    same "$from$rest" "$p" && continue
     tmp=""
     sum="$(sha "$from$rest")" && mkdir -p "${p%/*}" && tmp="$(mktemp "$p.XXXXXX")" \
       && cp -p "$from$rest" "$tmp" && mv -f "$tmp" "$p" \
@@ -278,16 +281,19 @@ esac
 # ── yt-dlp ───────────────────────────────────────────────────────────────────
 # uv, pipx and brew keep their own environment and refuse to replace a yt-dlp
 # that they did not install. pip would overwrite it, so it is not used.
+# uv and pipx do replace a link whose target is missing, so a link stops them.
 install_ytdlp() {
-  if command -v uv     >/dev/null 2>&1; then uv tool install yt-dlp
-  elif command -v pipx >/dev/null 2>&1; then pipx install yt-dlp
+  local dir
+  if command -v uv >/dev/null 2>&1; then
+    dir="$(uv tool dir --bin)" && [ ! -L "$dir/yt-dlp" ] && uv tool install yt-dlp
+  elif command -v pipx >/dev/null 2>&1; then
+    dir="$(pipx environment --value PIPX_BIN_DIR)" && [ ! -L "$dir/yt-dlp" ] && pipx install yt-dlp
   elif command -v brew >/dev/null 2>&1; then brew install yt-dlp
   else return 1; fi
 }
 if [ "$INSTALL_YTDLP" = yes ]; then
   bold "Installing yt-dlp..."
-  # A link whose target is missing would be replaced by uv and pipx.
-  if [ ! -L "$HOME/.local/bin/yt-dlp" ] && ! install_ytdlp; then
+  if ! install_ytdlp; then
     warn "could not install yt-dlp with uv, pipx or brew — install it yourself: https://github.com/yt-dlp/yt-dlp"
   elif ! command -v yt-dlp >/dev/null 2>&1; then
     warn "yt-dlp is not on PATH, the only place where agent-video looks; add its directory (usually ~/.local/bin)"
@@ -353,11 +359,12 @@ mcp_merge_json() { # <config-file> <label>
 
 # Claude Code and Codex own their config files, so their commands are asked.
 # `codex mcp add` replaces an entry: add only after the clear answer that there is none.
-# Without a scope, claude adds the server for the current directory only.
+# claude keeps servers per directory too. The user scope serves every directory, and
+# from $STAGE an entry of the current directory does not hide that it is missing.
 mcp_add_cli() { # <claude|codex> <where to add by hand> <what>
   local out scope=""
   [ "$1" != claude ] || scope=user
-  if out="$("$1" mcp get video 2>&1 </dev/null)"; then
+  if out="$(cd "$STAGE" && "$1" mcp get video 2>&1 </dev/null)"; then
     if [ "$(sed -n 's/^ *[Cc]ommand: *//p' <<<"$out")" = "$BIN" ]; then
       info "mcp: already registered  ($1)"
     else
