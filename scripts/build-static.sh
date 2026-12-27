@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the fully static, zero-dependency agent-video: FFmpeg, dav1d and musl
-# all linked into one static-pie that loads on any Linux of the host's
+# all linked into one file that loads on any Linux of the host's
 # architecture. The work runs inside an Alpine builder image
 # (scripts/static/Containerfile) whose musl-native gcc makes static-pie link
 # correctly; the result lands at target/static/agent-video.

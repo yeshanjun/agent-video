@@ -6,7 +6,7 @@
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v3"]
 
-# The release/distribution build: FFmpeg + dav1d + musl in one static-pie,
+# The release/distribution build: FFmpeg + dav1d + musl in one file,
 # zero runtime dependencies. Use `./scripts/build-static.sh` — it runs in an
 # Alpine container that builds static dav1d and FFmpeg and puts them on
 # PKG_CONFIG_PATH, where the `static-ffmpeg` feature links them from. Plain

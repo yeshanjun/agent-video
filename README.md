@@ -5,7 +5,7 @@ into VLM-readable grid images and exposes them to agents as a CLI and an MCP
 `video` tool, with URL downloads and whisper transcription built in.
 
 Instead of feeding a model one frame at a time, agent-video samples frames,
-drops black, blurry and near-duplicate ones, scores the rest, and packs them into grid
+drops black and near-duplicate ones, scores the rest, and packs them into grid
 images sized to a single pixel budget — key frames get larger cells so
 important moments keep their detail. The harness adds a policy layer: a budget
 ladder that bounds what a render emits, a size limit on downloads, URL
@@ -47,11 +47,12 @@ Binary resolution order is `$AGENT_VIDEO_BIN`, then the platform package — no
 
 ### Prebuilt binaries
 
-Release tarballs for every platform (dynamic without a suffix, `-static` for
-the self-contained variant) are attached to each tag at
+Archives for every platform (dynamic without a suffix, `-static` for the
+self-contained variant) are attached to each tag at
 <https://github.com/yeshanjun/agent-video/releases>. The static Linux build is a
-single file with no dynamic dependencies; the dynamic builds are GPU-capable
-and expect a matching system FFmpeg.
+single file with no dynamic dependencies. The dynamic builds are GPU-capable; on
+Linux and macOS they expect a matching system FFmpeg, and the Windows ZIP brings
+its FFmpeg DLLs.
 
 ### Build from source
 
@@ -177,6 +178,8 @@ For login-gated sources, manage cookies with `agent-video cookie import`,
 
 ## Documentation
 
+- [AGENTS.md](AGENTS.md) — how to work in this repository: build, test, where a
+  change goes, release.
 - [docs/config.md](docs/config.md) — `config.toml` reference: every key, its
   default, validation rule, and what it controls.
 - [docs/protocol.md](docs/protocol.md) — the `video` tool wire contract:

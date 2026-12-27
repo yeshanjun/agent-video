@@ -1,7 +1,7 @@
 # agent-video
 
 Turn a video into VLM-readable grid images. Instead of feeding a model one frame
-at a time, agent-video samples frames, drops black, blurry and near-duplicate ones, scores
+at a time, agent-video samples frames, drops black and near-duplicate ones, scores
 the rest, and packs them into grid images sized to a single pixel budget. Key
 frames get larger cells so important moments keep their detail.
 
@@ -11,7 +11,8 @@ frames get larger cells so important moments keep their detail.
 - FFmpeg shared libraries + headers to build against (e.g. `pacman -S ffmpeg`,
   `apt install libavcodec-dev libavformat-dev libswscale-dev`). Decoding,
   probing, and subtitle extraction all run in-process — no `ffmpeg`/`ffprobe`
-  executables are spawned or required on `PATH`.
+  executables are spawned or required on `PATH`. The tests do need `ffmpeg`: see
+  [AGENTS.md](https://github.com/yeshanjun/agent-video/blob/main/AGENTS.md).
 
 ## Build
 
@@ -25,7 +26,7 @@ needs a matching FFmpeg installed at runtime.
 
 For a self-contained release binary with **zero runtime dependencies**, build
 FFmpeg from source and link it, dav1d (software AV1) and musl statically into
-one static-pie:
+one file:
 
 ```bash
 ./scripts/build-static.sh
@@ -36,8 +37,9 @@ The first run builds dav1d and FFmpeg into `target/static/deps`; later runs
 reuse them until a version or `FFMPEG_TARGET_CPU` changes.
 
 The build runs in an Alpine container, whose musl-native toolchain is what lets
-a fully static binary stay position-independent (and so keep ASLR). It targets
-the host's architecture and loads on any Linux of that architecture.
+a fully static x86-64 binary stay position-independent (and so keep ASLR); an
+aarch64 one does not. It targets the host's architecture and loads on any Linux
+of that architecture.
 
 The static build has **no TLS backend**: `https://` inputs to `process`/
 `extract` fail with `PROTOCOL_UNSUPPORTED`. This is deliberate — URL sources
@@ -113,27 +115,16 @@ video length. `--json` instead holds every grid in memory (base64-inline) until
 the run completes — fine for inline consumption of short videos, but prefer
 file output for long ones.
 
-## Options
-
-| Flag | Values | Default | Effect |
-|------|--------|---------|--------|
-| `--max-edge` | integer | `2048` | Canvas edge length in pixels |
-| `--quality` | `low`, `medium`, `high` | `low` | Cell size floor; lower packs more frames per grid |
-| `--detail` | `coarse`, `standard`, `fine` | `standard` | Sampling fps |
-| `--profile` | `balanced`, `fast`, `quality`, `action` | `balanced` | Named parameter preset |
-| `--strategy` | `fixed-fps`, `keyframes`, `adaptive` | `fixed-fps` | Frame sampling strategy |
-| `--json` | flag | off | Output JSON with base64 to stdout |
-| `-j` / `--threads` | integer | CPU cores | Rayon worker threads |
-| `--in-flight` | integer | 2 | Max chunks buffered in pipeline |
-
-Run `agent-video process --help` for the full list of override knobs (sampling,
-scoring weights, timing, subtitles).
+`agent-video process --help` lists every option with its default. Leaving
+`--strategy` out is not the same as naming the default: `adaptive` falls back to
+evenly spaced frames on a video with too few keyframes, but an explicit
+`--strategy adaptive` is an error there.
 
 ## How it works
 
-1. **Extract** — an in-process decoder samples frames at an fps set by
-   `--detail`, streaming through a dedup filter that drops perceptual-hash
-   duplicates.
+1. **Extract** — an in-process decoder takes the keyframes and fills the
+   stretches without one, at an fps set by `--detail`; other `--strategy` values
+   sample otherwise. A dedup filter drops perceptual-hash duplicates.
 2. **Score** — each frame gets a composite score from scene change, clarity,
    and edge density; top scorers become key frames.
 3. **Lay out & compose** — frames are packed into a grid within the pixel budget,

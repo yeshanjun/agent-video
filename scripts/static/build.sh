@@ -17,8 +17,9 @@
 # local files. The deps prefix is reused while its STAMP matches, so CI can
 # drop in a prebuilt one (see .github/workflows/ffmpeg-musl.yml).
 #
-# Output: target/static/agent-video, a static-pie for the container's arch,
-# checked before it is placed there: no interpreter, no needed libraries.
+# Output: target/static/agent-video for the container's arch (a static-pie,
+# except on aarch64), checked before it is placed there: no interpreter, no
+# needed libraries.
 #
 # Environment knobs:
 #   DAV1D_VERSION      dav1d git tag                     (default: 1.5.3)
@@ -126,4 +127,4 @@ if [[ "$TARGET" != aarch64* ]]; then
   grep -q 'Type:[[:space:]]*DYN' <<<"$headers" || fail "is not position-independent"
 fi
 install -m 0755 "$bin" "$OUT/agent-video"
-echo ">> built $OUT/agent-video (static-pie, $TARGET)"
+echo ">> built $OUT/agent-video ($TARGET)"
