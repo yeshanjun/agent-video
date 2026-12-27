@@ -94,9 +94,12 @@ agent-video process video.mp4 -j 4 --in-flight 2 -o out/
 Output is written to the directory given by `-o`: one or more `grid_*.jpg` images
 plus a `metadata.json` describing each grid, its time range, and its key frames.
 `process` also writes the video's subtitles as `subtitles.txt`. A rerun replaces
-the files that this `metadata.json` lists. A file of yours under one of these
-names is never touched: the run stops before the decode and names it. So does a
-run into a directory that another run is still writing to.
+the files that this `metadata.json` lists, also when you have changed one. Any
+other file under one of these names is never touched: the run stops before the
+decode and names it. So does a run into a directory that another run is still
+writing to. If a run is killed while it puts its files in place, the next one
+stops in the same way, and says that the complete result is in
+`.agent-video.staging` inside the output directory.
 
 The input may be a local media file or the URL of one, over any protocol the
 linked FFmpeg has. It has to hold the media itself: a playlist or manifest (HLS,

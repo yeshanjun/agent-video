@@ -688,6 +688,61 @@ fn publishes_only_the_files_the_run_wrote() {
     assert!(listing(&dir).contains(&"grid_001.jpg".to_string()));
 }
 
+/// The user moves the subtitles that a run has read to the place where that
+/// run would publish its copy of them.
+#[test]
+fn a_file_moved_in_during_a_run_outlives_it_and_the_next_runs() {
+    struct Mover<'a>(&'a Path, &'a Path);
+    impl EventSink for Mover<'_> {
+        fn event(&self, event: Event<'_>) {
+            if matches!(event, Event::FixedFps { .. }) {
+                std::fs::rename(self.0, self.1).expect("move the subtitles");
+            }
+        }
+    }
+
+    let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
+    let srt = std::fs::read(fx.sidecar.as_ref().expect("sidecar")).expect("read sidecar");
+    let dir = support::fresh_output_dir("moved-in");
+    extract_into(&dir, &fx.media, SubtitleSource::Auto).expect("the earlier output");
+    let users_dir = support::fresh_output_dir("moved-from");
+    std::fs::create_dir_all(&*users_dir).expect("create dir");
+    let original = users_dir.join("orig.srt");
+    std::fs::write(&original, &srt).expect("write the user's subtitles");
+    let moved = dir.join("subtitles.txt");
+
+    let mover = Mover(&original, &moved);
+    let mut refusals = vec![process_into(
+        &dir,
+        &fx.media,
+        SubtitleSource::File(&original),
+        &mover,
+    )];
+    refusals.extend((0..2).map(|_| extract_into(&dir, &fx.media, SubtitleSource::Auto)));
+    let staging = dir.join(".agent-video.staging");
+    for result in refusals {
+        let refused = result.expect_err("the user's file is in the way");
+        assert_eq!(refused.code, ErrorCode::OutputDirRefused);
+        assert!(refused.reason.contains("subtitles.txt"), "{refused}");
+        assert!(
+            refused.reason.contains(&staging.display().to_string()),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&moved).expect("still there"), srt);
+        assert_eq!(
+            listing(&dir),
+            ["grid_extract.jpg", "metadata.json", "subtitles.txt"]
+        );
+        assert!(!support::read_metadata(&staging).grids.is_empty());
+    }
+
+    std::fs::rename(&moved, &original).expect("the user moves the file away");
+    extract_into(&dir, &fx.media, SubtitleSource::Auto).expect("nothing is in the way");
+    assert_eq!(listing(&dir), ["grid_extract.jpg", "metadata.json"]);
+    assert!(!staging.exists());
+    assert_eq!(std::fs::read(&original).expect("still there"), srt);
+}
+
 #[test]
 fn a_rerun_replaces_exactly_what_the_last_run_made() {
     let fx = require_fixture!(support::fixtures::with_srt_sidecar(6.0));
