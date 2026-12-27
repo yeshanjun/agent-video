@@ -74,7 +74,7 @@ jobs:
             variant: static
             ffmpeg_cpu: x86-64-v3
             smoke_cpu: Haswell-noTSX
-            deps_sha256: 171b9fd073906d93bd3d574a5902840babb7958c03d9b187c32659300164b658
+            deps_sha256: 876422f03067089419cf3509bc998713e8f51ad4e365fe8c6dc8143da6d0b4fe
             npm_platform: linux-x64
 
           # --- Linux aarch64 (native arm runner, no cross-compile) --------
@@ -88,7 +88,7 @@ jobs:
             variant: static
             ffmpeg_cpu: armv8-a
             smoke_cpu: cortex-a72
-            deps_sha256: f181e5a067f605754e2a7ea4ceba7bb02aa15013e600e7d55cf718a5955f4c71
+            deps_sha256: ee56e959db5ecc404863981bb6b3837aab07f9fc1c9dfedd2a474f2c37c066f2
             npm_platform: linux-arm64
 
           # --- macOS aarch64 (dynamic; requires `brew install ffmpeg`). ----
@@ -129,8 +129,8 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          FFMPEG_WIN_TAG: deps-ffmpeg-win64-1
-          FFMPEG_WIN_SHA256: 3a9a44d65b0016ea44c6ef3c0c2a34f19f8f29e1979f9e76bd07a389a66e1e31
+          FFMPEG_WIN_TAG: deps-ffmpeg-win64-2
+          FFMPEG_WIN_SHA256: e6c287252fb78b59374dc248db6003dec75b702df674a7079555a3ec4771822d
         run: |
           gh release download $env:FFMPEG_WIN_TAG -p ffmpeg-win64.zip -R $env:GITHUB_REPOSITORY
           $sha = (Get-FileHash ffmpeg-win64.zip -Algorithm SHA256).Hash.ToLower()
@@ -145,7 +145,7 @@ jobs:
         if: matrix.variant == 'static'
         env:
           GH_TOKEN: ${{ github.token }}
-          STATIC_DEPS_TAG: deps-ffmpeg-musl-1
+          STATIC_DEPS_TAG: deps-ffmpeg-musl-2
         run: |
           pkg="ffmpeg-musl-$(uname -m).tar.gz"
           gh release download "$STATIC_DEPS_TAG" -p "$pkg" -R "$GITHUB_REPOSITORY"
