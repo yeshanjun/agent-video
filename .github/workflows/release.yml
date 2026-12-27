@@ -1,14 +1,46 @@
 name: release
 
+# A tag builds and publishes. A run by hand builds every platform the same way
+# and publishes nothing; the npm binaries are in the artifacts of the run.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  # Everything else needs this job, so nothing is uploaded before the tag, the
+  # packages and the generated files are known to belong together.
+  check:
+    # Same image and packages as the test job in ci.yml.
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+      - name: Install FFmpeg dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config
+      - name: Check versions and generated files
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            scripts/check-release.sh "$GITHUB_REF_NAME"
+          else
+            scripts/check-release.sh
+          fi
+      - id: version
+        run: echo "version=$(bun -p 'require("./packages/harness/package.json").version')" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: check
     name: ${{ matrix.target }} (${{ matrix.variant }})
     runs-on: ${{ matrix.os }}
     # Dynamic Linux builds run in a Debian 13 (trixie) container so the binary
@@ -76,13 +108,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check tag matches crate version
-        shell: bash
-        run: |
-          crate="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
-          [ "v$crate" = "$GITHUB_REF_NAME" ] || {
-            echo "tag $GITHUB_REF_NAME != crate version $crate" >&2; exit 1; }
-
       # Static builds get their toolchain from the builder image instead.
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.variant == 'dynamic'
@@ -113,6 +138,8 @@ jobs:
           if ($sha -ne $env:FFMPEG_WIN_SHA256) { throw "ffmpeg-win64.zip sha256 $sha != pinned $env:FFMPEG_WIN_SHA256" }
           Expand-Archive ffmpeg-win64.zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg"
           "FFMPEG_DIR=$env:RUNNER_TEMP\ffmpeg" >> $env:GITHUB_ENV
+          # The unit tests below load the DLLs from PATH.
+          "$env:RUNNER_TEMP\ffmpeg\bin" >> $env:GITHUB_PATH
 
       # Prebuilt by ffmpeg-musl.yml: dav1d + FFmpeg are most of a static build.
       - name: Fetch static deps (prebuilt)
@@ -126,6 +153,16 @@ jobs:
           echo "${{ matrix.deps_sha256 }}  $pkg" | sha256sum -c
           mkdir -p target/static
           tar -C target/static -xzf "$pkg"
+
+      # --- Test ---------------------------------------------------------------
+      # File locks and hard links behave differently on each system, and ci.yml
+      # tests on Linux alone. A filter that matches no test passes too.
+      - name: Test the output directory (macOS, Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo test -p agent-video-core --lib pipeline::output | tee "$RUNNER_TEMP/output-tests.log"
+          grep -E '^running [1-9]' "$RUNNER_TEMP/output-tests.log"
 
       # --- Build --------------------------------------------------------------
       # No rust-cache: entries a tag run saves are invisible to the next tag.
@@ -176,7 +213,7 @@ jobs:
           [ "${{ matrix.variant }}" = "static" ] && suffix="-static"
           files="agent-video"
           tar -C "$OUT_DIR" -czf \
-            "agent-video-${GITHUB_REF_NAME}-${{ matrix.target }}${suffix}.tar.gz" $files
+            "agent-video-v${{ needs.check.outputs.version }}-${{ matrix.target }}${suffix}.tar.gz" $files
       - name: Package (windows, bundle FFmpeg DLLs)
         if: runner.os == 'Windows'
         run: |
@@ -186,7 +223,7 @@ jobs:
           # bin/ also carries vcpkg's pkgconf-8.dll, which the exe never loads.
           Get-ChildItem "$env:FFMPEG_DIR\bin\*.dll" -Exclude pkgconf* | Copy-Item -Destination $stage
           Compress-Archive -Path "$stage/*" `
-            -DestinationPath "agent-video-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+            -DestinationPath "agent-video-v${{ needs.check.outputs.version }}-${{ matrix.target }}.zip"
 
       # Raw binary for the npm publish job (exec bit is restored there). The
       # Windows artifact is the staged exe + FFmpeg DLLs, which must travel
@@ -205,22 +242,15 @@ jobs:
           if-no-files-found: error
 
       - uses: softprops/action-gh-release@v2
+        if: github.event_name == 'push'
         with:
           files: |
             agent-video-*.tar.gz
             agent-video-*.zip
 
-  # A tag must never ship stale discovery surfaces; same check as ci.yml.
-  surfaces:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - run: bun run gen:surfaces
-      - run: git add -N surfaces .agents && git diff --exit-code surfaces .agents
-
   publish-npm:
-    needs: [build, surfaces]
+    needs: [check, build]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -240,7 +270,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${{ needs.check.outputs.version }}"
           for platform in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
             node scripts/npm-platform.mjs "$platform" "$version" \
               "artifacts/bin-$platform" "dist/$platform"
@@ -256,7 +286,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${{ needs.check.outputs.version }}"
           for platform in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
             npm pkg set "optionalDependencies.@agent-video/$platform=$version"
           done
